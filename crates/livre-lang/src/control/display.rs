@@ -2,7 +2,7 @@
 //! model.
 
 use super::class::{from_object, is_tf};
-use super::model::{Poly, Tf, Variable};
+use super::model::{is_zero, Poly, Tf, Variable};
 use crate::class::Object;
 use crate::cplx::C;
 use crate::display::fmt_g;
@@ -18,7 +18,7 @@ pub fn object_text(name: &str, o: &Object, command_window: bool) -> Option<Strin
 }
 
 /// What `disp` shows: everything below the name.
-pub(super) fn body(m: &Tf) -> String {
+pub(crate) fn body(m: &Tf) -> String {
     if m.num.is_empty() {
         return "Empty transfer function.".into();
     }
@@ -72,7 +72,7 @@ fn fraction(num: &Poly, den: &Poly, variable: Variable) -> Vec<String> {
 fn poly_text(p: &Poly, variable: Variable) -> String {
     let mut out = String::new();
     for (k, c) in p.iter().enumerate() {
-        if c.re == 0.0 && c.im == 0.0 {
+        if is_zero(c) {
             continue;
         }
         let power = if variable.is_inverse() { -(k as i64) } else { (p.len() - 1 - k) as i64 };

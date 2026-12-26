@@ -1,7 +1,7 @@
 //! Analysis of the dynamics: sorting poles with `dsort` and `esort`, and the methods `pole`,
 //! `zero`, `dcgain`, `evalfr`, `isstable` and `damp`.
 
-use super::model::{is_zero, Tf};
+use super::model::{is_zero, leading, period, Tf};
 use crate::builtins::{m_arg, Ret};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
@@ -9,6 +9,8 @@ use crate::error::{rt, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::signal::poly::{col_value, polyval_c, real_col, roots_matlab};
 use crate::value::*;
+
+type R<T> = Result<T, LangError>;
 
 pub const NAMES: &[&str] = &["dsort", "esort"];
 
@@ -48,9 +50,9 @@ fn sorted(p: &Matrix, key: impl Fn(f64, f64) -> f64) -> Vec<Value> {
 // ---- methods of a model --------------------------------------------------------------------
 
 /// The methods implemented here.
-pub(super) const METHODS: &[&str] = &["pole", "zero", "dcgain", "evalfr", "isstable", "damp"];
+pub(crate) const METHODS: &[&str] = &["pole", "zero", "dcgain", "evalfr", "isstable", "damp"];
 
-pub(super) fn method(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], nargout: usize) -> Result<Vec<Value>, LangError> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let elem = which == "isstable" && matches!(rest, [v] if v.is_text() && v.text()? == "elem");
     if which != "evalfr" && !rest.is_empty() && !elem {
         return rt("Too many input arguments.");
@@ -73,7 +75,7 @@ pub(super) fn method(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], 
 }
 
 /// The poles of every channel. A denominator that several channels share counts once.
-pub(super) fn poles(m: &Tf) -> Result<Vec<C>, LangError> {
+pub(crate) fn poles(m: &Tf) -> R<Vec<C>> {
     let mut all = Vec::new();
     for (k, d) in m.den.iter().enumerate() {
         if d.len() > 1 && !m.den[..k].contains(d) {
@@ -83,16 +85,15 @@ pub(super) fn poles(m: &Tf) -> Result<Vec<C>, LangError> {
     Ok(all)
 }
 
-pub(super) fn is_stable(poles: &[C], ts: f64) -> bool {
+pub(crate) fn is_stable(poles: &[C], ts: f64) -> bool {
     poles.iter().all(|p| if ts == 0.0 { p.re < 0.0 } else { p.abs() < 1.0 })
 }
 
 /// `[z,gain] = zero(G)`: the gain is the one of the zero-pole-gain form.
-fn zero(m: &Tf) -> Result<Vec<Value>, LangError> {
-    if (m.ny, m.nu) != (1, 1) {
+fn zero(m: &Tf) -> R<Vec<Value>> {
+    if !m.is_siso() {
         return rt("zero needs a model with one input and one output.");
     }
-    let leading = |p: &[C]| p.iter().copied().find(|c| !is_zero(c)).unwrap_or(C::new(0.0, 0.0));
     let gain = leading(&m.num[0]).div(leading(&m.den[0]));
     Ok(vec![col_value(&roots_matlab(&m.num[0])?), Value::Num(Matrix::complex_scalar(gain.re, gain.im))])
 }
@@ -104,7 +105,7 @@ fn each_channel(m: &Tf, f: impl Fn(&[C], &[C]) -> C) -> Value {
 }
 
 /// The value of n/d at `x`, which may be infinite.
-pub(super) fn ratio_at(n: &[C], d: &[C], x: C) -> C {
+pub(crate) fn ratio_at(n: &[C], d: &[C], x: C) -> C {
     if !x.abs().is_finite() {
         return quotient(n[0], d[0]);
     }
@@ -120,7 +121,7 @@ fn quotient(n: C, d: C) -> C {
 }
 
 /// The value at s = 0 or z = 1, without the factors of that point that both polynomials have.
-pub(super) fn dc_gain(n: &[C], d: &[C], ts: f64) -> C {
+pub(crate) fn dc_gain(n: &[C], d: &[C], ts: f64) -> C {
     let x = C::new(if ts == 0.0 { 0.0 } else { 1.0 }, 0.0);
     let (mut n, mut d) = (n.to_vec(), d.to_vec());
     while d.len() > 1 && !n.iter().all(is_zero) && is_zero(&polyval_c(&n, x)) && is_zero(&polyval_c(&d, x)) {
@@ -135,23 +136,27 @@ pub(super) fn dc_gain(n: &[C], d: &[C], ts: f64) -> C {
     ratio_at(&n, &d, x)
 }
 
+/// The equivalent in continuous time of a pole or a zero, which is not at z = 0.
+pub(crate) fn continuous(p: C, ts: f64) -> C {
+    if ts == 0.0 {
+        return p;
+    }
+    let l = p.ln();
+    C::new(l.re / period(ts), l.im / period(ts))
+}
+
 /// Natural frequency and damping ratio of a pole, through its equivalent in continuous time.
 fn frequency_and_damping(p: C, ts: f64) -> (f64, f64) {
-    let s = if ts == 0.0 {
-        p
-    } else if is_zero(&p) {
+    if ts != 0.0 && is_zero(&p) {
         return (f64::INFINITY, 1.0);
-    } else {
-        let step = if ts < 0.0 { 1.0 } else { ts };
-        let l = p.ln();
-        C::new(l.re / step, l.im / step)
-    };
+    }
+    let s = continuous(p, ts);
     let wn = s.abs();
     (wn, if wn == 0.0 { -1.0 } else { -s.re / wn })
 }
 
 /// `[wn,zeta,p] = damp(G)`, by increasing frequency; without outputs it shows a table.
-fn damp(it: &mut Interpreter, m: &Tf, nargout: usize) -> Result<Vec<Value>, LangError> {
+fn damp(it: &mut Interpreter, m: &Tf, nargout: usize) -> R<Vec<Value>> {
     let mut rows: Vec<(f64, f64, C)> = poles(m)?
         .into_iter()
         .map(|p| {

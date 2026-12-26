@@ -6,23 +6,20 @@
 
 use super::class::{from_object, is_tf, to_value};
 use super::construct::gain;
-use super::model::{is_zero, Poly, Tf, Variable};
+use super::model::{is_zero, Poly, Tf, Variable, ONE, ZERO};
 use crate::builtins_polyfun::conv_c;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::value::*;
 
 /// The methods implemented here.
-pub(super) const METHODS: &[&str] = &[
+pub(crate) const METHODS: &[&str] = &[
     "plus", "minus", "uplus", "uminus", "mtimes", "mrdivide", "mldivide", "mpower", "inv", "transpose", "ctranspose", "series", "parallel", "feedback",
 ];
 
 type R<T> = Result<T, LangError>;
 
-const ZERO: C = C::new(0.0, 0.0);
-const ONE: C = C::new(1.0, 0.0);
-
-pub(super) fn call(which: &str, a: &[Value]) -> R<Vec<Value>> {
+pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
     let arg = |i: usize| match a.get(i) {
         Some(v) => operand(v),
         None => rt("Not enough input arguments."),
@@ -135,10 +132,6 @@ impl Tf {
     fn at(&self, i: usize, j: usize) -> (&Poly, &Poly) {
         let k = if self.num.len() == 1 { 0 } else { i + j * self.ny };
         (&self.num[k], &self.den[k])
-    }
-
-    fn is_siso(&self) -> bool {
-        (self.ny, self.nu) == (1, 1)
     }
 }
 

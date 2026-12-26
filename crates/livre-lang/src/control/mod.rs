@@ -1,5 +1,7 @@
-//! Control System Toolbox. Each area has its own module with a `NAMES` list and a `call`
-//! dispatcher; `call` here routes a name to its module.
+//! Control System Toolbox. Each area has its own module. Functions are in a `NAMES` list with a
+//! `call` dispatcher, and `call` here routes a name to its module. Methods of the `tf` class are in
+//! a `METHODS` list with a `method` dispatcher, which `class::call` runs. `model`, `display` and
+//! `plots` only serve the others.
 //!
 //! The definitions follow the function reference at mathworks.com/help/control (R2023b).
 
@@ -8,11 +10,11 @@ pub mod analysis;
 pub mod class;
 pub mod construct;
 pub mod display;
-mod freqresp;
-mod interconnect;
+pub mod freqresp;
+pub mod interconnect;
 pub mod margins;
-mod model;
-mod plots;
+pub mod model;
+pub mod plots;
 pub mod realization;
 pub mod timeresp;
 

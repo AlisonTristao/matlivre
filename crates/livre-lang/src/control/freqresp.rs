@@ -3,10 +3,10 @@
 //! A response is the ratio of the two polynomials on the imaginary axis or the unit circle. The
 //! zeros and poles only choose the frequencies and which turn of 360 degrees the phase is in.
 
-use super::analysis::{dc_gain, ratio_at};
-use super::model::{is_zero, Tf};
+use super::analysis::{continuous, dc_gain, ratio_at};
+use super::model::{is_zero, leading, period, Tf, ONE};
 use super::plots;
-use super::timeresp::{period, systems};
+use super::timeresp::systems;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
@@ -15,7 +15,7 @@ use crate::value::*;
 use std::f64::consts::PI;
 
 /// The methods implemented here.
-pub(super) const METHODS: &[&str] = &["bode", "nyquist", "bandwidth"];
+pub(crate) const METHODS: &[&str] = &["bode", "nyquist", "bandwidth"];
 
 type R<T> = Result<T, LangError>;
 
@@ -23,21 +23,22 @@ type R<T> = Result<T, LangError>;
 const PER_DECADE: f64 = 60.0;
 
 /// The frequencies asked for.
-pub(super) enum Sweep {
+pub(crate) enum Sweep {
     Auto,
     Range(f64, f64),
     Points(Vec<f64>),
 }
 
 /// The response of every channel (`i + j * ny`) at the frequencies `w`.
-pub(super) struct Locus {
+pub(crate) struct Locus<'a> {
+    pub channels: Vec<Channel<'a>>,
     pub w: Vec<f64>,
     pub h: Vec<Vec<C>>,
     /// In degrees, without jumps of 360.
     pub phase: Vec<Vec<f64>>,
 }
 
-pub(super) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (entries, rest) = systems(a)?;
     if which == "bandwidth" {
         return match (entries.as_slice(), rest) {
@@ -77,7 +78,7 @@ pub(super) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
 }
 
 /// A vector of frequencies, or the range `{wmin,wmax}`.
-pub(super) fn sweep(v: &Value) -> R<Sweep> {
+pub(crate) fn sweep(v: &Value) -> R<Sweep> {
     match v {
         Value::Cell(c) if c.data.len() == 2 => {
             let (low, high) = (c.data[0].scalar()?, c.data[1].scalar()?);
@@ -92,9 +93,9 @@ pub(super) fn sweep(v: &Value) -> R<Sweep> {
 }
 
 /// The responses of the models, over the same range of frequencies when it is automatic.
-pub(super) fn loci(models: &[&Tf], sweep: &Sweep) -> R<Vec<Locus>> {
+pub(crate) fn loci<'a>(models: &[&'a Tf], sweep: &Sweep) -> R<Vec<Locus<'a>>> {
     let mut channels = Vec::new();
-    for m in models {
+    for &m in models {
         channels.push((0..m.num.len()).map(|k| Channel::new(m, k)).collect::<R<Vec<_>>>()?);
     }
     let range = match sweep {
@@ -105,26 +106,29 @@ pub(super) fn loci(models: &[&Tf], sweep: &Sweep) -> R<Vec<Locus>> {
         }
         Sweep::Points(_) => None,
     };
-    let locus = |(channels, m): (&Vec<Channel>, &&Tf)| {
+    let locus = |(channels, m): (Vec<Channel<'a>>, &&Tf)| {
         let w = match (sweep, range) {
             (Sweep::Points(w), _) => w.clone(),
-            (_, Some(range)) => grid(channels, m.ts, range),
+            (_, Some(range)) => grid(&channels, m.ts, range),
             _ => Vec::new(),
         };
-        let h: Vec<Vec<C>> = channels.iter().map(|c| w.iter().map(|&w| c.at(w)).collect()).collect();
-        let phase = channels.iter().zip(&h).map(|(c, h)| w.iter().zip(h).map(|(&w, &h)| c.phase(w, h)).collect()).collect();
-        Locus { w, h, phase }
+        let points: Vec<(f64, C)> = w.iter().map(|&w| (w, point(w, m.ts))).collect();
+        let h: Vec<Vec<C>> = channels.iter().map(|c| points.iter().map(|&(_, x)| ratio_at(c.num, c.den, x)).collect()).collect();
+        let phase = channels.iter().zip(&h).map(|(c, h)| points.iter().zip(h).map(|(&(w, x), &h)| c.phase(w, x, h)).collect()).collect();
+        Locus { channels, w, h, phase }
     };
-    Ok(channels.iter().zip(models).map(locus).collect())
+    Ok(channels.into_iter().zip(models).map(locus).collect())
 }
 
 // ---- one channel ---------------------------------------------------------------------------
 
 /// One channel with its zeros and poles.
-pub(super) struct Channel<'a> {
+pub(crate) struct Channel<'a> {
     num: &'a [C],
     den: &'a [C],
     ts: f64,
+    /// The angle of the gain of the zero-pole-gain form.
+    gain: f64,
     zeros: Vec<C>,
     poles: Vec<C>,
 }
@@ -132,35 +136,21 @@ pub(super) struct Channel<'a> {
 impl<'a> Channel<'a> {
     pub fn new(m: &'a Tf, k: usize) -> R<Channel<'a>> {
         let (num, den) = (&m.num[k], &m.den[k]);
-        Ok(Channel { num, den, ts: m.ts, zeros: roots_matlab(num)?, poles: roots_matlab(den)? })
-    }
-
-    /// The point of the imaginary axis or of the unit circle at the frequency `w`.
-    fn point(&self, w: f64) -> C {
-        if self.ts == 0.0 {
-            return C::new(0.0, w);
-        }
-        let angle = w * period(self.ts);
-        // Exactly -1 at the Nyquist frequency, where a real model has a real response.
-        if (angle - PI).abs() < 1e-14 * PI { C::new(-1.0, 0.0) } else { C::new(angle.cos(), angle.sin()) }
+        let gain = leading(num).div(leading(den)).arg();
+        Ok(Channel { num, den, ts: m.ts, gain, zeros: roots_matlab(num)?, poles: roots_matlab(den)? })
     }
 
     pub fn at(&self, w: f64) -> C {
-        ratio_at(self.num, self.den, self.point(w))
+        ratio_at(self.num, self.den, point(w, self.ts))
     }
 
-    /// The phase of `h`, the response at `w`, in the turn that the zeros and poles add up to.
-    fn phase(&self, w: f64, h: C) -> f64 {
+    /// The phase of `h`, the response at `w` and so at the point `x`, in the turn that the zeros
+    /// and poles add up to.
+    fn phase(&self, w: f64, x: C, h: C) -> f64 {
         let own = h.arg().to_degrees();
-        let gain = leading(self.num).div(leading(self.den)).arg();
-        let turn = |r: &C| if self.ts == 0.0 { angle_from_axis(w, *r) } else { angle_from_circle(self.point(w), w * period(self.ts), *r) };
-        let total = gain + self.zeros.iter().map(turn).sum::<f64>() - self.poles.iter().map(turn).sum::<f64>();
+        let turn = |r: &C| if self.ts == 0.0 { angle_from_axis(w, *r) } else { angle_from_circle(x, w * period(self.ts), *r) };
+        let total = self.gain + self.zeros.iter().map(turn).sum::<f64>() - self.poles.iter().map(turn).sum::<f64>();
         own + 360.0 * ((total.to_degrees() - own) / 360.0).round()
-    }
-
-    /// The highest frequency that says something new.
-    pub fn nyquist_frequency(&self) -> f64 {
-        nyquist_frequency(self.ts)
     }
 
     /// For a response that grows without bound, its size between the slowest and the fastest zero
@@ -199,8 +189,14 @@ impl<'a> Channel<'a> {
     }
 }
 
-fn leading(p: &[C]) -> C {
-    p.iter().copied().find(|c| !is_zero(c)).unwrap_or(C::new(0.0, 0.0))
+/// The point of the imaginary axis or of the unit circle at the frequency `w`.
+fn point(w: f64, ts: f64) -> C {
+    if ts == 0.0 {
+        return C::new(0.0, w);
+    }
+    let angle = w * period(ts);
+    // Exactly -1 at the Nyquist frequency, where a real model has a real response.
+    if (angle - PI).abs() < 1e-14 * PI { C::new(-1.0, 0.0) } else { C::new(angle.cos(), angle.sin()) }
 }
 
 /// The angle of jw - r, continuous in w. A pair of conjugate roots adds nothing at w = 0.
@@ -219,32 +215,26 @@ fn angle_from_axis(w: f64, r: C) -> f64 {
 
 /// The angle of z - r for z = e^(j angle), continuous in the angle.
 fn angle_from_circle(z: C, angle: f64, r: C) -> f64 {
-    let one = C::new(1.0, 0.0);
     if r.abs() <= 1.0 + 1e-8 {
         // z - r = z (1 - r/z), and the second factor stays in the right half-plane.
-        angle + one.sub(r.div(z)).arg()
+        angle + ONE.sub(r.div(z)).arg()
     } else {
         // z - r = -r (1 - z/r)
         let constant = if r.im == 0.0 { if r.re > 0.0 { PI } else { 0.0 } } else { C::new(-r.re, -r.im).arg() };
-        constant + one.sub(z.div(r)).arg()
+        constant + ONE.sub(z.div(r)).arg()
     }
 }
 
 // ---- frequencies ---------------------------------------------------------------------------
 
-fn nyquist_frequency(ts: f64) -> f64 {
+/// The highest frequency that says something new.
+pub(crate) fn nyquist_frequency(ts: f64) -> f64 {
     if ts == 0.0 { f64::INFINITY } else { PI / period(ts) }
 }
 
 /// The zeros and poles in continuous time.
 fn roots<'a>(channels: &'a [Channel], ts: f64) -> impl Iterator<Item = C> + 'a {
-    channels.iter().flat_map(|c| c.zeros.iter().chain(&c.poles)).filter(|r| !is_zero(r)).map(move |r| {
-        if ts == 0.0 {
-            return *r;
-        }
-        let l = r.ln();
-        C::new(l.re / period(ts), l.im / period(ts))
-    })
+    channels.iter().flat_map(|c| c.zeros.iter().chain(&c.poles)).filter(|r| !is_zero(r)).map(move |r| continuous(*r, ts))
 }
 
 /// Whole decades around the frequencies of the zeros and poles.
@@ -286,7 +276,7 @@ fn grid(channels: &[Channel], ts: f64, (low, high): (f64, f64)) -> Vec<f64> {
 }
 
 /// Where `f` changes sign between `a` and `b`, to the last digit.
-pub(super) fn crossing(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
+pub(crate) fn crossing(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
     let rising = f(b) > 0.0;
     loop {
         let middle = a + (b - a) / 2.0;
@@ -300,7 +290,7 @@ pub(super) fn crossing(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
 /// The first frequency where the gain is `drop` dB from its value at 0; infinite when it never
 /// falls so far.
 fn bandwidth(m: &Tf, drop: f64) -> R<f64> {
-    if (m.ny, m.nu) != (1, 1) {
+    if !m.is_siso() {
         return rt("bandwidth needs a model with one input and one output.");
     }
     if !(drop < 0.0 && drop.is_finite()) {

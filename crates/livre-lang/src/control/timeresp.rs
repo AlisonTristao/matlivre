@@ -2,11 +2,11 @@
 //!
 //! A continuous-time channel is realized in state space and sampled exactly: one matrix
 //! exponential gives the transition over a time step, which is then applied sample after sample.
-//! A discrete-time channel is the recursion that `filter` runs.
+//! A discrete-time channel is run as its difference equation.
 
-use super::analysis::{dc_gain, is_stable, poles};
+use super::analysis::{continuous, dc_gain, is_stable, poles};
 use super::class::{from_object, is_tf};
-use super::model::{is_zero, Tf};
+use super::model::{is_zero, period, Tf};
 use super::plots;
 use crate::builtins::{one, Ret};
 use crate::cplx::C;
@@ -17,7 +17,7 @@ use crate::value::*;
 
 pub const NAMES: &[&str] = &["stepinfo"];
 /// The methods implemented here.
-pub(super) const METHODS: &[&str] = &["step", "impulse", "lsim"];
+pub(crate) const METHODS: &[&str] = &["step", "impulse", "lsim"];
 
 type R<T> = Result<T, LangError>;
 
@@ -25,13 +25,13 @@ type R<T> = Result<T, LangError>;
 const MOST_SAMPLES: f64 = 10_000.0;
 
 /// One system to simulate, with the line style it is drawn with.
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub model: Tf,
     pub style: Option<Value>,
 }
 
 /// The samples of a response: `y[i + j * ny]` is output i for input j.
-pub(super) struct Response {
+pub(crate) struct Response {
     pub t: Vec<f64>,
     pub y: Vec<Vec<f64>>,
 }
@@ -43,7 +43,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
     one(stepinfo(it, a)?)
 }
 
-pub(super) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (entries, rest) = systems(a)?;
     if nargout > 0 && entries.len() > 1 {
         return rt("With output arguments, only one model can be simulated.");
@@ -51,29 +51,26 @@ pub(super) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     if which == "lsim" {
         return lsim(it, &entries, rest, nargout);
     }
-    let kind = if which == "step" { Kind::Step } else { Kind::Impulse };
+    let input = if which == "step" { Input::Step } else { Input::Impulse };
     let span = match rest {
         [] => Span::Auto,
         [t] => span(t)?,
         _ => return rt("Only one time argument can follow the models. Other options are not supported yet."),
     };
+    // The poles choose the times and tell a plot which responses settle.
+    let needed = nargout == 0 || !matches!(span, Span::Samples(..));
+    let poles = entries.iter().map(|e| if needed { poles(&e.model) } else { Ok(Vec::new()) }).collect::<R<Vec<_>>>()?;
     // Every system of a plot runs to the same final time.
     let span = match span {
-        Span::Auto => {
-            let mut last = 0.0f64;
-            for e in &entries {
-                last = last.max(horizon(&poles(&e.model)?, e.model.ts, 0.005));
-            }
-            Span::To(0.0, last)
-        }
+        Span::Auto => Span::To(0.0, entries.iter().zip(&poles).map(|(e, p)| horizon(p, e.model.ts, 0.005)).fold(0.0, f64::max)),
         s => s,
     };
     let mut responses = Vec::with_capacity(entries.len());
-    for e in &entries {
-        responses.push(respond(it, kind, &e.model, &span)?);
+    for (e, p) in entries.iter().zip(&poles) {
+        responses.push(respond(it, input, &e.model, p, &span)?);
     }
     if nargout == 0 {
-        plots::responses(it, kind, &entries, &responses)?;
+        plots::responses(it, input, &entries, &poles, &responses)?;
         return Ok(Vec::new());
     }
     let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
@@ -84,7 +81,7 @@ pub(super) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
 }
 
 /// The models, each with an optional line style, at the start of the arguments.
-pub(super) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
+pub(crate) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut at = 0;
     while let Some(v) = a.get(at) {
@@ -106,8 +103,9 @@ pub(super) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
 
 // ---- time ----------------------------------------------------------------------------------
 
+/// The input that is applied.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Kind {
+pub(crate) enum Input {
     Step,
     Impulse,
 }
@@ -135,7 +133,7 @@ fn span(v: &Value) -> R<Span> {
 
 fn times(v: &Value) -> R<Vec<f64>> {
     match v {
-        Value::Num(m) if m.kind != crate::value::Kind::Char && !m.is_complex() && (m.is_empty() || m.is_vector()) && m.data.iter().all(|x| x.is_finite()) => Ok(m.data.clone()),
+        Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && (m.is_empty() || m.is_vector()) && m.data.iter().all(|x| x.is_finite()) => Ok(m.data.clone()),
         _ => rt("The time must be a real vector."),
     }
 }
@@ -150,27 +148,11 @@ fn spacing(t: &[f64]) -> R<f64> {
     Ok(dt)
 }
 
-/// The sampling period of a discrete-time model; an unspecified one counts samples.
-pub(super) fn period(ts: f64) -> f64 {
-    if ts < 0.0 { 1.0 } else { ts }
-}
-
-/// The poles in continuous time, without those that vanish at once.
-fn continuous(poles: &[C], ts: f64) -> Vec<C> {
-    if ts == 0.0 {
-        return poles.to_vec();
-    }
-    let log = |p: &C| {
-        let l = p.ln();
-        C::new(l.re / period(ts), l.im / period(ts))
-    };
-    poles.iter().filter(|p| !is_zero(p)).map(log).collect()
-}
-
 /// How long it takes until what is left of the transients is about `level`, or until an unstable
 /// response has grown a thousandfold.
 fn horizon(poles: &[C], ts: f64, level: f64) -> f64 {
-    let poles = continuous(poles, ts);
+    // A pole at z = 0 vanishes at once.
+    let poles: Vec<C> = poles.iter().filter(|p| ts == 0.0 || !is_zero(p)).map(|p| continuous(*p, ts)).collect();
     let fastest = poles.iter().map(|p| p.abs()).fold(0.0, f64::max);
     let still = |p: &C| p.re.abs() <= 1e-7 * fastest;
     let growth = poles.iter().filter(|p| !still(p)).map(|p| p.re).fold(0.0, f64::max);
@@ -205,14 +187,15 @@ fn resolution(poles: &[C], last: f64) -> f64 {
 
 // ---- simulation ----------------------------------------------------------------------------
 
-fn respond(it: &mut Interpreter, kind: Kind, m: &Tf, span: &Span) -> R<Response> {
+/// The response of a model; its poles only matter when the step is automatic.
+fn respond(it: &mut Interpreter, input: Input, m: &Tf, poles: &[C], span: &Span) -> R<Response> {
     let (start, first, dt, count) = match *span {
         Span::Samples(first, dt, count) => {
             check_period(m, dt)?;
             (0.0, first, dt, count)
         }
         Span::To(start, last) => {
-            let dt = if m.ts == 0.0 { resolution(&poles(m)?, last - start) } else { period(m.ts) };
+            let dt = if m.ts == 0.0 { resolution(poles, last - start) } else { period(m.ts) };
             let count = if m.ts == 0.0 { ((last - start) / dt).round() } else { ((last - start) / dt * (1.0 + 1e-12)).floor() };
             // A continuous response ends exactly at the final time.
             (start, 0.0, if m.ts == 0.0 { (last - start) / count } else { dt }, count as usize + 1)
@@ -223,15 +206,15 @@ fn respond(it: &mut Interpreter, kind: Kind, m: &Tf, span: &Span) -> R<Response>
     for (n, d) in m.num.iter().zip(&m.den) {
         let (b, a) = proper(n, d)?;
         y.push(if m.ts == 0.0 {
-            free_response(it, kind, &b, &a, first, dt, count)?
+            free_response(it, input, &b, &a, first, dt, count)?
         } else {
             let skipped = (first / dt).round() as usize;
-            let mut u = vec![if kind == Kind::Step { 1.0 } else { 0.0 }; skipped + count];
-            if kind == Kind::Impulse {
+            let mut u = vec![if input == Input::Step { 1.0 } else { 0.0 }; skipped + count];
+            if input == Input::Impulse {
                 // A pulse of unit area.
                 u[0] = 1.0 / dt;
             }
-            recursion(it, &b, &a, u)?.split_off(skipped)
+            recursion(&b, &a, u).split_off(skipped)
         });
     }
     Ok(Response { t: (0..count).map(|k| start + first + k as f64 * dt).collect(), y })
@@ -257,10 +240,19 @@ fn proper(n: &[C], d: &[C]) -> R<(Vec<f64>, Vec<f64>)> {
 }
 
 /// The difference equation of a discrete-time channel.
-fn recursion(it: &mut Interpreter, b: &[f64], a: &[f64], u: Vec<f64>) -> R<Vec<f64>> {
-    let row = |p: &[f64]| Value::Num(Matrix::row(p.to_vec()));
-    let y = it.call_function("filter", vec![row(b), row(a), Value::Num(Matrix::col(u))], 1)?;
-    Ok(y.into_iter().next().unwrap_or_else(Value::empty).to_matrix()?.data)
+fn recursion(b: &[f64], a: &[f64], mut u: Vec<f64>) -> Vec<f64> {
+    let n = a.len() - 1;
+    // The transposed direct form; the last entry of the state stays 0.
+    let mut state = vec![0.0; n + 1];
+    for v in &mut u {
+        let input = *v;
+        let output = b[0] * input + state[0];
+        for k in 1..=n {
+            state[k - 1] = b[k] * input + state[k] - a[k] * output;
+        }
+        *v = output;
+    }
+    u
 }
 
 /// The companion form of a channel, by columns: x' = A x + e1 r u, y = c x + d u. Measuring time
@@ -314,17 +306,17 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 /// The step response, whose constant input is one more state, or the impulse response, which
 /// starts at x = b. The impulse that a direct term adds at t = 0 is left out.
-fn free_response(it: &mut Interpreter, kind: Kind, b: &[f64], a: &[f64], first: f64, dt: f64, count: usize) -> R<Vec<f64>> {
+fn free_response(it: &mut Interpreter, input: Input, b: &[f64], a: &[f64], first: f64, dt: f64, count: usize) -> R<Vec<f64>> {
     let s = companion(b, a);
     let n = s.n;
-    let (size, m, mut x, c) = match kind {
-        _ if n == 0 => return Ok(vec![if kind == Kind::Step { s.d } else { 0.0 }; count]),
-        Kind::Impulse => {
+    let (size, m, mut x, c) = match input {
+        _ if n == 0 => return Ok(vec![if input == Input::Step { s.d } else { 0.0 }; count]),
+        Input::Impulse => {
             let mut x = vec![0.0; n];
             x[0] = s.r;
             (n, s.a, x, s.c)
         }
-        Kind::Step => {
+        Input::Step => {
             let size = n + 1;
             let mut m = vec![0.0; size * size];
             for j in 0..n {
@@ -418,7 +410,7 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
         for (k, (n, d)) in m.num.iter().zip(&m.den).enumerate() {
             let (b, a) = proper(n, d)?;
             let u = inputs[k / ny];
-            let part = if m.ts == 0.0 { forced_response(it, &b, &a, u, dt, lines.unwrap_or_else(|| is_smooth(u)))? } else { recursion(it, &b, &a, u.to_vec())? };
+            let part = if m.ts == 0.0 { forced_response(it, &b, &a, u, dt, lines.unwrap_or_else(|| is_smooth(u)))? } else { recursion(&b, &a, u.to_vec()) };
             y[k % ny].iter_mut().zip(part).for_each(|(sum, v)| *sum += v);
         }
         responses.push(Response { t: t.clone(), y });
@@ -469,7 +461,7 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
                 } else {
                     Span::To(0.0, last)
                 };
-                let r = respond(it, Kind::Step, &m, &span)?;
+                let r = respond(it, Input::Step, &m, &p, &span)?;
                 for (k, y) in r.y.iter().enumerate() {
                     let last = dc_gain(&m.num[k], &m.den[k], m.ts).re;
                     table.push(characteristics(&r.t, y, 0.0, last, &limits, m.ts == 0.0));

@@ -2,7 +2,7 @@
 
 use super::analysis::{is_stable, ratio_at};
 use super::class::{from_object, is_tf};
-use super::freqresp::{crossing, loci, sweep, Channel, Sweep};
+use super::freqresp::{crossing, loci, nyquist_frequency, sweep, Channel, Sweep};
 use super::model::Tf;
 use super::plots;
 use super::timeresp::Entry;
@@ -19,7 +19,7 @@ pub const NAMES: &[&str] = &["margin"];
 type R<T> = Result<T, LangError>;
 
 /// The gain margin (not in dB) at `wcg` and the phase margin in degrees at `wcp`.
-pub(super) struct Margins {
+pub(crate) struct Margins {
     pub gm: f64,
     pub pm: f64,
     pub wcg: f64,
@@ -35,7 +35,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
     let found = match a {
         [Value::Object(o), rest @ ..] if is_tf(o) => {
             let model = from_object(o)?;
-            if (model.ny, model.nu) != (1, 1) {
+            if !model.is_siso() {
                 return rt("margin needs a model with one input and one output.");
             }
             let sweep = match rest {
@@ -48,8 +48,9 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
                 warn(it, "The closed-loop system is unstable.");
             }
             if nargout == 0 {
-                let loci = loci(&[&model], &sweep)?;
-                plots::bode(it, &[Entry { model, style: None }], &loci, Some(&found))?;
+                let entry = Entry { model, style: None };
+                let loci = loci(&[&entry.model], &sweep)?;
+                plots::bode(it, std::slice::from_ref(&entry), &loci, Some(&found))?;
                 return Ok(Some(Vec::new()));
             }
             found
@@ -92,7 +93,7 @@ fn of_model(m: &Tf) -> R<Margins> {
     let h: Vec<C> = w.iter().map(|&w| c.at(w)).collect();
     let (mut gains, mut phases) = (Vec::new(), Vec::new());
     // The ends of the range: w = 0, and the Nyquist frequency or infinity.
-    let end = c.nyquist_frequency();
+    let end = nyquist_frequency(m.ts);
     let last = if end.is_finite() { c.at(end) } else { ratio_at(&m.num[0], &m.den[0], C::new(f64::INFINITY, 0.0)) };
     for (h, w) in [(c.at(0.0), 0.0), (last, end)] {
         if h.im == 0.0 && h.re < 0.0 && h.re.is_finite() {

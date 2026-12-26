@@ -14,8 +14,10 @@ use crate::error::{rt, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::value::*;
 
+type R<T> = Result<T, LangError>;
+
 /// The methods implemented here.
-pub(super) const METHODS: &[&str] = &["get", "set", "size", "ndims", "order", "isct", "isdt", "isempty", "isproper", "issiso", "isstatic", "isreal", "isfinite"];
+pub(crate) const METHODS: &[&str] = &["get", "set", "size", "ndims", "order", "isct", "isdt", "isempty", "isproper", "issiso", "isstatic", "isreal", "isfinite"];
 
 /// Every property MATLAB gives a tf, so that an abbreviation is ambiguous here when it is there.
 const ALL_PROPS: &[&str] = &[
@@ -24,7 +26,7 @@ const ALL_PROPS: &[&str] = &[
 ];
 
 /// The full name of a property given in any case or abbreviated (`num`, `den`).
-pub fn property(name: &str) -> Result<&'static str, LangError> {
+pub fn property(name: &str) -> R<&'static str> {
     let lower = name.to_ascii_lowercase();
     let full = match ALL_PROPS.iter().find(|p| p.to_ascii_lowercase() == lower) {
         Some(p) => p,
@@ -41,7 +43,7 @@ pub fn property(name: &str) -> Result<&'static str, LangError> {
 }
 
 /// `G.name = value`, for a full property name.
-pub fn assign_property(o: &Object, name: &str, value: Value) -> Result<Value, LangError> {
+pub fn assign_property(o: &Object, name: &str, value: Value) -> R<Value> {
     Ok(to_value(&changed(&from_object(o)?, &[(name, value)])?))
 }
 
@@ -50,7 +52,7 @@ pub fn set_names_variable(it: &Interpreter, name: &str, args: &[Expr]) -> bool {
     name == "set" && matches!(args.first(), Some(Expr::Ident(v)) if matches!(it.get_var(v), Some(Value::Object(o)) if is_tf(o)))
 }
 
-pub(super) fn call(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], nargout: usize) -> Result<Vec<Value>, LangError> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     match which {
         "get" => return get(it, m, rest, nargout),
         "set" => return set(it, m, rest, nargout),
@@ -70,7 +72,7 @@ pub(super) fn call(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], na
         "isdt" => m.ts != 0.0 || m.is_static(),
         "isempty" => m.num.is_empty(),
         "isproper" => return Ok(vec![Value::bool(m.is_proper()), to_value(m)]),
-        "issiso" => (m.ny, m.nu) == (1, 1),
+        "issiso" => m.is_siso(),
         "isstatic" => m.is_static(),
         "isreal" => m.is_real(),
         "isfinite" => m.is_finite(),
@@ -80,7 +82,7 @@ pub(super) fn call(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], na
 }
 
 /// `size(G)` shows a sentence; with outputs it gives the numbers of outputs and inputs.
-fn size(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> Result<Vec<Value>, LangError> {
+fn size(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let dim = |k: usize| [m.ny, m.nu].get(k).copied().unwrap_or(1) as f64;
     match (rest, nargout) {
         ([], 0) => {
@@ -99,7 +101,7 @@ fn size(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> Result<
 
 /// `get(G)` lists the properties, `s = get(G)` gives them as a structure and `get(G,name)` one of
 /// them.
-fn get(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> Result<Vec<Value>, LangError> {
+fn get(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let Value::Object(o) = to_value(m) else { unreachable!("a tf is an object") };
     let props: Vec<(&str, Value)> = super::class::PROPS.iter().map(|p| (*p, o.get(p).unwrap_or_else(Value::empty))).collect();
     match rest {
@@ -137,7 +139,7 @@ fn listed(v: &Value, f: NumFormat) -> String {
 
 /// `H = set(G,name,value,...)` gives the changed model; without an output, the variable itself is
 /// changed.
-fn set(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> Result<Vec<Value>, LangError> {
+fn set(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let variable = std::mem::take(&mut it.arg_names).into_iter().next().flatten();
     if rest.is_empty() || rest.len() % 2 != 0 {
         return rt("The properties to set must come in pairs of name and value.");
@@ -166,7 +168,7 @@ fn set(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> Result<V
 
 /// The model with some properties replaced. They are taken together, because the sample time and
 /// the variable decide how the coefficients are read.
-fn changed(m: &Tf, pairs: &[(&str, Value)]) -> Result<Tf, LangError> {
+fn changed(m: &Tf, pairs: &[(&str, Value)]) -> R<Tf> {
     let given = |p: &str| pairs.iter().rev().find(|(n, _)| *n == p).map(|(_, v)| v);
     let ts = given("Ts").map_or(Ok(m.ts), sample_time)?;
     let variable = match given("Variable") {

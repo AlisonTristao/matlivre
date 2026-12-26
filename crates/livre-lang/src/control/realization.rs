@@ -6,6 +6,8 @@ use crate::interp::Interpreter;
 use crate::ops::matmul_any;
 use crate::value::*;
 
+type R<T> = Result<T, LangError>;
+
 pub const NAMES: &[&str] = &["ctrb", "obsv"];
 
 pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
@@ -36,7 +38,7 @@ pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> R
 }
 
 /// `[B A*B A^2*B ... A^(n-1)*B]` for an n-by-n `a`.
-fn krylov(a: &Matrix, b: &Matrix) -> Result<Matrix, LangError> {
+fn krylov(a: &Matrix, b: &Matrix) -> R<Matrix> {
     let n = a.rows();
     let (mut re, mut im) = (Vec::new(), Vec::new());
     let mut block = b.clone();

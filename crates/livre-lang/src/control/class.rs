@@ -11,9 +11,11 @@ use crate::value::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+type R<T> = Result<T, LangError>;
+
 pub const NAMES: &[&str] = &["matlivre_tf_method"];
 
-pub(super) const PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
+pub(crate) const PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
 /// The methods implemented here; `all_methods` has those of the other modules too.
 const METHODS: &[&str] = &["tfdata", "disp"];
 /// The classes `isa` also accepts for a tf.
@@ -54,12 +56,12 @@ pub fn is_tf(o: &Object) -> bool {
 
 // ---- object <-> model ----------------------------------------------------------------------
 
-pub(super) fn to_value(m: &Tf) -> Value {
+pub(crate) fn to_value(m: &Tf) -> Value {
     let props = vec![cell_of(m, &m.num), cell_of(m, &m.den), Value::chars(m.variable.text()), Value::num(m.ts)];
     Value::Object(Object { class: tf_class(), props: Rc::new(RefCell::new(props)) })
 }
 
-pub(super) fn from_object(o: &Object) -> Result<Tf, LangError> {
+pub(crate) fn from_object(o: &Object) -> R<Tf> {
     let get = |p: &str| o.get(p).unwrap_or_else(Value::empty);
     let (ny, nu, num) = channels(&get("Numerator"))?;
     let (_, _, den) = channels(&get("Denominator"))?;
@@ -69,7 +71,7 @@ pub(super) fn from_object(o: &Object) -> Result<Tf, LangError> {
 }
 
 /// The coefficients of every channel, as an ny-by-nu cell array of row vectors.
-pub(super) fn cell_of(m: &Tf, polys: &[Poly]) -> Value {
+pub(crate) fn cell_of(m: &Tf, polys: &[Poly]) -> Value {
     Value::Cell(CellArray::new(m.ny, m.nu, polys.iter().map(row_of).collect()))
 }
 
@@ -78,7 +80,7 @@ fn row_of(p: &Poly) -> Value {
 }
 
 /// The size and the coefficients in a cell array of row vectors, or in one row vector.
-pub(super) fn channels(v: &Value) -> Result<(usize, usize, Vec<Poly>), LangError> {
+pub(crate) fn channels(v: &Value) -> R<(usize, usize, Vec<Poly>)> {
     match v {
         Value::Cell(c) if c.dims.len() == 2 => Ok((c.rows(), c.cols(), c.data.iter().map(poly_of).collect::<Result<_, _>>()?)),
         Value::Cell(_) => rt("Arrays of models are not supported yet."),
@@ -86,14 +88,14 @@ pub(super) fn channels(v: &Value) -> Result<(usize, usize, Vec<Poly>), LangError
     }
 }
 
-fn poly_of(v: &Value) -> Result<Poly, LangError> {
+fn poly_of(v: &Value) -> R<Poly> {
     match v {
         Value::Num(m) if m.kind != Kind::Char && m.is_2d() && m.rows() == 1 && !m.is_empty() => Ok(entries(m)),
         _ => rt("Numerators and denominators must be nonempty numeric row vectors, or cell arrays of them."),
     }
 }
 
-pub(super) fn entries(m: &Matrix) -> Vec<C> {
+pub(crate) fn entries(m: &Matrix) -> Vec<C> {
     (0..m.numel()).map(|i| C::new(m.data[i], m.im_at(i))).collect()
 }
 
@@ -108,7 +110,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
     let (which, wanted) = (which.text()?, wanted.as_usize()?);
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
-        return one(Value::Cell(CellArray::row(interconnect::call(&which, args)?)));
+        return one(Value::Cell(CellArray::row(interconnect::method(&which, args)?)));
     }
     if timeresp::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(timeresp::method(it, &which, args, wanted)?)));
@@ -127,14 +129,14 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
             Vec::new()
         }
         other if analysis::METHODS.contains(&other) => analysis::method(it, other, &m, rest, wanted)?,
-        other => access::call(it, other, &m, rest, wanted)?,
+        other => access::method(it, other, &m, rest, wanted)?,
     };
     one(Value::Cell(CellArray::row(outputs)))
 }
 
 /// `[num,den,Ts] = tfdata(G)`; with `'v'`, a model of one channel gives row vectors instead of
 /// cell arrays.
-fn tfdata(m: &Tf, options: &[Value]) -> Result<Vec<Value>, LangError> {
+fn tfdata(m: &Tf, options: &[Value]) -> R<Vec<Value>> {
     let vectors = match options {
         [] => false,
         [v] if v.is_text() && v.text()?.eq_ignore_ascii_case("v") => true,

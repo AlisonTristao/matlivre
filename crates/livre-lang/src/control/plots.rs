@@ -1,9 +1,9 @@
 //! The plots that the response functions draw when they are called without outputs.
 
-use super::analysis::{dc_gain, is_stable, poles};
-use super::freqresp::{Channel, Locus};
+use super::analysis::{dc_gain, is_stable};
+use super::freqresp::{nyquist_frequency, Locus};
 use super::margins::Margins;
-use super::timeresp::{period, Entry, Kind, Response};
+use super::timeresp::{Entry, Input, Response};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
 use crate::error::LangError;
@@ -14,9 +14,10 @@ use crate::value::*;
 type R<T> = Result<T, LangError>;
 
 /// `step` and `impulse`: one axes for each pair of output and input.
-pub(super) fn responses(it: &mut Interpreter, kind: Kind, entries: &[Entry], all: &[Response]) -> R<()> {
-    let title = if kind == Kind::Step { "Step Response" } else { "Impulse Response" };
+pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], poles: &[Vec<C>], all: &[Response]) -> R<()> {
+    let title = if input == Input::Step { "Step Response" } else { "Impulse Response" };
     let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
+    let settles: Vec<bool> = entries.iter().zip(poles).map(|(e, p)| is_stable(p, e.model.ts)).collect();
     for i in 0..ny {
         for j in 0..nu {
             let k = i + j * ny;
@@ -26,12 +27,12 @@ pub(super) fn responses(it: &mut Interpreter, kind: Kind, entries: &[Entry], all
             }
             // A dotted line at the value each response settles at.
             let mut settled = 0;
-            for (e, r) in entries.iter().zip(all) {
+            for ((e, r), settles) in entries.iter().zip(all).zip(&settles) {
                 let m = &e.model;
-                if !is_stable(&poles(m)?, m.ts) || r.t.is_empty() {
+                if !settles || r.t.is_empty() {
                     continue;
                 }
-                let v = if kind == Kind::Step { dc_gain(&m.num[k], &m.den[k], m.ts).re } else { 0.0 };
+                let v = if input == Input::Step { dc_gain(&m.num[k], &m.den[k], m.ts).re } else { 0.0 };
                 args.extend([real_row(vec![r.t[0], r.t[r.t.len() - 1]]), real_row(vec![v, v]), Value::chars("k:")]);
                 settled += 1;
             }
@@ -42,7 +43,7 @@ pub(super) fn responses(it: &mut Interpreter, kind: Kind, entries: &[Entry], all
 }
 
 /// `lsim`: one axes for each output, with the inputs in gray.
-pub(super) fn simulation(it: &mut Interpreter, entries: &[Entry], all: &[Response], inputs: &[&[f64]]) -> R<()> {
+pub(crate) fn simulation(it: &mut Interpreter, entries: &[Entry], all: &[Response], inputs: &[&[f64]]) -> R<()> {
     let ny = entries[0].model.ny;
     for i in 0..ny {
         let mut args = Vec::new();
@@ -110,7 +111,7 @@ fn heading(it: &mut Interpreter, title: &str, several: bool) -> R<()> {
 
 /// `bode`: for each pair of output and input, the magnitude in dB above the phase in degrees.
 /// `margins` marks the stability margins of a model of one channel.
-pub(super) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], margins: Option<&Margins>) -> R<()> {
+pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], margins: Option<&Margins>) -> R<()> {
     let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
     let db = |h: f64| 20.0 * h.log10();
     let highest = loci.iter().flat_map(|l| l.w.last()).copied().fold(0.0, f64::max);
@@ -136,7 +137,7 @@ pub(super) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], marg
                     aids += 1;
                 };
                 for e in entries.iter().filter(|e| e.model.ts != 0.0) {
-                    let end = std::f64::consts::PI / period(e.model.ts);
+                    let end = nyquist_frequency(e.model.ts);
                     aid([end, end], [bottom, top], "k-");
                 }
                 if let Some(m) = margins {
@@ -208,7 +209,7 @@ fn phase_ticks(it: &mut Interpreter, bottom: f64, top: f64) -> R<()> {
 
 /// `nyquist`: the response at positive and at negative frequencies, and the point -1. `whole`
 /// adds both ends, zero and infinite frequency.
-pub(super) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], whole: bool) -> R<()> {
+pub(crate) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], whole: bool) -> R<()> {
     let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
     for i in 0..ny {
         for j in 0..nu {
@@ -216,15 +217,18 @@ pub(super) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], w
             let mut args = Vec::new();
             let mut limit: Option<f64> = None;
             for (e, l) in entries.iter().zip(loci) {
-                let c = Channel::new(&e.model, k)?;
-                let mut w: Vec<f64> = l.w.iter().copied().filter(|w| *w > 0.0).collect();
+                let c = &l.channels[k];
+                let mut half: Vec<(f64, C)> = l.w.iter().copied().zip(l.h[k].iter().copied()).filter(|(w, _)| *w > 0.0).collect();
                 if whole {
-                    w.insert(0, 0.0);
+                    half.insert(0, (0.0, c.at(0.0)));
                     if e.model.ts == 0.0 {
-                        w.push(f64::INFINITY);
+                        half.push((f64::INFINITY, c.at(f64::INFINITY)));
                     }
                 }
-                let h: Vec<C> = w.iter().rev().map(|w| -w).chain(w.iter().copied()).map(|w| c.at(w)).collect();
+                // With real coefficients, the response at -w is the conjugate of the one at w.
+                let real = e.model.is_real();
+                let mirrored = half.iter().rev().map(|&(w, h)| if real { h.conj() } else { c.at(-w) });
+                let h: Vec<C> = mirrored.chain(half.iter().map(|p| p.1)).collect();
                 // The contour is broken at a pole on it.
                 let part = |f: fn(&C) -> f64| h.iter().map(|h| if h.abs().is_finite() { f(h) } else { f64::NAN }).collect::<Vec<_>>();
                 args.extend([real_col(part(|h| h.re)), real_col(part(|h| h.im))]);

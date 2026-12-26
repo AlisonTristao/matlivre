@@ -6,18 +6,31 @@
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 
+type R<T> = Result<T, LangError>;
+
 /// Polynomial coefficients in descending powers of s or z.
-pub(super) type Poly = Vec<C>;
+pub(crate) type Poly = Vec<C>;
 
-const ZERO: C = C::new(0.0, 0.0);
+pub(crate) const ZERO: C = C::new(0.0, 0.0);
+pub(crate) const ONE: C = C::new(1.0, 0.0);
 
-pub(super) fn is_zero(c: &C) -> bool {
+pub(crate) fn is_zero(c: &C) -> bool {
     c.re == 0.0 && c.im == 0.0
+}
+
+/// The first coefficient that is not zero.
+pub(crate) fn leading(p: &[C]) -> C {
+    p.iter().copied().find(|c| !is_zero(c)).unwrap_or(ZERO)
+}
+
+/// The sampling period of a discrete-time model; an unspecified one counts samples.
+pub(crate) fn period(ts: f64) -> f64 {
+    if ts < 0.0 { 1.0 } else { ts }
 }
 
 /// The variable a transfer function is written in.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Variable {
+pub(crate) enum Variable {
     S,
     P,
     Z,
@@ -72,7 +85,7 @@ impl Variable {
 /// A transfer function matrix with `ny` outputs and `nu` inputs. The numerator and denominator of
 /// a channel always have the same length, and at least one of the leading coefficients is not zero.
 #[derive(Clone)]
-pub(super) struct Tf {
+pub(crate) struct Tf {
     pub ny: usize,
     pub nu: usize,
     pub num: Vec<Poly>,
@@ -84,7 +97,7 @@ pub(super) struct Tf {
 
 impl Tf {
     /// Checks and aligns the coefficients, given as the user writes them for `variable`.
-    pub fn new(ny: usize, nu: usize, num: Vec<Poly>, den: Vec<Poly>, variable: Variable, ts: f64) -> Result<Tf, LangError> {
+    pub fn new(ny: usize, nu: usize, num: Vec<Poly>, den: Vec<Poly>, variable: Variable, ts: f64) -> R<Tf> {
         let mut tf = Tf { ny, nu, num, den, variable, ts };
         for (n, d) in tf.num.iter_mut().zip(tf.den.iter_mut()) {
             if d.iter().all(is_zero) {
@@ -93,6 +106,11 @@ impl Tf {
             align(n, d, variable.is_inverse());
         }
         Ok(tf)
+    }
+
+    /// One input and one output.
+    pub fn is_siso(&self) -> bool {
+        (self.ny, self.nu) == (1, 1)
     }
 
     /// Only gains: no poles and no zeros.
