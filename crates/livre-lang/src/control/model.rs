@@ -1,0 +1,116 @@
+//! The data of a transfer function model, without the interpreter.
+//!
+//! Channels are stored by column, like MATLAB arrays: entry (i, j), from input j to output i, is
+//! at `i + j * ny`.
+
+use crate::cplx::C;
+use crate::error::{rt, LangError};
+
+/// Polynomial coefficients in descending powers of s or z.
+pub(super) type Poly = Vec<C>;
+
+const ZERO: C = C::new(0.0, 0.0);
+
+fn is_zero(c: &C) -> bool {
+    c.re == 0.0 && c.im == 0.0
+}
+
+/// The variable a transfer function is written in.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Variable {
+    S,
+    P,
+    Z,
+    Q,
+    ZInv,
+    QInv,
+}
+
+impl Variable {
+    pub fn parse(s: &str) -> Option<Variable> {
+        Some(match s {
+            "s" => Variable::S,
+            "p" => Variable::P,
+            "z" => Variable::Z,
+            "q" => Variable::Q,
+            "z^-1" => Variable::ZInv,
+            "q^-1" => Variable::QInv,
+            _ => return None,
+        })
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Variable::S => "s",
+            Variable::P => "p",
+            Variable::Z => "z",
+            Variable::Q => "q",
+            Variable::ZInv => "z^-1",
+            Variable::QInv => "q^-1",
+        }
+    }
+
+    /// The letter powers are written with.
+    pub fn letter(self) -> &'static str {
+        &self.text()[..1]
+    }
+
+    /// Whether coefficients are written in ascending powers of the inverse variable.
+    pub fn is_inverse(self) -> bool {
+        matches!(self, Variable::ZInv | Variable::QInv)
+    }
+
+    pub fn is_continuous(self) -> bool {
+        matches!(self, Variable::S | Variable::P)
+    }
+
+    pub fn default_for(ts: f64) -> Variable {
+        if ts == 0.0 { Variable::S } else { Variable::Z }
+    }
+}
+
+/// A transfer function matrix with `ny` outputs and `nu` inputs. The numerator and denominator of
+/// a channel always have the same length, and at least one of the leading coefficients is not zero.
+#[derive(Clone)]
+pub(super) struct Tf {
+    pub ny: usize,
+    pub nu: usize,
+    pub num: Vec<Poly>,
+    pub den: Vec<Poly>,
+    pub variable: Variable,
+    /// Sample time: 0 in continuous time, -1 in discrete time when it is not specified.
+    pub ts: f64,
+}
+
+impl Tf {
+    /// Checks and aligns the coefficients, given as the user writes them for `variable`.
+    pub fn new(ny: usize, nu: usize, num: Vec<Poly>, den: Vec<Poly>, variable: Variable, ts: f64) -> Result<Tf, LangError> {
+        let mut tf = Tf { ny, nu, num, den, variable, ts };
+        for (n, d) in tf.num.iter_mut().zip(tf.den.iter_mut()) {
+            if d.iter().all(is_zero) {
+                return rt("The denominator of a transfer function cannot be zero.");
+            }
+            align(n, d, variable.is_inverse());
+        }
+        Ok(tf)
+    }
+
+    /// Only gains: no poles and no zeros.
+    pub fn is_static(&self) -> bool {
+        self.den.iter().all(|d| d.len() == 1)
+    }
+}
+
+/// Pads the shorter polynomial with zeros and drops the leading zeros both share. In powers of
+/// z^-1 the first coefficients correspond (`1 + 2 z^-1`), otherwise the last ones do.
+fn align(n: &mut Poly, d: &mut Poly, inverse: bool) {
+    let len = n.len().max(d.len());
+    for p in [&mut *n, &mut *d] {
+        let zeros = vec![ZERO; len - p.len()];
+        let at = if inverse { p.len() } else { 0 };
+        p.splice(at..at, zeros);
+    }
+    let shared = n.iter().zip(d.iter()).take_while(|(a, b)| is_zero(a) && is_zero(b)).count();
+    n.drain(..shared);
+    d.drain(..shared);
+}

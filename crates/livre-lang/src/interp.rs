@@ -970,6 +970,10 @@ impl Interpreter {
             return Ok(());
         }
         if let Value::Object(o) = v {
+            if let Some(text) = crate::control::display::object_text(name, o, self.command_window) {
+                self.emit(OutputKind::Value { name: name.to_string(), text });
+                return Ok(());
+            }
             if let Some(t) = crate::settings::node_text(self, o) {
                 self.emit(OutputKind::Value { name: name.to_string(), text: format!("{name} = \n{t}") });
                 return Ok(());
@@ -1601,6 +1605,9 @@ impl Interpreter {
                     }
                     if o.class.name == "LinearModel" {
                         return rt(format!("The {f} property for class LinearModel is read-only."));
+                    }
+                    if crate::control::class::is_tf(&o) {
+                        return rt("Changing the properties of a tf model is not supported yet.");
                     }
                     if o.class.name == "digitalFilter" {
                         return rt("You cannot change the specifications of a digital filter.

@@ -79,3 +79,90 @@ fn ctrb_and_obsv_refuse_wrong_input() {
     assert_eq!(shown("ctrb(eye(2))"), ["Error: Not enough input arguments."]);
     assert_eq!(shown("obsv(1,2,3)"), ["Error: Too many input arguments."]);
 }
+
+// ---- tf ------------------------------------------------------------------------------------
+
+#[test]
+fn tf_display_reference_examples() {
+    assert_eq!(shown("sys = tf(1,[2,3,4])"), ["sys =\n \n         1\n  ---------------\n  2 s^2 + 3 s + 4\n \nContinuous-time transfer function."]);
+    assert_eq!(
+        shown("sys = tf([2,0],[4,0,3,-1],0.1)"),
+        ["sys =\n \n        2 z\n  ---------------\n  4 z^3 + 3 z - 1\n \nSample time: 0.1 seconds\nDiscrete-time transfer function."]
+    );
+    assert_eq!(shown("s = tf('s')"), ["s =\n \n  s\n \nContinuous-time transfer function."]);
+    assert_eq!(shown("z = tf('z',0.1)"), ["z =\n \n  z\n \nSample time: 0.1 seconds\nDiscrete-time transfer function."]);
+    assert_eq!(
+        shown("sys2 = tf([1,0,0],[1,2,3],0.1,'Variable','z^-1')"),
+        ["sys2 =\n \n           1\n  -------------------\n  1 + 2 z^-1 + 3 z^-2\n \nSample time: 0.1 seconds\nDiscrete-time transfer function."]
+    );
+}
+
+#[test]
+fn tf_display_of_several_channels() {
+    assert_eq!(
+        shown("sys = tf({1 [1 0];[-1 2] 3},[1 0.3],0.2)"),
+        ["sys =\n \n  From input 1 to output...\n          1\n   1:  -------\n       z + 0.3\n \n       -z + 2\n   2:  -------\n       z + 0.3\n \n  From input 2 to output...\n          z\n   1:  -------\n       z + 0.3\n \n          3\n   2:  -------\n       z + 0.3\n \nSample time: 0.2 seconds\nDiscrete-time transfer function."]
+    );
+    assert_eq!(
+        shown("sys = tf({[1 -1];[1 2]},{[1 1];[1 4 5]})"),
+        ["sys =\n \n  From input to output...\n       s - 1\n   1:  -----\n       s + 1\n \n           s + 2\n   2:  -------------\n       s^2 + 4 s + 5\n \nContinuous-time transfer function."]
+    );
+    assert_eq!(
+        shown("sys1 = tf([2,4;3,5])"),
+        ["sys1 =\n \n  From input 1 to output...\n   1:  2\n \n   2:  3\n \n  From input 2 to output...\n   1:  4\n \n   2:  5\n \nStatic gain."]
+    );
+}
+
+#[test]
+fn tf_disp_and_command_window() {
+    assert_eq!(shown("G = tf(1,[1 1]);\ndisp(G)"), ["    1\n  -----\n  s + 1\n \nContinuous-time transfer function.\n"]);
+    let mut it = Interpreter::new();
+    it.command_window = true;
+    it.run_source("G = tf(1,[1 1])").unwrap();
+    let texts: Vec<String> = it.take_outputs().into_iter().filter_map(|o| if let OutputKind::Value { text, .. } = o.kind { Some(text) } else { None }).collect();
+    assert_eq!(texts, ["\nG =\n \n    1\n  -----\n  s + 1\n \nContinuous-time transfer function.\n"]);
+}
+
+#[test]
+fn tfdata_gives_aligned_coefficients() {
+    // The shorter polynomial is padded, and leading zeros both share are dropped.
+    holds("[n,d] = tfdata(tf(1,[1 2 3]),'v');\nassert(isequal(n,[0 0 1]) && isequal(d,[1 2 3]))\n");
+    holds("[n,d] = tfdata(tf([0 0 3],[0 1 4]),'v');\nassert(isequal(n,[0 3]) && isequal(d,[1 4]))\n");
+    // 1 / (1 - 0.5 z^-1) = z / (z - 0.5)
+    holds("[n,d,Ts] = tfdata(tf(1,[1 -0.5],0.1,'Variable','z^-1'),'v');\nassert(isequal(n,[1 0]) && isequal(d,[1 -0.5]) && Ts == 0.1)\n");
+    holds("[n,d,Ts] = tfdata(tf(1,[1 2]));\nassert(isequal(n,{[0 1]}) && isequal(d,{[1 2]}) && Ts == 0)\n");
+    holds("[n,d] = tfdata(tf({1 [1 0]},[1 3]));\nassert(isequal(n,{[0 1] [1 0]}) && isequal(d,{[1 3] [1 3]}))\n");
+}
+
+#[test]
+fn tf_class_and_properties() {
+    holds("G = tf(1,[1 2],0.5);\nassert(strcmp(class(G),'tf') && isa(G,'lti') && isequal(G.Denominator,{[1 2]}) && G.Ts == 0.5 && strcmp(G.Variable,'z'))\n");
+    holds("H = tf(tf(1,[1 2]));\nassert(isequal(H.Numerator,{[0 1]}))\nz = tf('z');\nassert(z.Ts == -1)\n");
+}
+
+#[test]
+fn tf_refuses_wrong_input() {
+    for (src, part) in [
+        ("tf(1,[0 0])", "cannot be zero"),
+        ("tf(1,[])", "row vectors"),
+        ("tf([1;2],[1 2])", "row vectors"),
+        ("tf({1 2},{1;2})", "same size"),
+        ("tf('w')", "not a transfer function variable"),
+        ("tf('s',0.1)", "continuous-time"),
+        ("tf(1,[1 2],'Variable','z')", "discrete-time"),
+        ("tf(1,[1 2],-3)", "sample time"),
+        ("tf(1,[1 2],'InputName','u')", "not supported yet"),
+        ("G = tf(1,[1 2]);\nG.Ts = 1;", "not supported yet"),
+    ] {
+        let out = shown(src);
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+}
+
+#[test]
+fn tf_does_not_get_in_the_way() {
+    // A variable or a function of the user called tf wins, and digitalFilter keeps its own tf.
+    holds("tf = true;\nassert(tf)\n");
+    holds("assert(tf(2) == 4)\nfunction y = tf(x)\n  y = 2*x;\nend\n");
+    holds("d = designfilt('lowpassfir','FilterOrder',4,'CutoffFrequency',0.3);\n[b,a] = tf(d);\nassert(isnumeric(b) && numel(b) == 5)\n");
+}

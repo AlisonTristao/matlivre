@@ -4,6 +4,10 @@
 //! The definitions follow the function reference at mathworks.com/help/control (R2023b).
 
 pub mod analysis;
+pub mod class;
+pub mod construct;
+pub mod display;
+mod model;
 pub mod realization;
 
 use crate::builtins::Ret;
@@ -17,6 +21,12 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
     }
     if realization::NAMES.contains(&name) {
         return realization::call(it, name, a, nargout);
+    }
+    if construct::NAMES.contains(&name) {
+        return construct::call(it, name, a, nargout);
+    }
+    if class::NAMES.contains(&name) {
+        return class::call(it, name, a, nargout);
     }
     Ok(None)
 }
