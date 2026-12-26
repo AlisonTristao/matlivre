@@ -456,3 +456,94 @@ fn responses_refuse_wrong_input() {
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
     }
 }
+
+// ---- frequency responses ---------------------------------------------------------------------
+
+#[test]
+fn bode_against_formulas() {
+    holds("w = [0.1 1 10 100];\n[mag,phase,wout] = bode(tf(1,[1 1]),w);\nassert(isequal(size(mag),[1 1 4]) && isequal(wout,w'))\nassert(max(abs(squeeze(mag)-1./sqrt(1+w'.^2))) < 1e-14 && max(abs(squeeze(phase)+atand(w'))) < 1e-12)\n");
+    // The phase goes on below -180 degrees, and integrators and a negative gain start it off.
+    holds("f = @(G,w) reshape(nthargout2(G,w),1,[]);\nassert(max(abs(f(tf(1,[1 3 3 1]),[1 100])+3*atand([1 100]))) < 1e-9)\nassert(max(abs(f(tf(1,[1 0 0 0]),[0.1 10])+270)) < 1e-9)\nassert(abs(f(tf(-1,[1 1]),1e-6)-180) < 1e-3 && abs(f(tf(1,[1 -1]),1e-6)+180) < 1e-3)\nassert(max(abs(f(tf(1,[1 0 4]),[1 3])-[0 -180])) < 1e-9)\nfunction p = nthargout2(G,w)\n  [~,p] = bode(G,w);\nend\n");
+    // Discrete time: z = e^(jwT).
+    holds("G = tf([0.04798 0.0464],[1 -1.81 0.9048],0.1);\nw = [1 5 20 31];\nz = exp(1i*w*0.1);\nh = (0.04798*z+0.0464)./(z.^2-1.81*z+0.9048);\n[m,p] = bode(G,w);\nassert(max(abs(squeeze(m).'-abs(h))) < 1e-12 && max(abs(exp(1i*pi/180*squeeze(p).')-h./abs(h))) < 1e-12)\n[~,p,w] = bode(G);\nassert(abs(w(end)-10*pi) < 1e-9 && max(abs(diff(squeeze(p)))) < 90 && abs(p(1)) < 5)\n");
+}
+
+#[test]
+fn bode_frequencies() {
+    holds("H = tf([1 0.1 7.5],[1 0.12 9 0 0]);\n[mag,phase,w] = bode(H);\nassert(issorted(w) && w(1) <= 0.3 && w(end) >= 30 && isequal(size(mag),[1 1 numel(w)]) && all(isfinite(phase(:))))\n[~,~,w] = bode(H,{1,100});\nassert(w(1) == 1 && w(end) == 100)\n");
+    // The resonance of 1/(s^2+2*z*s+1) is on the grid: its peak is 1/(2 z sqrt(1-z^2)).
+    holds("z = 1e-3;\nm = bode(tf(1,[1 2*z 1]));\nassert(abs(max(m(:))*2*z*sqrt(1-z^2)-1) < 1e-3)\n");
+    holds("M = tf({1 2 3;4 5 6},[1 1]);\nw = logspace(0,1,20);\n[mag,phase] = bode(M,w);\nassert(isequal(size(mag),[2 3 20]) && isequal(size(phase),[2 3 20]) && abs(mag(2,3,1)-6/sqrt(2)) < 1e-14)\n");
+}
+
+#[test]
+fn nyquist_against_formulas() {
+    holds("w = [0.5 1 2];\n[re,im,wout] = nyquist(tf([2 5 1],[1 2 3]),w);\ns = 1i*w;\nh = (2*s.^2+5*s+1)./(s.^2+2*s+3);\nassert(isequal(size(re),[1 1 3]) && isequal(wout,w') && max(abs(squeeze(re).'+1i*squeeze(im).'-h)) < 1e-14)\n[re,im] = nyquist(tf(1,[1 1]),-1);\nassert(abs(re-0.5) < 1e-15 && abs(im-0.5) < 1e-15)\n");
+}
+
+#[test]
+fn bandwidth_reference_examples() {
+    holds("assert(abs(bandwidth(tf(1,[1 1]))-0.9976) < 5e-5)\n% The state-space example as a transfer function.\nassert(abs(bandwidth(tf([1 3 3],[1 2 1]),-3.5)-0.8348) < 5e-5)\ndoc = [1.2712 1.9991 2.5298 2.9678 3.3493];\nfor m = 1:5\n  assert(abs(bandwidth(tf(m,[1 1 m]))-doc(m)) < 5e-5)\nend\n");
+    holds("% (s+2)/(s+1): |H|^2 = 4 r where r = 10^-0.3, so w^2 = 4 (1-r)/(4 r-1).\nr = 10^-0.3;\nassert(abs(bandwidth(tf([1 2],[1 1]))-sqrt(4*(1-r)/(4*r-1))) < 1e-12)\nassert(bandwidth(tf([2 1],[1 1])) == Inf && isnan(bandwidth(tf(1,[1 0]))))\n% First order with a pole at 1e6.\nassert(abs(bandwidth(tf(1,[1e-6 1]))/1e6-0.99763) < 1e-5)\n");
+}
+
+#[test]
+fn margin_reference_example() {
+    // The numbers of the page are up to 0.06 % away from the exact margins of these coefficients,
+    // which the second part checks on the response itself.
+    holds("[Gm,Pm,Wcg,Wcp] = margin(tf([0.04798 0.0464],[1 -1.81 0.9048],0.1));\nassert(max(abs([Gm Pm Wcg Wcp]./[2.0518 13.5634 5.4375 4.3547]-1)) < 1e-3)\nz = exp(0.1i*[Wcg Wcp]);\nh = (0.04798*z+0.0464)./(z.^2-1.81*z+0.9048);\nassert(abs(h(1)+1/Gm) < 1e-13 && abs(h(2)+exp(1i*pi/180*Pm)) < 1e-12)\n");
+}
+
+#[test]
+fn margin_against_formulas() {
+    // 1/(s(s+1)^2): the phase is -180 at w = 1, where the gain is 1/2.
+    holds("[Gm,Pm,Wcg,Wcp] = margin(tf(1,[1 2 1 0]));\nassert(abs(Gm-2) < 1e-12 && abs(Wcg-1) < 1e-12)\nassert(abs(Wcp*(Wcp^2+1)-1) < 1e-12 && abs(Pm-(90-2*atand(Wcp))) < 1e-10)\n");
+    // No crossings; a crossover far above the pole; the gain margin at the Nyquist frequency.
+    holds("[Gm,Pm,Wcg,Wcp] = margin(tf(0.5,[1 1]));\nassert(Gm == Inf && Pm == Inf && isnan(Wcg) && isnan(Wcp))\n[~,Pm,~,Wcp] = margin(tf(1e6,[1 1]));\nassert(abs(Wcp/1e6-1) < 1e-9 && abs(Pm-90) < 1e-3)\n[Gm,~,Wcg] = margin(tf(1,[1 -0.5],0.1));\nassert(abs(Gm-1.5) < 1e-12 && abs(Wcg-10*pi) < 1e-9)\n");
+    // An unstable plant, whose margin at w = 0 is less than 1.
+    holds("[Gm,~,Wcg] = margin(tf(2,[1 -1]));\nassert(Gm == 0.5 && Wcg == 0)\n");
+}
+
+#[test]
+fn margin_of_data() {
+    holds("G = tf(1,[1 2 1 0]);\nw = logspace(-1,1,400);\n[m,p] = bode(G,w);\n[Gm,Pm,Wcg,Wcp] = margin(m,p,w);\n[a,b,c,d] = margin(G);\nassert(max(abs([Gm Pm Wcg Wcp]-[a b c d])) < 1e-2)\n[~,Pm] = margin([0.5 0.1],[-10 -20],[1 2]);\nassert(Pm == Inf)\n");
+}
+
+#[test]
+fn margin_warns_of_an_unstable_loop() {
+    let mut it = Interpreter::new();
+    it.run_source("[a,b] = margin(tf(10,[1 2 1 0]));").unwrap();
+    assert!(it.take_outputs().iter().any(|o| matches!(&o.kind, OutputKind::Warning(w) if w == "The closed-loop system is unstable.")));
+}
+
+#[test]
+fn frequency_plots() {
+    let quiet = |src: &str| {
+        let out = shown(src);
+        assert!(!out.iter().any(|t| t.starts_with("Error")), "{src}: {out:?}");
+    };
+    quiet("bode(tf(1,[1 1]));\nax = gca;\nassert(strcmp(ax.XScale,'log') && strcmp(ax.YLabel.String,'Phase (deg)') && isequal(ax.YTick,[-90 -45 0]))\nassert(numel(findobj(gcf,'Type','axes')) == 2)\nax = subplot(2,1,1);\nassert(strcmp(ax.Title.String,'Bode Diagram') && strcmp(ax.YLabel.String,'Magnitude (dB)'))\n");
+    quiet("bode(tf(1,[1 1]),'r',tf(1,[1 -0.5],0.1),'b--',{0.1,100});\nlegend('one','two')\n");
+    quiet("bode(tf({1 2;3 4},[1 1]));\nassert(numel(findobj(gcf,'Type','axes')) == 8)\n");
+    quiet("nyquist(tf([2 5 1],[1 2 3]));\nax = gca;\nassert(strcmp(ax.Title.String,'Nyquist Diagram') && strcmp(ax.XLabel.String,'Real Axis') && numel(ax.Children) == 2)\n");
+    quiet("nyquist(tf(1,[1 1 0]));\nassert(isequal(xlim,[-2 2]))\n");
+    quiet("margin(tf(1,[1 2 1 0]));\nax = subplot(2,1,1);\nassert(strcmp(ax.Title.String,'Bode Diagram') && strcmp(ax.Subtitle.String,'Gm = 6.02 dB (at 1 rad/s) ,  Pm = 21.4 deg (at 0.682 rad/s)'))\n");
+}
+
+#[test]
+fn frequency_functions_refuse_wrong_input() {
+    for (src, part) in [
+        ("bode(G,{10,1});", "increasing"),
+        ("bode(G,'r',1i);", "real vector"),
+        ("m = bode(G,G);", "only one model"),
+        ("bode(G,1,2);", "Only one frequency"),
+        ("bandwidth(G,3);", "negative"),
+        ("bandwidth(tf(ones(2)));", "one input"),
+        ("margin(tf(ones(2)));", "one input"),
+        ("margin(1,2);", "needs"),
+        ("margin([1 2],[1 2],1);", "same number"),
+    ] {
+        let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+}

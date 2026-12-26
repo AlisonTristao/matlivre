@@ -103,7 +103,8 @@ fn each_channel(m: &Tf, f: impl Fn(&[C], &[C]) -> C) -> Value {
     Value::Num(Matrix::complex(vec![m.ny, m.nu], v.iter().map(|c| c.re).collect(), v.iter().map(|c| c.im).collect()))
 }
 
-fn ratio_at(n: &[C], d: &[C], x: C) -> C {
+/// The value of n/d at `x`, which may be infinite.
+pub(super) fn ratio_at(n: &[C], d: &[C], x: C) -> C {
     if !x.abs().is_finite() {
         return quotient(n[0], d[0]);
     }

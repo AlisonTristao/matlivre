@@ -20,8 +20,8 @@ const METHODS: &[&str] = &["tfdata", "disp"];
 const ANCESTORS: &[&str] = &["numlti", "lti", "DynamicSystem", "InputOutputModel"];
 
 fn all_methods() -> impl Iterator<Item = &'static &'static str> {
-    use super::{access, analysis, interconnect, timeresp};
-    [METHODS, access::METHODS, analysis::METHODS, interconnect::METHODS, timeresp::METHODS].into_iter().flatten()
+    use super::{access, analysis, freqresp, interconnect, timeresp};
+    [METHODS, access::METHODS, analysis::METHODS, freqresp::METHODS, interconnect::METHODS, timeresp::METHODS].into_iter().flatten()
 }
 
 fn tf_class() -> Rc<ClassDef> {
@@ -101,7 +101,7 @@ pub(super) fn entries(m: &Matrix) -> Vec<C> {
 
 /// `matlivre_tf_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> Ret {
-    use super::{access, analysis, interconnect, timeresp};
+    use super::{access, analysis, freqresp, interconnect, timeresp};
     let [which, wanted, args @ ..] = a else {
         return rt("Not enough input arguments.");
     };
@@ -112,6 +112,9 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
     }
     if timeresp::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(timeresp::method(it, &which, args, wanted)?)));
+    }
+    if freqresp::METHODS.contains(&which.as_str()) {
+        return one(Value::Cell(CellArray::row(freqresp::method(it, &which, args, wanted)?)));
     }
     let [Value::Object(o), rest @ ..] = args else {
         return rt("The first argument must be a tf model.");

@@ -1,7 +1,11 @@
 //! The plots that the response functions draw when they are called without outputs.
 
 use super::analysis::{dc_gain, is_stable, poles};
-use super::timeresp::{Entry, Kind, Response};
+use super::freqresp::{Channel, Locus};
+use super::margins::Margins;
+use super::timeresp::{period, Entry, Kind, Response};
+use crate::builtins_funfun::fmt;
+use crate::cplx::C;
 use crate::error::LangError;
 use crate::interp::Interpreter;
 use crate::signal::poly::{real_col, real_row};
@@ -61,33 +65,195 @@ fn line(it: &mut Interpreter, args: &mut Vec<Value>, e: &Entry, t: &[f64], y: &[
     Ok(())
 }
 
-/// Draws the axes (i, j) of a grid. The last `aids` lines are gray and out of the legend.
-fn panel(it: &mut Interpreter, (rows, cols): (usize, usize), (i, j): (usize, usize), args: Vec<Value>, aids: usize) -> R<()> {
-    let several = rows * cols > 1;
-    if several {
-        it.call_function("subplot", vec![Value::num(rows as f64), Value::num(cols as f64), Value::num((i * cols + j + 1) as f64)], 0)?;
-    }
-    let lines = it.call_function("plot", args, 1)?.into_iter().next().unwrap_or_else(Value::empty);
+/// Draws lines with `plot` or `semilogx`. The last `aids` lines are gray and out of the legend.
+fn draw(it: &mut Interpreter, function: &str, args: Vec<Value>, aids: usize) -> R<()> {
+    let lines = it.call_function(function, args, 1)?.into_iter().next().unwrap_or_else(Value::empty);
     let ids = crate::gfx::ids_of(&lines).unwrap_or_default();
     if aids > 0 {
         let h = crate::gfx::handles(it, &ids[ids.len().saturating_sub(aids)..]);
         it.call_function("set", vec![h, Value::chars("Color"), real_row(vec![0.5, 0.5, 0.5]), Value::chars("HandleVisibility"), Value::chars("off")], 0)?;
     }
+    Ok(())
+}
+
+fn label(it: &mut Interpreter, function: &str, text: &str) -> R<()> {
+    it.call_function(function, vec![Value::chars(text)], 0)?;
+    Ok(())
+}
+
+/// The axes (i, j) of a grid of time responses.
+fn panel(it: &mut Interpreter, (rows, cols): (usize, usize), (i, j): (usize, usize), args: Vec<Value>, aids: usize) -> R<()> {
+    let several = rows * cols > 1;
+    if several {
+        it.call_function("subplot", vec![Value::num(rows as f64), Value::num(cols as f64), Value::num((i * cols + j + 1) as f64)], 0)?;
+    }
+    draw(it, "plot", args, aids)?;
     if several && cols > 1 && i == 0 {
-        it.call_function("title", vec![Value::chars(&format!("From: In({})", j + 1))], 0)?;
+        label(it, "title", &format!("From: In({})", j + 1))?;
     }
     if !several || i + 1 == rows {
-        it.call_function("xlabel", vec![Value::chars("Time (seconds)")], 0)?;
+        label(it, "xlabel", "Time (seconds)")?;
     }
     if !several {
-        it.call_function("ylabel", vec![Value::chars("Amplitude")], 0)?;
+        label(it, "ylabel", "Amplitude")?;
     } else if j == 0 {
-        it.call_function("ylabel", vec![Value::chars(&format!("To: Out({})", i + 1))], 0)?;
+        label(it, "ylabel", &format!("To: Out({})", i + 1))?;
     }
     Ok(())
 }
 
 fn heading(it: &mut Interpreter, title: &str, several: bool) -> R<()> {
-    it.call_function(if several { "sgtitle" } else { "title" }, vec![Value::chars(title)], 0)?;
+    label(it, if several { "sgtitle" } else { "title" }, title)
+}
+
+// ---- frequency responses -------------------------------------------------------------------
+
+/// `bode`: for each pair of output and input, the magnitude in dB above the phase in degrees.
+/// `margins` marks the stability margins of a model of one channel.
+pub(super) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], margins: Option<&Margins>) -> R<()> {
+    let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
+    let db = |h: f64| 20.0 * h.log10();
+    let highest = loci.iter().flat_map(|l| l.w.last()).copied().fold(0.0, f64::max);
+    let lowest = loci.iter().flat_map(|l| l.w.iter()).copied().filter(|w| *w > 0.0).fold(f64::INFINITY, f64::min);
+    for i in 0..ny {
+        for j in 0..nu {
+            let k = i + j * ny;
+            for phase in [false, true] {
+                let mut args = Vec::new();
+                let (mut bottom, mut top) = (f64::INFINITY, f64::NEG_INFINITY);
+                for (e, l) in entries.iter().zip(loci) {
+                    let y: Vec<f64> = if phase { l.phase[k].clone() } else { l.h[k].iter().map(|h| db(h.abs())).collect() };
+                    for v in y.iter().filter(|v| v.is_finite()) {
+                        (bottom, top) = (bottom.min(*v), top.max(*v));
+                    }
+                    args.extend([real_col(l.w.clone()), real_col(y)]);
+                    args.extend(e.style.clone());
+                }
+                // A line at the Nyquist frequency, where a discrete-time response ends.
+                let mut aids = 0;
+                let mut aid = |x: [f64; 2], y: [f64; 2], style: &str| {
+                    args.extend([real_row(x.to_vec()), real_row(y.to_vec()), Value::chars(style)]);
+                    aids += 1;
+                };
+                for e in entries.iter().filter(|e| e.model.ts != 0.0) {
+                    let end = std::f64::consts::PI / period(e.model.ts);
+                    aid([end, end], [bottom, top], "k-");
+                }
+                if let Some(m) = margins {
+                    // The level that the margin is measured from, and the margin itself.
+                    let at_gain = -db(m.gm);
+                    let level = if phase { phase_at(&loci[0], m.wcp) - m.pm } else { 0.0 };
+                    (bottom, top) = (bottom.min(level), top.max(level));
+                    aid([lowest, highest], [level, level], "k:");
+                    for w in [m.wcg, m.wcp].into_iter().filter(|w| *w > 0.0 && w.is_finite()) {
+                        aid([w, w], [bottom, top], "k--");
+                    }
+                    if !phase && m.wcg > 0.0 && m.wcg.is_finite() {
+                        aid([m.wcg, m.wcg], [at_gain, 0.0], "k-");
+                    } else if phase && m.wcp > 0.0 {
+                        aid([m.wcp, m.wcp], [level, level + m.pm], "k-");
+                    }
+                }
+                let row = 2 * i + usize::from(phase);
+                it.call_function("subplot", vec![Value::num(2.0 * ny as f64), Value::num(nu as f64), Value::num((row * nu + j + 1) as f64)], 0)?;
+                draw(it, "semilogx", args, aids)?;
+                if phase {
+                    phase_ticks(it, bottom, top)?;
+                }
+                if row == 0 && nu > 1 {
+                    label(it, "title", &format!("From: In({})", j + 1))?;
+                }
+                if j == 0 {
+                    let of = if ny > 1 { format!("To: Out({}) ", i + 1) } else { String::new() };
+                    label(it, "ylabel", &(of + if phase { "Phase (deg)" } else { "Magnitude (dB)" }))?;
+                }
+                if row + 1 == 2 * ny {
+                    label(it, "xlabel", "Frequency (rad/s)")?;
+                }
+                if row == 0 && ny * nu == 1 {
+                    label(it, "title", "Bode Diagram")?;
+                    if let Some(m) = margins {
+                        label(it, "subtitle", &fmt("Gm = %.3g dB (at %.3g rad/s) ,  Pm = %.3g deg (at %.3g rad/s)", &[db(m.gm), m.wcg, m.pm, m.wcp]))?;
+                    }
+                }
+            }
+        }
+    }
+    if ny * nu > 1 { label(it, "sgtitle", "Bode Diagram") } else { Ok(()) }
+}
+
+/// The phase at the frequency `w`, between the two nearest samples.
+fn phase_at(l: &Locus, w: f64) -> f64 {
+    let p = &l.phase[0];
+    match l.w.iter().position(|v| *v >= w) {
+        Some(0) => p[0],
+        Some(k) => p[k - 1] + (p[k] - p[k - 1]) * (w - l.w[k - 1]) / (l.w[k] - l.w[k - 1]),
+        None => p.last().copied().unwrap_or(0.0),
+    }
+}
+
+/// Marks the phase axis at multiples of 45 degrees, or of more when there would be too many.
+fn phase_ticks(it: &mut Interpreter, bottom: f64, top: f64) -> R<()> {
+    let Some(step) = [45.0, 90.0, 180.0, 360.0].into_iter().find(|s| (top - bottom) / s <= 5.0) else { return Ok(()) };
+    let slack = 1e-6 * step;
+    let (first, last) = (((bottom + slack) / step).floor(), ((top - slack) / step).ceil());
+    if !(last > first) {
+        return Ok(());
+    }
+    let ticks: Vec<f64> = (0..=(last - first) as usize).map(|k| (first + k as f64) * step).collect();
+    it.call_function("ylim", vec![real_row(vec![first * step, last * step])], 0)?;
+    it.call_function("yticks", vec![real_row(ticks)], 0)?;
     Ok(())
+}
+
+/// `nyquist`: the response at positive and at negative frequencies, and the point -1. `whole`
+/// adds both ends, zero and infinite frequency.
+pub(super) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], whole: bool) -> R<()> {
+    let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
+    for i in 0..ny {
+        for j in 0..nu {
+            let k = i + j * ny;
+            let mut args = Vec::new();
+            let mut limit: Option<f64> = None;
+            for (e, l) in entries.iter().zip(loci) {
+                let c = Channel::new(&e.model, k)?;
+                let mut w: Vec<f64> = l.w.iter().copied().filter(|w| *w > 0.0).collect();
+                if whole {
+                    w.insert(0, 0.0);
+                    if e.model.ts == 0.0 {
+                        w.push(f64::INFINITY);
+                    }
+                }
+                let h: Vec<C> = w.iter().rev().map(|w| -w).chain(w.iter().copied()).map(|w| c.at(w)).collect();
+                // The contour is broken at a pole on it.
+                let part = |f: fn(&C) -> f64| h.iter().map(|h| if h.abs().is_finite() { f(h) } else { f64::NAN }).collect::<Vec<_>>();
+                args.extend([real_col(part(|h| h.re)), real_col(part(|h| h.im))]);
+                args.extend(e.style.clone());
+                if let Some(size) = c.size_when_unbounded() {
+                    limit = Some(limit.unwrap_or(2.0).max(2.0 * size));
+                }
+            }
+            args.extend([Value::num(-1.0), Value::num(0.0), Value::chars("r+")]);
+            if ny * nu > 1 {
+                it.call_function("subplot", vec![Value::num(ny as f64), Value::num(nu as f64), Value::num((i * nu + j + 1) as f64)], 0)?;
+            }
+            let lines = it.call_function("plot", args, 1)?.into_iter().next().unwrap_or_else(Value::empty);
+            let ids = crate::gfx::ids_of(&lines).unwrap_or_default();
+            let point = crate::gfx::handles(it, &ids[ids.len().saturating_sub(1)..]);
+            it.call_function("set", vec![point, Value::chars("HandleVisibility"), Value::chars("off")], 0)?;
+            if let Some(v) = limit {
+                it.call_function("axis", vec![real_row(vec![-v, v, -v, v])], 0)?;
+            }
+            if nu > 1 && i == 0 {
+                label(it, "title", &format!("From: In({})", j + 1))?;
+            }
+            if i + 1 == ny {
+                label(it, "xlabel", "Real Axis")?;
+            }
+            if j == 0 {
+                label(it, "ylabel", &if ny > 1 { format!("To: Out({})", i + 1) } else { "Imaginary Axis".to_string() })?;
+            }
+        }
+    }
+    heading(it, "Nyquist Diagram", ny * nu > 1)
 }

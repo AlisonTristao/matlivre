@@ -8,7 +8,9 @@ pub mod analysis;
 pub mod class;
 pub mod construct;
 pub mod display;
+mod freqresp;
 mod interconnect;
+pub mod margins;
 mod model;
 mod plots;
 pub mod realization;
@@ -28,6 +30,9 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
     }
     if timeresp::NAMES.contains(&name) {
         return timeresp::call(it, name, a, nargout);
+    }
+    if margins::NAMES.contains(&name) {
+        return margins::call(it, name, a, nargout);
     }
     if construct::NAMES.contains(&name) {
         return construct::call(it, name, a, nargout);

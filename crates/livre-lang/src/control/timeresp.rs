@@ -84,7 +84,7 @@ pub(super) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
 }
 
 /// The models, each with an optional line style, at the start of the arguments.
-fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
+pub(super) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut at = 0;
     while let Some(v) = a.get(at) {
@@ -151,7 +151,7 @@ fn spacing(t: &[f64]) -> R<f64> {
 }
 
 /// The sampling period of a discrete-time model; an unspecified one counts samples.
-fn period(ts: f64) -> f64 {
+pub(super) fn period(ts: f64) -> f64 {
     if ts < 0.0 { 1.0 } else { ts }
 }
 
