@@ -1,0 +1,18 @@
+//! Control System Toolbox. Each area has its own module with a `NAMES` list and a `call`
+//! dispatcher; `call` here routes a name to its module.
+//!
+//! The definitions follow the function reference at mathworks.com/help/control (R2023b).
+
+pub mod analysis;
+
+use crate::builtins::Ret;
+use crate::interp::Interpreter;
+use crate::value::*;
+
+/// The function in `name`, if one of the control modules provides it.
+pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
+    if analysis::NAMES.contains(&name) {
+        return analysis::call(it, name, a, nargout);
+    }
+    Ok(None)
+}
