@@ -1,0 +1,111 @@
+%% Control systems
+% A DC motor, from the voltage (V) to the speed (rad/s): the model, its analysis, a PI
+% controller and the time responses. Run everything with F5.
+
+%% The plant
+J = 0.01; b = 0.1; K = 0.01; R = 1; L = 0.5;
+s = tf('s');
+G = K/((J*s + b)*(L*s + R) + K^2)
+
+%% Other ways to create a model
+G1 = tf(1, [1 2 3])
+G2 = tf([2 1], [1 0.5], 'Variable', 'p')
+D1 = tf([1 0.5], [1 -1.2 0.5], 0.1)
+D2 = tf(1, [1 -0.5], 0.1, 'Variable', 'z^-1')
+gain = tf(5)
+
+%% Coefficients and properties
+[num, den] = tfdata(G, 'v')
+get(G1)
+first_den = G1.Denominator{1}
+G1.num = [1 4];
+set(G1, 'den', [1 5 6])
+G1
+G3 = set(G1, 'Ts', 0.1)
+
+%% Questions about a model
+size(G)
+n = order(G)
+dims = ndims(G)
+continuous = isct(G)
+discrete = isdt(D1)
+one_channel = issiso(G)
+proper = isproper(G)
+static = isstatic(gain)
+real_coefficients = isreal(G)
+finite_coefficients = isfinite(G)
+no_channels = isempty(tf)
+
+%% Poles, zeros and gains
+p = pole(G)
+[z, k] = zero(tf([4.2 0.25 -0.004], [1 9.6 17]))
+steady_gain = dcgain(G)
+at_1_rad = evalfr(G, 1i)
+stable = isstable(G)
+damp(G)
+
+%% Sorting poles by stability
+continuous_poles = esort([-3; -1+2i; -1-2i; 0.5])
+discrete_poles = dsort([0.2; 0.9; -0.5+0.5i; -0.5-0.5i])
+
+%% Arithmetic between models
+A = tf(1, [1 1]);
+B = tf([1 3], [1 4]);
+sum_of_models = A + B
+difference = A - B
+product = A*B
+right_division = A/B
+left_division = A\B
+cube = A^3
+inverse = inv(B)
+opposite = -A
+conjugate = A'
+
+%% Connections
+in_series = series(A, B)
+in_parallel = parallel(A, B)
+negative_loop = feedback(A, B)
+positive_loop = feedback(A, B, +1)
+
+%% PI controller
+Kp = 100; Ki = 200;
+C = Kp + Ki/s
+T = feedback(C*G, 1)
+steady_error = 1 - dcgain(T)
+
+%% Performance without and with the controller
+before = stepinfo(G)
+after = stepinfo(T, 'SettlingTimeThreshold', 0.05)
+
+%% Step response
+step(G, T, 'r--', 5)
+legend('motor', 'motor with PI')
+grid on
+
+%% Impulse response
+impulse(T, 2)
+grid on
+
+%% Response to a square wave
+t = 0:0.01:8;
+u = double(mod(t, 4) < 2);
+y = lsim(T, u, t);
+largest_speed = max(y)
+lsim(T, u, t)
+
+%% A discrete-time model
+D = tf([0.06 0.05], [1 -1.56 0.67], 0.05)
+damp(D)
+step(D)
+
+%% Several inputs and outputs
+M = tf({1 2; 3 4}, {[1 1] [1 0.5 4]; [1 2] [1 3]})
+size(M)
+gains = dcgain(M)
+transposed = size(M.')
+step(M, 10)
+
+%% Controllability and observability
+Am = [0 1; -2 -3]; Bm = [0; 1]; Cm = [1 0];
+controllable = rank(ctrb(Am, Bm)) == 2
+observable = rank(obsv(Am, Cm)) == 2
