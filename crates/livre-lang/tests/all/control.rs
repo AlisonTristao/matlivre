@@ -52,3 +52,30 @@ fn pole_sorting_refuses_wrong_input() {
     assert_eq!(shown("esort()"), ["Error: Not enough input arguments."]);
     assert_eq!(shown("esort(1,2)"), ["Error: Too many input arguments."]);
 }
+
+#[test]
+fn ctrb_and_obsv_reference_examples() {
+    holds("A = [1 1; 4 -2]; B = [1 -1; 1 -1];\nassert(length(A) - rank(ctrb(A,B)) == 1)\n");
+    holds("A = [1 1; 4 -2]; C = [-1 1; 1 -1];\nassert(length(A) - rank(obsv(A,C)) == 1)\n");
+    holds("A = [-1.5 -2; 1 0];\nassert(isequal(ctrb(A,[0.5;0]),[0.5 -0.75; 0 0.5]) && isequal(obsv(A,[0 1]),[0 1; 1 0]))\n");
+}
+
+#[test]
+fn ctrb_and_obsv_by_hand() {
+    let a = "A = [0 1 0; 0 0 1; -6 -11 -6];\n";
+    holds(&format!("{a}assert(isequal(ctrb(A,[0;0;1]),[0 0 1; 0 1 -6; 1 -6 25]) && isequal(obsv(A,[1 0 0]),eye(3)))\n"));
+    // Several inputs and outputs: the blocks come in order.
+    holds(&format!("{a}B = [1 2; 0 1; 3 0]; C = [1 0 2; 0 1 0];\nassert(isequal(ctrb(A,B),[B A*B A*A*B]) && isequal(obsv(A,C),[C; C*A; C*A*A]))\n"));
+    // Complex matrices are transposed, not conjugated.
+    holds("A = [0 1i; 1 0];\nassert(isequal(ctrb(A,[1i;0]),[1i 0; 0 1i]) && isequal(obsv(A,[1 0]),[1 0; 0 1i]))\n");
+    holds("assert(isa(ctrb(single(2),3),'single') && isa(obsv(2,3),'double'))\n");
+}
+
+#[test]
+fn ctrb_and_obsv_refuse_wrong_input() {
+    assert_eq!(shown("ctrb([1 2],[1;2])"), ["Error: The A matrix must be square."]);
+    assert_eq!(shown("ctrb(eye(2),[1 2 3])"), ["Error: The A and B matrices must have the same number of rows."]);
+    assert_eq!(shown("obsv(eye(2),[1 2 3])"), ["Error: The A and C matrices must have the same number of columns."]);
+    assert_eq!(shown("ctrb(eye(2))"), ["Error: Not enough input arguments."]);
+    assert_eq!(shown("obsv(1,2,3)"), ["Error: Too many input arguments."]);
+}

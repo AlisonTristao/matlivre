@@ -4,6 +4,7 @@
 //! The definitions follow the function reference at mathworks.com/help/control (R2023b).
 
 pub mod analysis;
+pub mod realization;
 
 use crate::builtins::Ret;
 use crate::interp::Interpreter;
@@ -13,6 +14,9 @@ use crate::value::*;
 pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
     if analysis::NAMES.contains(&name) {
         return analysis::call(it, name, a, nargout);
+    }
+    if realization::NAMES.contains(&name) {
+        return realization::call(it, name, a, nargout);
     }
     Ok(None)
 }
