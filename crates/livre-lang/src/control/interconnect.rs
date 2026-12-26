@@ -1,0 +1,324 @@
+//! Arithmetic between models (`+`, `-`, `*`, `/`, `\`, `^`, `inv` and the transposes) and the
+//! connections `series`, `parallel` and `feedback`.
+//!
+//! The numerator and denominator of a channel have the same length (see `model::Tf`), so the same
+//! products serve powers of s, z and z^-1.
+
+use super::class::{from_object, is_tf, to_value};
+use super::construct::gain;
+use super::model::{is_zero, Poly, Tf, Variable};
+use crate::builtins_polyfun::conv_c;
+use crate::cplx::C;
+use crate::error::{rt, LangError};
+use crate::value::*;
+
+/// The methods implemented here.
+pub(super) const METHODS: &[&str] = &[
+    "plus", "minus", "uplus", "uminus", "mtimes", "mrdivide", "mldivide", "mpower", "inv", "transpose", "ctranspose", "series", "parallel", "feedback",
+];
+
+type R<T> = Result<T, LangError>;
+
+const ZERO: C = C::new(0.0, 0.0);
+const ONE: C = C::new(1.0, 0.0);
+
+pub(super) fn call(which: &str, a: &[Value]) -> R<Vec<Value>> {
+    let arg = |i: usize| match a.get(i) {
+        Some(v) => operand(v),
+        None => rt("Not enough input arguments."),
+    };
+    let most = match which {
+        "uplus" | "uminus" | "inv" | "transpose" | "ctranspose" => 1,
+        "series" => 4,
+        "parallel" => 6,
+        "feedback" => 5,
+        _ => 2,
+    };
+    if a.len() > most {
+        return rt("Too many input arguments.");
+    }
+    let m = match which {
+        "uplus" => arg(0)?,
+        "uminus" => negated(arg(0)?),
+        "inv" => inverse(&arg(0)?)?,
+        "transpose" => transposed(&arg(0)?),
+        "ctranspose" => adjoint(&arg(0)?)?,
+        "plus" => sum(&arg(0)?, &arg(1)?)?,
+        "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
+        "mtimes" => product(&arg(0)?, &arg(1)?)?,
+        "mrdivide" => product(&arg(0)?, &inverse(&arg(1)?)?)?,
+        "mldivide" => product(&inverse(&arg(0)?)?, &arg(1)?)?,
+        "mpower" => match a.get(1) {
+            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
+            _ => return rt("The exponent of a model must be an integer."),
+        },
+        "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
+        "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
+        "feedback" => feedback(&arg(0)?, &arg(1)?, &a[2..])?,
+        _ => return rt(format!("Unrecognized method '{which}' for class 'tf'.")),
+    };
+    Ok(vec![to_value(&m)])
+}
+
+/// A model, or a numeric matrix as a static gain.
+fn operand(v: &Value) -> R<Tf> {
+    match v {
+        Value::Object(o) if is_tf(o) => from_object(o),
+        Value::Num(k) => gain(k),
+        _ => rt("A tf model can only be combined with another tf model or a numeric matrix."),
+    }
+}
+
+/// The variable and the sample time of a combination. A static gain takes those of the other
+/// model, and so does an unspecified sample time (-1).
+fn domain(a: &Tf, b: &Tf) -> R<(Variable, f64)> {
+    let neutral = |m: &Tf| m.ts == 0.0 && m.is_static();
+    if a.ts != b.ts {
+        if neutral(a) || (a.ts == -1.0 && b.ts > 0.0) {
+            return Ok((b.variable, b.ts));
+        }
+        if neutral(b) || (b.ts == -1.0 && a.ts > 0.0) {
+            return Ok((a.variable, a.ts));
+        }
+        return rt("The models must have the same sample time.");
+    }
+    // The least usual of two variables was chosen on purpose.
+    let rank = |v: Variable| match v {
+        Variable::S | Variable::Z => 0,
+        Variable::P | Variable::Q => 1,
+        Variable::QInv => 2,
+        Variable::ZInv => 3,
+    };
+    Ok((if rank(b.variable) > rank(a.variable) { b.variable } else { a.variable }, a.ts))
+}
+
+// ---- channels ------------------------------------------------------------------------------
+
+type Channel = (Poly, Poly);
+
+fn is_null(p: &[C]) -> bool {
+    p.iter().all(is_zero)
+}
+
+fn added(a: &[C], b: &[C]) -> Poly {
+    a.iter().zip(b).map(|(x, y)| x.add(*y)).collect()
+}
+
+fn channel_sum((n1, d1): (&Poly, &Poly), (n2, d2): (&Poly, &Poly)) -> Channel {
+    if is_null(n2) {
+        (n1.clone(), d1.clone())
+    } else if is_null(n1) {
+        (n2.clone(), d2.clone())
+    } else if d1 == d2 {
+        // A common denominator is kept, instead of being squared.
+        (added(n1, n2), d1.clone())
+    } else {
+        (added(&conv_c(n1, d2), &conv_c(n2, d1)), conv_c(d1, d2))
+    }
+}
+
+fn channel_product((n1, d1): (&Poly, &Poly), (n2, d2): (&Poly, &Poly)) -> Channel {
+    if is_null(n1) || is_null(n2) {
+        return (vec![ZERO], vec![ONE]);
+    }
+    (conv_c(n1, n2), conv_c(d1, d2))
+}
+
+/// The model of size `ny`-by-`nu` with the channels that `f(i, j)` gives.
+fn build(ny: usize, nu: usize, (variable, ts): (Variable, f64), f: impl Fn(usize, usize) -> Channel) -> R<Tf> {
+    let (num, den) = (0..ny * nu).map(|k| f(k % ny, k / ny)).unzip();
+    Tf::new(ny, nu, num, den, variable, ts)
+}
+
+impl Tf {
+    /// Entry (i, j); a model of one channel stands for every entry.
+    fn at(&self, i: usize, j: usize) -> (&Poly, &Poly) {
+        let k = if self.num.len() == 1 { 0 } else { i + j * self.ny };
+        (&self.num[k], &self.den[k])
+    }
+
+    fn is_siso(&self) -> bool {
+        (self.ny, self.nu) == (1, 1)
+    }
+}
+
+// ---- operators -----------------------------------------------------------------------------
+
+fn negated(mut m: Tf) -> Tf {
+    m.num.iter_mut().flatten().for_each(|c| *c = ZERO.sub(*c));
+    m
+}
+
+fn sum(a: &Tf, b: &Tf) -> R<Tf> {
+    let (ny, nu) = if a.is_siso() { (b.ny, b.nu) } else { (a.ny, a.nu) };
+    if !b.is_siso() && (b.ny, b.nu) != (ny, nu) {
+        return rt("The models to add must have the same numbers of outputs and inputs.");
+    }
+    build(ny, nu, domain(a, b)?, |i, j| channel_sum(a.at(i, j), b.at(i, j)))
+}
+
+fn product(a: &Tf, b: &Tf) -> R<Tf> {
+    let on = domain(a, b)?;
+    if a.is_siso() || b.is_siso() {
+        let (ny, nu) = if a.is_siso() { (b.ny, b.nu) } else { (a.ny, a.nu) };
+        return build(ny, nu, on, |i, j| channel_product(a.at(i, j), b.at(i, j)));
+    }
+    if a.nu != b.ny {
+        return rt("The number of inputs of the first model must be the number of outputs of the second one.");
+    }
+    build(a.ny, b.nu, on, |i, j| {
+        (0..a.nu).fold((vec![ZERO], vec![ONE]), |(n, d), k| {
+            let (n2, d2) = channel_product(a.at(i, k), b.at(k, j));
+            channel_sum((&n, &d), (&n2, &d2))
+        })
+    })
+}
+
+fn inverse(m: &Tf) -> R<Tf> {
+    if !m.is_siso() {
+        return rt("Inverting a model with several inputs or outputs is not supported yet.");
+    }
+    if is_null(&m.num[0]) {
+        return rt("A model equal to zero cannot be inverted.");
+    }
+    Tf::new(1, 1, m.den.clone(), m.num.clone(), m.variable, m.ts)
+}
+
+fn power(m: &Tf, k: f64) -> R<Tf> {
+    if m.ny != m.nu {
+        return rt("Only a model with as many inputs as outputs can be raised to a power.");
+    }
+    let base = if k < 0.0 { inverse(m)? } else { m.clone() };
+    let mut out = build(m.ny, m.nu, (m.variable, m.ts), |i, j| (vec![if i == j { ONE } else { ZERO }], vec![ONE]))?;
+    for _ in 0..k.abs() as usize {
+        out = product(&out, &base)?;
+    }
+    Ok(out)
+}
+
+fn transposed(m: &Tf) -> Tf {
+    let order = (0..m.num.len()).map(|k| (k / m.nu) + (k % m.nu) * m.ny);
+    let (num, den) = order.map(|k| (m.num[k].clone(), m.den[k].clone())).unzip();
+    Tf { ny: m.nu, nu: m.ny, num, den, ..*m }
+}
+
+/// `G'`: the transpose of G(-s) or G(1/z), with the coefficients conjugated.
+fn adjoint(m: &Tf) -> R<Tf> {
+    let mut t = transposed(m);
+    for p in t.num.iter_mut().chain(&mut t.den) {
+        if m.variable.is_continuous() {
+            let degree = p.len() - 1;
+            p.iter_mut().enumerate().for_each(|(i, c)| *c = if (degree - i) % 2 == 1 { ZERO.sub(c.conj()) } else { c.conj() });
+        } else {
+            p.reverse();
+            p.iter_mut().for_each(|c| *c = c.conj());
+        }
+    }
+    positive_leading(&mut t);
+    Tf::new(t.ny, t.nu, t.num, t.den, t.variable, t.ts)
+}
+
+/// Writes the channels without a negative leading denominator coefficient.
+fn positive_leading(m: &mut Tf) {
+    for (n, d) in m.num.iter_mut().zip(&mut m.den) {
+        if d.iter().find(|c| !is_zero(c)).is_some_and(|c| c.im == 0.0 && c.re < 0.0) {
+            n.iter_mut().chain(d).filter(|c| !is_zero(c)).for_each(|c| *c = ZERO.sub(*c));
+        }
+    }
+}
+
+// ---- connections ---------------------------------------------------------------------------
+
+/// Channel numbers, from 1 to `count` and without repetitions, as positions.
+fn positions(v: &Value, count: usize) -> R<Vec<usize>> {
+    let Value::Num(m) = v else {
+        return rt("The channels to connect must be given by number. Connecting by name is not supported yet.");
+    };
+    let mut at = Vec::with_capacity(m.numel());
+    for &k in &m.data {
+        if k.fract() != 0.0 || k < 1.0 || k > count as f64 || at.contains(&(k as usize - 1)) {
+            return rt(format!("The channels to connect must be different integers from 1 to {count}."));
+        }
+        at.push(k as usize - 1);
+    }
+    Ok(at)
+}
+
+fn selected(m: &Tf, outputs: &[usize], inputs: &[usize]) -> R<Tf> {
+    build(outputs.len(), inputs.len(), (m.variable, m.ts), |i, j| {
+        let k = outputs[i] + inputs[j] * m.ny;
+        (m.num[k].clone(), m.den[k].clone())
+    })
+}
+
+/// `series(G1,G2)` is `G2*G1`; `series(G1,G2,outputs1,inputs2)` connects only those channels.
+fn series(a: &Tf, b: &Tf, channels: &[Value]) -> R<Tf> {
+    match channels {
+        [] => product(b, a),
+        [outputs, inputs] => {
+            let (o, i) = (positions(outputs, a.ny)?, positions(inputs, b.nu)?);
+            if o.len() != i.len() {
+                return rt("As many outputs of the first model as inputs of the second one must be connected.");
+            }
+            let all = |n: usize| (0..n).collect::<Vec<_>>();
+            product(&selected(b, &all(b.ny), &i)?, &selected(a, &o, &all(a.nu))?)
+        }
+        _ => rt("Both the outputs of the first model and the inputs of the second one must be given."),
+    }
+}
+
+/// `parallel(G1,G2)` is `G1+G2`. With `inp1,inp2,out1,out2` only those channels are shared: the
+/// result has the inputs [v1; u; v2] and the outputs [z1; y; z2], where v and z are the others.
+fn parallel(a: &Tf, b: &Tf, channels: &[Value]) -> R<Tf> {
+    let [i1, i2, o1, o2] = channels else {
+        return if channels.is_empty() { sum(a, b) } else { rt("The shared inputs and outputs of both models must be given.") };
+    };
+    let (i1, i2) = (positions(i1, a.nu)?, positions(i2, b.nu)?);
+    let (o1, o2) = (positions(o1, a.ny)?, positions(o2, b.ny)?);
+    if i1.len() != i2.len() || o1.len() != o2.len() {
+        return rt("The two models must share the same number of channels.");
+    }
+    // The channels of each model in the order of the result, `None` where it has no part.
+    let layout = |own1: &[usize], n1: usize, own2: &[usize], n2: usize| {
+        let rest = |own: &[usize], n: usize| (0..n).filter(|k| !own.contains(k)).map(Some).collect::<Vec<_>>();
+        let (r1, r2) = (rest(own1, n1), rest(own2, n2));
+        let shared = |own: &[usize]| own.iter().copied().map(Some).collect::<Vec<_>>();
+        ([r1.clone(), shared(own1), vec![None; r2.len()]].concat(), [vec![None; r1.len()], shared(own2), r2].concat())
+    };
+    let (rows1, rows2) = layout(&o1, a.ny, &o2, b.ny);
+    let (cols1, cols2) = layout(&i1, a.nu, &i2, b.nu);
+    let spread = |m: &Tf, rows: &[Option<usize>], cols: &[Option<usize>]| {
+        build(rows.len(), cols.len(), (m.variable, m.ts), |i, j| match (rows[i], cols[j]) {
+            (Some(r), Some(c)) => (m.num[r + c * m.ny].clone(), m.den[r + c * m.ny].clone()),
+            _ => (vec![ZERO], vec![ONE]),
+        })
+    };
+    sum(&spread(a, &rows1, &cols1)?, &spread(b, &rows2, &cols2)?)
+}
+
+/// `feedback(G,K)` closes a negative feedback loop, `feedback(G,K,+1)` a positive one:
+/// G / (1 + G K) with one common denominator, so the order does not grow as in `G/(1+G*K)`.
+fn feedback(g: &Tf, k: &Tf, rest: &[Value]) -> R<Tf> {
+    let sign = match rest {
+        [] => -1.0,
+        [s] if s.is_text() => return rt("Connecting by name is not supported yet."),
+        [s] => s.scalar()?,
+        _ => return rt("Choosing the channels of a feedback loop is not supported yet."),
+    };
+    if !g.is_siso() || !k.is_siso() {
+        return rt("Feedback with several inputs or outputs is not supported yet.");
+    }
+    let (variable, ts) = domain(g, k)?;
+    let (n1, d1, n2, d2) = (&g.num[0], &g.den[0], &k.num[0], &k.den[0]);
+    let mut looped = conv_c(n1, n2);
+    if sign > 0.0 {
+        looped.iter_mut().for_each(|c| *c = ZERO.sub(*c));
+    }
+    let den = added(&conv_c(d1, d2), &looped);
+    if is_null(&den) {
+        return rt("The feedback loop is algebraic: 1 plus the loop gain is zero.");
+    }
+    let mut closed = Tf { ny: 1, nu: 1, num: vec![conv_c(n1, d2)], den: vec![den], variable, ts };
+    positive_leading(&mut closed);
+    Tf::new(1, 1, closed.num, closed.den, variable, ts)
+}

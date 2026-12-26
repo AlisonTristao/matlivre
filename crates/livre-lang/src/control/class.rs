@@ -14,10 +14,15 @@ use std::rc::Rc;
 pub const NAMES: &[&str] = &["matlivre_tf_method"];
 
 pub(super) const PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
-/// The methods implemented here; `access::METHODS` has the others.
+/// The methods implemented here; `all_methods` has those of the other modules too.
 const METHODS: &[&str] = &["tfdata", "disp"];
 /// The classes `isa` also accepts for a tf.
 const ANCESTORS: &[&str] = &["numlti", "lti", "DynamicSystem", "InputOutputModel"];
+
+fn all_methods() -> impl Iterator<Item = &'static &'static str> {
+    use super::{access, analysis, interconnect, timeresp};
+    [METHODS, access::METHODS, analysis::METHODS, interconnect::METHODS, timeresp::METHODS].into_iter().flatten()
+}
 
 fn tf_class() -> Rc<ClassDef> {
     thread_local! {
@@ -32,7 +37,7 @@ fn build_class() -> Rc<ClassDef> {
         src += &format!("    {p}\n");
     }
     src += "  end\n  methods\n";
-    for m in METHODS.iter().chain(super::access::METHODS) {
+    for m in all_methods() {
         src += &format!("    function varargout = {m}(obj, varargin)\n      varargout = matlivre_tf_method('{m}', nargout, obj, varargin{{:}});\n    end\n");
     }
     src += "  end\nend\n";
@@ -96,17 +101,30 @@ pub(super) fn entries(m: &Matrix) -> Vec<C> {
 
 /// `matlivre_tf_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> Ret {
-    let [which, wanted, Value::Object(o), rest @ ..] = a else {
+    use super::{access, analysis, interconnect, timeresp};
+    let [which, wanted, args @ ..] = a else {
+        return rt("Not enough input arguments.");
+    };
+    let (which, wanted) = (which.text()?, wanted.as_usize()?);
+    // In these the model is not always the first argument, or not the only one.
+    if interconnect::METHODS.contains(&which.as_str()) {
+        return one(Value::Cell(CellArray::row(interconnect::call(&which, args)?)));
+    }
+    if timeresp::METHODS.contains(&which.as_str()) {
+        return one(Value::Cell(CellArray::row(timeresp::method(it, &which, args, wanted)?)));
+    }
+    let [Value::Object(o), rest @ ..] = args else {
         return rt("The first argument must be a tf model.");
     };
     let m = from_object(o)?;
-    let outputs = match which.text()?.as_str() {
+    let outputs = match which.as_str() {
         "tfdata" => tfdata(&m, rest)?,
         "disp" => {
             it.emit(OutputKind::Text(super::display::body(&m) + "\n"));
             Vec::new()
         }
-        other => super::access::call(it, other, &m, rest, wanted.as_usize()?)?,
+        other if analysis::METHODS.contains(&other) => analysis::method(it, other, &m, rest, wanted)?,
+        other => access::call(it, other, &m, rest, wanted)?,
     };
     one(Value::Cell(CellArray::row(outputs)))
 }

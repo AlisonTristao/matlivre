@@ -238,3 +238,221 @@ fn tf_access_refuses_wrong_input() {
 fn tf_methods_leave_other_types_alone() {
     holds("assert(isequal(size(ones(2,3)),[2 3]) && isempty([]) && isreal(1) && ndims(ones(2,2,2)) == 3 && isequal(isfinite([1 Inf]),logical([1 0])))\norder = 3;\nassert(order == 3 && exist('isct') == 0)\n");
 }
+
+// ---- arithmetic and connections --------------------------------------------------------------
+
+/// Checks the coefficients of a model of one channel.
+const SAME: &str = "function same(G,num,den)\n  [n,d] = tfdata(G,'v');\n  assert(numel(n) == numel(num) && numel(d) == numel(den) && norm(n-num) < 1e-12 && norm(d-den) < 1e-12)\nend\n";
+
+#[test]
+fn tf_arithmetic() {
+    holds(&format!("G = tf(1,[1 2]);\nH = tf([1 3],[1 4 5]);\nsame(G*H,[0 0 1 3],[1 6 13 10])\nsame(G+H,[0 2 9 11],[1 6 13 10])\nsame(G-H,[0 0 -1 -1],[1 6 13 10])\nsame(G/H,[1 4 5],[1 5 6])\nsame(H\\G,[1 4 5],[1 5 6])\n{SAME}"));
+    // Numbers are static gains.
+    holds(&format!("G = tf(1,[1 2]);\nsame(3*G,[0 3],[1 2])\nsame(G/2,[0 1],[2 4])\nsame(G+1,[1 3],[1 2])\nsame(1-G,[1 1],[1 2])\nsame(-G,[0 -1],[1 2])\nsame(+G,[0 1],[1 2])\nsame(0*G,0,1)\nsame(1/G,[1 2],[0 1])\nsame(inv(G),[1 2],[0 1])\n{SAME}"));
+    // Expressions in s and z.
+    holds(&format!("s = tf('s');\nsame((s+1)/(s^2+3*s+1),[0 1 1],[1 3 1])\nsame(1/(s+1)^3,[0 0 0 1],[1 3 3 1])\nsame(s^0,1,1)\nsame((s+1)^-1,[0 1],[1 1])\nz = tf('z',0.1);\nG = z/(z-0.5);\nsame(G,[1 0],[1 -0.5])\nassert(G.Ts == 0.1)\n{SAME}"));
+    // A common denominator is kept.
+    holds(&format!("G = tf(1,[1 2]);\nsame(G+G,[0 2],[1 2])\n{SAME}"));
+}
+
+#[test]
+fn tf_arithmetic_of_several_channels() {
+    holds(&format!("M = tf({{1 2;3 4}},{{[1 1] [1 2];[1 3] 1}});\nP = M*[1;1];\nassert(isequal(size(P),[2 1]))\nsame(tf(P.num{{1}},P.den{{1}}),[0 3 4],[1 3 2])\nQ = M*tf(1,[1 5]);\nassert(isequal(size(Q),[2 2]) && isequal(Q.den{{1,1}},[1 6 5]))\nR = M+1;\nassert(isequal(R.num{{2,2}},5) && isequal(R.num{{1,2}},[1 4]))\nT = M.';\nassert(isequal(T.num{{1,2}},[0 3]) && isequal(T.den{{2,1}},[1 2]))\nI = M^0;\nassert(isequal(I.num,{{1 0;0 1}}))\n{SAME}"));
+}
+
+#[test]
+fn tf_conjugate_transpose() {
+    // G(-s) = 1/(-s+2) and G(1/z) = 1/(1/z-0.5).
+    holds(&format!("same(tf(1,[1 2])',[0 -1],[1 -2])\nsame(tf([1 0],[1 0 1])',[0 -1 0],[1 0 1])\nG = tf(1,[1 -0.5],0.1);\nassert(abs(evalfr(G',2) - evalfr(G,0.5+0i)) < 1e-12 || isinf(evalfr(G,0.5)))\nassert(abs(evalfr(G',4) - evalfr(G,0.25)) < 1e-12)\n{SAME}"));
+}
+
+#[test]
+fn tf_arithmetic_sample_time_and_variable() {
+    holds("D = tf(1,[1 0.5],0.1);\nE = D*3+tf(2);\nassert(E.Ts == 0.1 && strcmp(E.Variable,'z'))\nU = tf(1,[1 0.5],-1);\nF = U*D;\nassert(F.Ts == 0.1)\nV = tf(1,[1 0.5],0.1,'Variable','z^-1');\nW = D*V;\nassert(strcmp(W.Variable,'z^-1'))\nP = tf(1,[1 1],'Variable','p')*tf(1,[1 1]);\nassert(strcmp(P.Variable,'p'))\n");
+    // 1/(1+0.5z^-1) + 1 = (2+0.5z^-1)/(1+0.5z^-1)
+    holds("V = tf(1,[1 0.5],0.1,'Variable','z^-1');\nX = V+1;\nassert(isequal(X.num{1},[2 0.5]) && isequal(X.den{1},[1 0.5]))\n");
+}
+
+#[test]
+fn series_parallel_and_feedback() {
+    // The examples of the reference page of feedback.
+    holds(&format!("G = tf([2 5 1],[1 2 3]);\nC = tf([5 10],[1 10]);\nsame(feedback(G,C,-1),[2 25 51 10],[11 57 78 40])\nsame(feedback(G,C),[2 25 51 10],[11 57 78 40])\nsame(feedback(G,C,+1),[-2 -25 -51 -10],[9 33 32 -20])\n{SAME}"));
+    holds(&format!("G = tf(1,[1 2]);\nH = tf(1,[1 3]);\nsame(feedback(G,1),[0 1],[1 3])\nsame(feedback(1,G),[1 2],[1 3])\nsame(series(G,H),[0 0 1],[1 5 6])\nsame(parallel(G,H),[0 2 5],[1 5 6])\n{SAME}"));
+    // Only some channels connected: output 2 of A drives input 1 of B.
+    holds("A = tf({1;2},{[1 1];[1 2]});\nB = tf({3 4},{[1 3] [1 4]});\nS = series(A,B,2,1);\nassert(issiso(S) && isequal(S.num{1},[0 0 6]) && isequal(S.den{1},[1 5 6]))\nP = parallel(tf(eye(2)),tf(2*eye(2)),2,1,2,1);\nassert(isequal(P.num,{1 0 0;0 3 0;0 0 2}))\n");
+}
+
+#[test]
+fn tf_arithmetic_refuses_wrong_input() {
+    for (src, part) in [
+        ("G*tf(1,[1 2],0.1);", "sample time"),
+        ("G+tf(ones(2))+tf(ones(3));", "numbers of outputs"),
+        ("tf(ones(2))*tf(ones(3));", "number of outputs"),
+        ("1/tf(0);", "zero"),
+        ("inv(tf(ones(2)));", "not supported yet"),
+        ("G^0.5;", "integer"),
+        ("G*'a';", "numeric matrix"),
+        ("G*{1};", "numeric matrix"),
+        ("feedback(tf(-1),1);", "algebraic"),
+        ("feedback(tf(ones(2)),1);", "not supported yet"),
+        ("series(G,G,2,1);", "from 1 to 1"),
+    ] {
+        let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+}
+
+// ---- poles, zeros and gains ------------------------------------------------------------------
+
+#[test]
+fn pole_and_zero() {
+    // The examples of the reference pages.
+    holds("p = pole(tf([0.04798 0.0464],[1 -1.81 0.9048],0.1));\nassert(max(abs(p-[0.9050+0.2929i;0.9050-0.2929i])) < 5e-5)\nsys = tf([4.2,0.25,-0.004],[1,9.6,17]);\nassert(max(abs(pole(sys)-[-7.2576;-2.3424])) < 5e-5)\n[z,k] = zero(sys);\nassert(max(abs(z-[-0.0726;0.0131])) < 5e-5 && abs(k-4.2) < 1e-12)\n");
+    // A denominator that channels share counts once.
+    holds("M = tf({1 1;1 1},{[1 1] [1 1];[1 2] [1 3]});\nassert(isequal(pole(M),[-1;-2;-3]))\nassert(isequal(size(pole(tf(5))),[0 1]) && isequal(size(zero(tf(1,[1 2]))),[0 1]))\n");
+}
+
+#[test]
+fn dcgain_and_evalfr() {
+    // The examples of the reference pages.
+    holds("H = tf({1 [1 -1];1 [1 2]},{1 [1 1 3];[1 1] [1 -3]});\nassert(max(max(abs(dcgain(H)-[1 -1/3;1 -2/3]))) < 1e-12)\nH = tf([1 -1],[1 1 1],-1);\nassert(abs(evalfr(H,1+1i)-(0.2308+0.1538i)) < 1e-4)\n");
+    holds("s = tf('s');\nassert(dcgain(1/s) == Inf && dcgain(-1/s) == -Inf && dcgain(s) == 0 && dcgain(s*3/(s*(s+2))) == 1.5)\nassert(abs(dcgain(tf(1,[1 -0.5],0.1))-2) < 1e-12 && dcgain(tf([1 -1],[1 -1],1)) == 1)\nassert(evalfr(1/(s+1),-1) == Inf && evalfr((2*s+1)/(s+1),Inf) == 2)\n");
+}
+
+#[test]
+fn isstable_of_tf() {
+    holds("assert(isstable(tf(1,[1 2])) && ~isstable(tf(1,[1 -2])) && ~isstable(tf(1,[1 0])) && isstable(tf(5)))\nassert(isstable(tf(1,[1 0.5],1)) && ~isstable(tf(1,[1 2],1)) && islogical(isstable(tf(1),'elem')))\n");
+}
+
+#[test]
+fn damp_reference_examples() {
+    let blank = " ".repeat(71);
+    let expected = [
+        blank.as_str(),
+        "         Pole              Damping       Frequency      Time Constant  ",
+        "                                       (rad/seconds)      (seconds)    ",
+        blank.as_str(),
+        "  1.00e+00                -1.00e+00       1.00e+00        -1.00e+00    ",
+        " -5.00e-01 + 1.66e+00i     2.89e-01       1.73e+00         2.00e+00    ",
+        " -5.00e-01 - 1.66e+00i     2.89e-01       1.73e+00         2.00e+00    ",
+        "\n",
+    ];
+    assert_eq!(shown("damp(tf([2,5,1],[1,0,2,-3]))"), [expected.join("\n")]);
+    let blank = " ".repeat(84);
+    let expected = [
+        blank.as_str(),
+        "         Pole             Magnitude     Damping       Frequency      Time Constant  ",
+        "                                                    (rad/seconds)      (seconds)    ",
+        blank.as_str(),
+        " -3.02e-01 + 8.06e-01i     8.61e-01     7.74e-02       1.93e+02         6.68e-02    ",
+        " -3.02e-01 - 8.06e-01i     8.61e-01     7.74e-02       1.93e+02         6.68e-02    ",
+        " -5.40e+00                 5.40e+00    -4.73e-01       3.57e+02        -5.93e-03    ",
+        "\n",
+    ];
+    assert_eq!(shown("damp(tf([5 3 1],[1 6 4 4],0.01))"), [expected.join("\n")]);
+}
+
+#[test]
+fn damp_outputs() {
+    // The poles of the zpk example of the reference page.
+    holds("[wn,zeta,p] = damp(tf(1,conv([1 -0.3],[1 -0.2 1.01]),0.1));\nassert(max(abs(wn-[12.0397;14.7114;14.7114])) < 5e-5 && max(abs(zeta-[1;-0.0034;-0.0034])) < 5e-5 && abs(p(1)-0.3) < 1e-12)\n");
+    // Poles at zero, as the page's version history defines them.
+    holds("[wn,zeta] = damp(tf(1,[1 0]));\nassert(wn == 0 && zeta == -1)\n[wn,zeta] = damp(tf(1,[1 0],1));\nassert(wn == Inf && zeta == 1)\n[wn,zeta] = damp(tf(1,[1 -1],1));\nassert(wn == 0 && zeta == -1)\n");
+}
+
+// ---- time responses --------------------------------------------------------------------------
+
+#[test]
+fn step_against_formulas() {
+    holds("t = 0:0.05:5;\n[y,tout] = step(tf(4,[1 2 10]),t);\nassert(isequal(size(y),[101 1]) && isequal(size(tout),[101 1]))\nt = t';\nassert(max(abs(y-0.4*(1-exp(-t).*(cos(3*t)+sin(3*t)/3)))) < 1e-13)\n");
+    // A direct term, a double integrator, a gain and fast next to slow poles.
+    holds("t = (0:0.1:3)';\nassert(max(abs(step(tf([1 0],[1 1]),t)-exp(-t))) < 1e-13)\nassert(max(abs(step(tf(1,[1 0 0]),t)-t.^2/2)) < 1e-12)\nassert(isequal(step(tf(5),t),5*ones(31,1)))\ny = step(tf(1e4,conv([1 1],[1 1e4])),t);\nassert(max(abs(y-(1-(1e4*exp(-t)-exp(-1e4*t))/9999))) < 1e-12)\n");
+    // The input is always applied at t = 0 for a vector, and at the first time for a range.
+    holds("G = tf(1,[1 1]);\nt = (2:0.5:6)';\nassert(max(abs(step(G,t)-(1-exp(-t)))) < 1e-13)\n[y,t] = step(G,[2 6]);\nassert(t(1) == 2 && abs(t(end)-6) < 1e-12 && y(1) == 0 && max(abs(y-(1-exp(2-t)))) < 1e-12)\n[~,t] = step(G,3);\nassert(t(1) == 0 && abs(t(end)-3) < 1e-12)\n");
+}
+
+#[test]
+fn step_automatic_time() {
+    holds("[y,t] = step(tf(4,[1 2 10]));\nassert(t(1) == 0 && t(end) > 3 && t(end) < 20 && numel(t) > 50 && abs(y(end)-0.4) < 0.01)\n[y,t] = step(tf(1,[1 -1]));\nassert(y(end) > 10 && all(isfinite(y)))\n[y,t] = step(tf(1,[1 0 1]));\nassert(t(end) > 6)\n");
+}
+
+#[test]
+fn discrete_responses() {
+    holds("G = tf(1,[1 -0.5],0.1);\n[y,t] = step(G,1);\nk = (0:10)';\nassert(max(abs(t-0.1*k)) < 1e-12 && max(abs(y-2*(1-0.5.^k))) < 1e-14)\n");
+    // A pulse of unit area: height 1/Ts.
+    holds("G = tf(1,[1 -0.5],0.1);\ny = impulse(G,0:0.1:0.4);\nassert(max(abs(y-[0;10;5;2.5;1.25])) < 1e-12)\ny = impulse(tf(1,[1 -0.5],-1),0:3);\nassert(isequal(y,[0;1;0.5;0.25]))\ny = step(G,0.3:0.1:0.5);\nassert(max(abs(y-[1.75;1.875;1.9375])) < 1e-12)\n");
+}
+
+#[test]
+fn impulse_against_formulas() {
+    holds("t = (0:0.1:4)';\nassert(max(abs(impulse(tf(4,[1 2 10]),t)-4/3*exp(-t).*sin(3*t))) < 1e-13)\nassert(max(abs(impulse(tf([1 0],[1 1]),t)+exp(-t))) < 1e-13)\n");
+}
+
+#[test]
+fn responses_of_several_channels() {
+    holds("M = tf({1 2;3 4;5 6},[1 1]);\nt = (0:0.1:2)';\ny = step(M,t);\nassert(isequal(size(y),[21 3 2]) && max(abs(y(:,3,2)-6*(1-exp(-t)))) < 1e-13)\nu = [ones(21,1) t];\ny = lsim(M,u,t);\nassert(isequal(size(y),[21 3]) && max(abs(y(:,2)-(3*(1-exp(-t))+4*(t-1+exp(-t))))) < 1e-12)\n");
+}
+
+#[test]
+fn lsim_against_formulas() {
+    // Straight lines between the samples give the exact response to a ramp.
+    holds("G = tf(1,[1 1]);\nt = (0:0.1:3)';\n[y,tout] = lsim(G,t,t);\nassert(max(abs(y-(t-1+exp(-t)))) < 1e-13 && isequal(tout,t))\nassert(max(abs(lsim(G,ones(1,31),t)-(1-exp(-t)))) < 1e-13)\n");
+    // Held samples: y(k+1) = a y(k) + (1-a) u(k).
+    holds("G = tf(1,[1 1]);\nt = 0:0.1:0.3;\na = exp(-0.1);\ny = lsim(G,[1 2 3 4],t,'zoh');\nw = [0;1-a;0;0];\nw(3) = a*w(2)+(1-a)*2;\nw(4) = a*w(3)+(1-a)*3;\nassert(max(abs(y-w)) < 1e-14)\nassert(isequal(lsim(G,[0 0 1 1],t),lsim(G,[0 0 1 1],t,'zoh')) && ~isequal(y,lsim(G,[1 2 3 4],t)))\n");
+    holds("G = tf([0.06 0.05],[1 -1.56 0.67],0.05);\nt = 0:0.05:4;\nu = max(0,min(t-1,1));\nassert(isequal(lsim(G,u,t),filter([0 0.06 0.05],[1 -1.56 0.67],u')))\n");
+}
+
+#[test]
+fn stepinfo_reference_examples() {
+    // MATLAB reads the peak and the crossings off its own time samples, so the values of the page
+    // are within 1 % of the exact ones, not equal to them.
+    let close = "function close(a,b)\n  assert(abs(a-b) <= 1e-2*abs(b))\nend\n";
+    holds(&format!("sys = tf([1 5 5],[1 1.65 5 6.5 2]);\nS = stepinfo(sys);\nclose(S.RiseTime,3.8456)\nclose(S.TransientTime,27.9762)\nclose(S.SettlingTime,27.9762)\nclose(S.SettlingMin,2.0689)\nclose(S.SettlingMax,2.6873)\nclose(S.Overshoot,7.4915)\nclose(S.Undershoot,0)\nclose(S.Peak,2.6873)\nclose(S.PeakTime,8.0530)\nS = stepinfo(sys,'SettlingTimeThreshold',0.005,'RiseTimeThreshold',[0.05 0.95]);\nclose(S.SettlingTime,46.1325)\nclose(S.RiseTime,4.1690)\n{close}"));
+    // Entry (2,1) of the discrete-time example, worked out from its state-space matrices.
+    holds(&format!("S = stepinfo(tf([0.06 -0.3272 0.1496],[1 -1.36 0.578],0.2));\nclose(S.RiseTime,0.4)\nclose(S.TransientTime,2.8)\nclose(S.SettlingTime,3)\nclose(S.SettlingMin,-0.6724)\nclose(S.SettlingMax,-0.5188)\nclose(S.Overshoot,24.6476)\nclose(S.Undershoot,11.1224)\nclose(S.Peak,0.6724)\nclose(S.PeakTime,1)\n{close}"));
+}
+
+#[test]
+fn stepinfo_against_formulas() {
+    // First order, and second order with damping 0.5 and frequency 1.
+    holds("S = stepinfo(tf(1,[2 1]));\nassert(abs(S.RiseTime-2*log(9)) < 1e-4 && abs(S.SettlingTime-2*log(50)) < 1e-4 && S.Overshoot == 0)\nS = stepinfo(tf(1,[1 1 1]));\nassert(abs(S.Overshoot-100*exp(-pi/sqrt(3))) < 1e-3 && abs(S.PeakTime-2*pi/sqrt(3)) < 2e-2 && abs(S.Peak-1-exp(-pi/sqrt(3))) < 1e-5)\n");
+}
+
+#[test]
+fn stepinfo_of_data_and_channels() {
+    holds("S = stepinfo([0 0.5 1 1.2 1],0:4);\nassert(abs(S.RiseTime-1.6) < 1e-12 && abs(S.Overshoot-20) < 1e-12 && S.PeakTime == 3 && S.SettlingMax == 1.2)\nS = stepinfo([1 2 3],0:2,3,1);\nassert(S.Peak == 2 && abs(S.RiseTime-1.6) < 1e-12)\n");
+    holds("S = stepinfo(tf({1 2;3 4},[1 1]));\nassert(isequal(size(S),[2 2]) && abs(S(2,1).RiseTime-log(9)) < 1e-3)\nS = stepinfo(tf(1,[1 -1]));\nassert(isnan(S.RiseTime) && S.Peak == Inf && S.PeakTime == Inf)\n");
+}
+
+#[test]
+fn response_plots() {
+    let quiet = |src: &str| {
+        let out = shown(src);
+        assert!(!out.iter().any(|t| t.starts_with("Error")), "{src}: {out:?}");
+    };
+    quiet("step(tf(4,[1 2 10]));\nax = gca;\nassert(strcmp(ax.Title.String,'Step Response') && strcmp(ax.XLabel.String,'Time (seconds)') && strcmp(ax.YLabel.String,'Amplitude'))\nassert(numel(ax.Children) == 2)\n");
+    quiet("step(tf(1,[1 1]),'r--',tf(1,[1 1],0.1),'b',5);\nlegend('one','two');\nassert(numel(get(gca,'Children')) >= 2)\n");
+    quiet("impulse(tf(1,[1 1]),3);\nax = gca;\nassert(strcmp(ax.Title.String,'Impulse Response'))\n");
+    quiet("step(tf({1 2;3 4},[1 1]));\nassert(numel(findobj(gcf,'Type','axes')) == 4)\n");
+    quiet("t = 0:0.04:8;\nu = max(0,min(t-1,1));\nlsim(tf(3,[1 2 3]),u,t);\nax = gca;\nassert(strcmp(ax.Title.String,'Linear Simulation Results'))\n");
+}
+
+#[test]
+fn responses_refuse_wrong_input() {
+    for (src, part) in [
+        ("step(tf([1 0 0],[1 1]));", "more zeros than poles"),
+        ("step(G,[0 1 3]);", "evenly spaced"),
+        ("step(G,-1);", "positive"),
+        ("step(tf(1,[1 2],0.1),0:0.2:1);", "sample time"),
+        ("y = step(G,G);", "only one model"),
+        ("step(tf([1i 1],[1 2]));", "complex"),
+        ("lsim(G,1:3,0:3);", "one row per time"),
+        ("lsim(G,1:3,0:2,5);", "state-space"),
+        ("lsim(G);", "input signal"),
+        ("stepinfo(1);", "needs"),
+        ("stepinfo(G,'Foo',1);", "no option"),
+    ] {
+        let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+}

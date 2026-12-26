@@ -49,7 +49,7 @@ pub(super) fn from_coefficients(num: &Value, den: &Value, variable: Variable, ts
 }
 
 /// The static gain of a matrix.
-fn gain(k: &Matrix) -> Result<Tf, LangError> {
+pub(super) fn gain(k: &Matrix) -> Result<Tf, LangError> {
     if !k.is_2d() || k.kind == Kind::Char {
         return rt("The gain of a tf must be a numeric matrix.");
     }

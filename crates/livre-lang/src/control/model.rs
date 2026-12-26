@@ -11,7 +11,7 @@ pub(super) type Poly = Vec<C>;
 
 const ZERO: C = C::new(0.0, 0.0);
 
-fn is_zero(c: &C) -> bool {
+pub(super) fn is_zero(c: &C) -> bool {
     c.re == 0.0 && c.im == 0.0
 }
 

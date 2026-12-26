@@ -8,8 +8,11 @@ pub mod analysis;
 pub mod class;
 pub mod construct;
 pub mod display;
+mod interconnect;
 mod model;
+mod plots;
 pub mod realization;
+pub mod timeresp;
 
 use crate::builtins::Ret;
 use crate::interp::Interpreter;
@@ -22,6 +25,9 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
     }
     if realization::NAMES.contains(&name) {
         return realization::call(it, name, a, nargout);
+    }
+    if timeresp::NAMES.contains(&name) {
+        return timeresp::call(it, name, a, nargout);
     }
     if construct::NAMES.contains(&name) {
         return construct::call(it, name, a, nargout);
