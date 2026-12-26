@@ -1,7 +1,7 @@
 //! Stability margins: `margin`.
 
 use super::analysis::{is_stable, ratio_at};
-use super::class::{from_object, is_tf};
+use super::class::{from_object, is_tf, is_zpk, zpk_later};
 use super::freqresp::{crossing, loci, nyquist_frequency, sweep, Channel, Sweep};
 use super::model::Tf;
 use super::plots;
@@ -33,6 +33,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
         return rt("Too many output arguments.");
     }
     let found = match a {
+        [Value::Object(o), ..] if is_zpk(o) => return zpk_later("margin"),
         [Value::Object(o), rest @ ..] if is_tf(o) => {
             let model = from_object(o)?;
             if !model.is_siso() {

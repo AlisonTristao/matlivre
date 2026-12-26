@@ -1594,9 +1594,9 @@ impl Interpreter {
                         let new = self.apply_assign(None, rest, rhs)?;
                         return crate::io_more::matfile_assign(&o, f, new);
                     }
-                    // A tf accepts abbreviated names and checks the model as a whole.
-                    if crate::control::class::is_tf(&o) {
-                        let f = crate::control::access::property(f)?;
+                    // A tf or a zpk accepts abbreviated names and checks the model as a whole.
+                    if crate::control::class::is_model(&o) {
+                        let f = crate::control::access::property(&o.class.name, f)?;
                         let new = self.apply_assign(o.get(f), rest, rhs)?;
                         return crate::control::access::assign_property(&o, f, new);
                     }
@@ -2283,7 +2283,7 @@ If you want to design a new filter with different specifications, use the design
             Value::Object(o) if crate::settings::is_node(&o.class.name) => crate::settings::member(self, v, name),
             Value::Object(o) if o.class.name == crate::decomp::RF_CLASS => crate::decomp::rowfilter_member(o, name),
             Value::Object(o) if crate::sym::units::is_symunit(&o.class.name) => crate::sym::units::member(name),
-            Value::Object(o) if crate::control::class::is_tf(o) => Ok(o.get(crate::control::access::property(name)?).unwrap_or_else(Value::empty)),
+            Value::Object(o) if crate::control::class::is_model(o) => Ok(o.get(crate::control::access::property(&o.class.name, name)?).unwrap_or_else(Value::empty)),
             Value::Object(o) => {
                 let Some(i) = o.class.prop_index(name) else {
                     if let Some(v) = o.get(name) {

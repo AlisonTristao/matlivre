@@ -1,7 +1,8 @@
 //! Analysis of the dynamics: sorting poles with `dsort` and `esort`, and the methods `pole`,
 //! `zero`, `dcgain`, `evalfr`, `isstable` and `damp`.
 
-use super::model::{is_zero, leading, period, Tf};
+use super::class::matrix_of;
+use super::model::{is_zero, leading, period, real_factors, Model, Tf, ONE, ZERO};
 use crate::builtins::{m_arg, Ret};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
@@ -9,6 +10,7 @@ use crate::error::{rt, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::signal::poly::{col_value, polyval_c, real_col, roots_matlab};
 use crate::value::*;
+use std::cmp::Ordering;
 
 type R<T> = Result<T, LangError>;
 
@@ -52,25 +54,25 @@ fn sorted(p: &Matrix, key: impl Fn(f64, f64) -> f64) -> Vec<Value> {
 /// The methods implemented here.
 pub(crate) const METHODS: &[&str] = &["pole", "zero", "dcgain", "evalfr", "isstable", "damp"];
 
-pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let elem = which == "isstable" && matches!(rest, [v] if v.is_text() && v.text()? == "elem");
     if which != "evalfr" && !rest.is_empty() && !elem {
         return rt("Too many input arguments.");
     }
     match which {
-        "pole" => Ok(vec![col_value(&poles(m)?)]),
+        "pole" => Ok(vec![col_value(&all_poles(m)?)]),
         "zero" => zero(m),
-        "dcgain" => Ok(vec![each_channel(m, |n, d| dc_gain(n, d, m.ts))]),
+        "dcgain" => Ok(vec![each_channel(m, |n, d, ts| dc_gain(n, d, ts), factored_dc_gain)]),
         "evalfr" => match rest {
             [Value::Num(x)] if x.is_scalar() => {
                 let x = C::new(x.data[0], x.im_at(0));
-                Ok(vec![each_channel(m, |n, d| ratio_at(n, d, x))])
+                Ok(vec![each_channel(m, |n, d, _| ratio_at(n, d, x), |z, p, k, _| factored_at(z, p, k, x))])
             }
             _ => rt("evalfr needs a model and one point of the complex plane."),
         },
-        "isstable" => Ok(vec![Value::bool(is_stable(&poles(m)?, m.ts))]),
+        "isstable" => Ok(vec![Value::bool(is_stable(&all_poles(m)?, m.ts()))]),
         "damp" => damp(it, m, nargout),
-        _ => rt(format!("Unrecognized method '{which}' for class 'tf'.")),
+        _ => rt(format!("Unrecognized method '{which}' for a model.")),
     }
 }
 
@@ -85,23 +87,82 @@ pub(crate) fn poles(m: &Tf) -> R<Vec<C>> {
     Ok(all)
 }
 
+/// The poles of a model of any class. Those of a zpk are at hand.
+fn all_poles(m: &Model) -> R<Vec<C>> {
+    match m {
+        Model::Tf(m) => poles(m),
+        Model::Zpk(m) => {
+            let own = m.p.iter().enumerate().filter(|(k, p)| !m.p[..*k].contains(p));
+            Ok(own.flat_map(|(_, p)| p.iter().copied()).collect())
+        }
+    }
+}
+
 pub(crate) fn is_stable(poles: &[C], ts: f64) -> bool {
     poles.iter().all(|p| if ts == 0.0 { p.re < 0.0 } else { p.abs() < 1.0 })
 }
 
 /// `[z,gain] = zero(G)`: the gain is the one of the zero-pole-gain form.
-fn zero(m: &Tf) -> R<Vec<Value>> {
-    if !m.is_siso() {
+fn zero(m: &Model) -> R<Vec<Value>> {
+    if m.size() != (1, 1) {
         return rt("zero needs a model with one input and one output.");
     }
-    let gain = leading(&m.num[0]).div(leading(&m.den[0]));
-    Ok(vec![col_value(&roots_matlab(&m.num[0])?), Value::Num(Matrix::complex_scalar(gain.re, gain.im))])
+    let (zeros, gain) = match m {
+        Model::Tf(m) => (col_value(&roots_matlab(&m.num[0])?), leading(&m.num[0]).div(leading(&m.den[0]))),
+        Model::Zpk(m) => (col_value(&m.z[0]), m.k[0]),
+    };
+    Ok(vec![zeros, Value::Num(Matrix::complex_scalar(gain.re, gain.im))])
 }
 
-/// A matrix with the value `f(num, den)` of every channel.
-fn each_channel(m: &Tf, f: impl Fn(&[C], &[C]) -> C) -> Value {
-    let v: Vec<C> = m.num.iter().zip(&m.den).map(|(n, d)| f(n, d)).collect();
-    Value::Num(Matrix::complex(vec![m.ny, m.nu], v.iter().map(|c| c.re).collect(), v.iter().map(|c| c.im).collect()))
+/// A matrix with the value of every channel: `tf(num, den, ts)` or `zpk(z, p, k, ts)`.
+fn each_channel(m: &Model, tf: impl Fn(&[C], &[C], f64) -> C, zpk: impl Fn(&[C], &[C], C, f64) -> C) -> Value {
+    let v: Vec<C> = match m {
+        Model::Tf(m) => m.num.iter().zip(&m.den).map(|(n, d)| tf(n, d, m.ts)).collect(),
+        Model::Zpk(m) => m.z.iter().zip(&m.p).zip(&m.k).map(|((z, p), k)| zpk(z, p, *k, m.ts)).collect(),
+    };
+    let (ny, nu) = m.size();
+    matrix_of(ny, nu, &v)
+}
+
+/// The value at `x`, which may be infinite, straight from the factors.
+fn factored_at(z: &[C], p: &[C], k: C, x: C) -> C {
+    if !x.abs().is_finite() {
+        return match z.len().cmp(&p.len()) {
+            Ordering::Less => ZERO,
+            Ordering::Equal => k,
+            Ordering::Greater => quotient(k, ZERO),
+        };
+    }
+    let product = |roots: &[C]| roots.iter().fold(ONE, |v, r| v.mul(x.sub(*r)));
+    let v = quotient(k.mul(product(z)), product(p));
+    // Conjugate factors that are not next to each other leave a rounding error.
+    let real = || k.im == 0.0 && real_factors(z).is_some() && real_factors(p).is_some();
+    if v.im != 0.0 && x.im == 0.0 && real() { C::new(v.re, 0.0) } else { v }
+}
+
+/// `dc_gain` from the factors.
+fn factored_dc_gain(z: &[C], p: &[C], k: C, ts: f64) -> C {
+    let x = dc_point(ts);
+    let at = |roots: &[C]| roots.iter().filter(|r| **r == x).count();
+    let shared = at(z).min(at(p));
+    if shared == 0 {
+        return factored_at(z, p, k, x);
+    }
+    let without = |roots: &[C]| {
+        let mut left = shared;
+        let keep = |r: &C| {
+            let drop = *r == x && left > 0;
+            left -= drop as usize;
+            !drop
+        };
+        roots.iter().copied().filter(keep).collect::<Vec<_>>()
+    };
+    factored_at(&without(z), &without(p), k, x)
+}
+
+/// The point of the constant signal: s = 0 or z = 1.
+fn dc_point(ts: f64) -> C {
+    if ts == 0.0 { ZERO } else { ONE }
 }
 
 /// The value of n/d at `x`, which may be infinite.
@@ -122,7 +183,7 @@ fn quotient(n: C, d: C) -> C {
 
 /// The value at s = 0 or z = 1, without the factors of that point that both polynomials have.
 pub(crate) fn dc_gain(n: &[C], d: &[C], ts: f64) -> C {
-    let x = C::new(if ts == 0.0 { 0.0 } else { 1.0 }, 0.0);
+    let x = dc_point(ts);
     let (mut n, mut d) = (n.to_vec(), d.to_vec());
     while d.len() > 1 && !n.iter().all(is_zero) && is_zero(&polyval_c(&n, x)) && is_zero(&polyval_c(&d, x)) {
         for p in [&mut n, &mut d] {
@@ -156,11 +217,12 @@ fn frequency_and_damping(p: C, ts: f64) -> (f64, f64) {
 }
 
 /// `[wn,zeta,p] = damp(G)`, by increasing frequency; without outputs it shows a table.
-fn damp(it: &mut Interpreter, m: &Tf, nargout: usize) -> R<Vec<Value>> {
-    let mut rows: Vec<(f64, f64, C)> = poles(m)?
+fn damp(it: &mut Interpreter, m: &Model, nargout: usize) -> R<Vec<Value>> {
+    let ts = m.ts();
+    let mut rows: Vec<(f64, f64, C)> = all_poles(m)?
         .into_iter()
         .map(|p| {
-            let (wn, zeta) = frequency_and_damping(p, m.ts);
+            let (wn, zeta) = frequency_and_damping(p, ts);
             (wn, zeta, p)
         })
         .collect();
@@ -169,7 +231,7 @@ fn damp(it: &mut Interpreter, m: &Tf, nargout: usize) -> R<Vec<Value>> {
         let p: Vec<C> = rows.iter().map(|r| r.2).collect();
         return Ok(vec![real_col(rows.iter().map(|r| r.0).collect()), real_col(rows.iter().map(|r| r.1).collect()), col_value(&p)]);
     }
-    let discrete = m.ts != 0.0;
+    let discrete = ts != 0.0;
     let magnitude = |text: String| if discrete { format!("{text:>13}") } else { String::new() };
     let titles = if discrete {
         "         Pole             Magnitude     Damping       Frequency      Time Constant  "

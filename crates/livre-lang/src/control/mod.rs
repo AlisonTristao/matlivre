@@ -9,6 +9,7 @@ pub mod access;
 pub mod analysis;
 pub mod class;
 pub mod construct;
+pub mod convert;
 pub mod display;
 pub mod freqresp;
 pub mod interconnect;

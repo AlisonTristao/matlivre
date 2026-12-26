@@ -1,12 +1,12 @@
-//! The methods that read and change a `tf`: `get`, `set`, `size`, `order` and the questions
+//! The methods that read and change a model: `get`, `set`, `size`, `order` and the questions
 //! `isct`, `isdt`, `isempty`, `isproper`, `issiso`, `isstatic`, `isreal` and `isfinite`.
 //!
 //! They are methods of the class, not builtins, so the functions of the same name for other types
 //! are left alone. `class::call` runs them.
 
-use super::class::{cell_of, from_object, is_tf, to_value};
-use super::construct::{check_variable, from_coefficients, sample_time, variable_named};
-use super::model::{Tf, Variable};
+use super::class::{cell_of, gains, is_model, model_from, model_value, props, roots_cell};
+use super::construct::{check_variable, from_coefficients, from_roots, sample_time, variable_named};
+use super::model::{Model, Variable};
 use crate::ast::Expr;
 use crate::class::Object;
 use crate::display::{summary, NumFormat};
@@ -19,40 +19,46 @@ type R<T> = Result<T, LangError>;
 /// The methods implemented here.
 pub(crate) const METHODS: &[&str] = &["get", "set", "size", "ndims", "order", "isct", "isdt", "isempty", "isproper", "issiso", "isstatic", "isreal", "isfinite"];
 
-/// Every property MATLAB gives a tf, so that an abbreviation is ambiguous here when it is there.
-const ALL_PROPS: &[&str] = &[
-    "Numerator", "Denominator", "Variable", "IODelay", "InputDelay", "OutputDelay", "InputName", "InputUnit", "InputGroup", "OutputName", "OutputUnit",
+/// The properties of the data of a tf and of a zpk.
+const TF_DATA: &[&str] = &["Numerator", "Denominator"];
+const ZPK_DATA: &[&str] = &["Z", "P", "K", "DisplayFormat"];
+/// The other properties MATLAB gives a model. All of them are listed, supported or not, so that an
+/// abbreviation is ambiguous here when it is there.
+const SHARED_PROPS: &[&str] = &[
+    "Variable", "IODelay", "InputDelay", "OutputDelay", "InputName", "InputUnit", "InputGroup", "OutputName", "OutputUnit",
     "OutputGroup", "Notes", "UserData", "Name", "Ts", "TimeUnit", "SamplingGrid",
 ];
 
-/// The full name of a property given in any case or abbreviated (`num`, `den`).
-pub fn property(name: &str) -> R<&'static str> {
+/// The full name of a property of a tf or a zpk, given in any case or abbreviated (`num`, `den`).
+pub fn property(class: &str, name: &str) -> R<&'static str> {
+    let data = if class == "zpk" { ZPK_DATA } else { TF_DATA };
+    let all = || data.iter().chain(SHARED_PROPS);
     let lower = name.to_ascii_lowercase();
-    let full = match ALL_PROPS.iter().find(|p| p.to_ascii_lowercase() == lower) {
+    let full = match all().find(|p| p.to_ascii_lowercase() == lower) {
         Some(p) => p,
         None => {
-            let mut found = ALL_PROPS.iter().filter(|p| !lower.is_empty() && p.to_ascii_lowercase().starts_with(&lower));
+            let mut found = all().filter(|p| !lower.is_empty() && p.to_ascii_lowercase().starts_with(&lower));
             match (found.next(), found.next()) {
                 (Some(p), None) => p,
-                (Some(_), Some(_)) => return rt(format!("The property name '{name}' is ambiguous for class 'tf'.")),
-                _ => return rt(format!("Unrecognized method, property, or field '{name}' for class 'tf'.")),
+                (Some(_), Some(_)) => return rt(format!("The property name '{name}' is ambiguous for class '{class}'.")),
+                _ => return rt(format!("Unrecognized method, property, or field '{name}' for class '{class}'.")),
             }
         }
     };
-    if super::class::PROPS.contains(full) { Ok(full) } else { rt(format!("The property '{full}' of tf is not supported yet.")) }
+    if props(class).contains(full) { Ok(full) } else { rt(format!("The property '{full}' of {class} is not supported yet.")) }
 }
 
 /// `G.name = value`, for a full property name.
 pub fn assign_property(o: &Object, name: &str, value: Value) -> R<Value> {
-    Ok(to_value(&changed(&from_object(o)?, &[(name, value)])?))
+    Ok(model_value(&changed(&model_from(o)?, &[(name, value)])?))
 }
 
 /// Whether `set(G,...)` is about to change the variable `G`, whose name it then needs.
 pub fn set_names_variable(it: &Interpreter, name: &str, args: &[Expr]) -> bool {
-    name == "set" && matches!(args.first(), Some(Expr::Ident(v)) if matches!(it.get_var(v), Some(Value::Object(o)) if is_tf(o)))
+    name == "set" && matches!(args.first(), Some(Expr::Ident(v)) if matches!(it.get_var(v), Some(Value::Object(o)) if is_model(o)))
 }
 
-pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     match which {
         "get" => return get(it, m, rest, nargout),
         "set" => return set(it, m, rest, nargout),
@@ -64,29 +70,35 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Tf, rest: &[Value], 
     if !rest.is_empty() && !elem {
         return rt("Too many input arguments.");
     }
+    let (ny, nu) = m.size();
     let answer = match which {
         "ndims" => return Ok(vec![Value::num(2.0)]),
         "order" => return Ok(vec![Value::num(m.order() as f64)]),
         // A gain without a sample time counts as both.
-        "isct" => m.ts == 0.0,
-        "isdt" => m.ts != 0.0 || m.is_static(),
-        "isempty" => m.num.is_empty(),
-        "isproper" => return Ok(vec![Value::bool(m.is_proper()), to_value(m)]),
-        "issiso" => m.is_siso(),
+        "isct" => m.ts() == 0.0,
+        "isdt" => m.ts() != 0.0 || m.is_static(),
+        "isempty" => ny * nu == 0,
+        "isproper" => return Ok(vec![Value::bool(m.is_proper()), model_value(m)]),
+        "issiso" => (ny, nu) == (1, 1),
         "isstatic" => m.is_static(),
         "isreal" => m.is_real(),
         "isfinite" => m.is_finite(),
-        _ => return rt(format!("Unrecognized method '{which}' for class 'tf'.")),
+        _ => return rt(format!("Unrecognized method '{which}' for a model.")),
     };
     Ok(vec![Value::bool(answer)])
 }
 
 /// `size(G)` shows a sentence; with outputs it gives the numbers of outputs and inputs.
-fn size(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
-    let dim = |k: usize| [m.ny, m.nu].get(k).copied().unwrap_or(1) as f64;
+fn size(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+    let (ny, nu) = m.size();
+    let dim = |k: usize| [ny, nu].get(k).copied().unwrap_or(1) as f64;
     match (rest, nargout) {
         ([], 0) => {
-            it.emit(OutputKind::Text(format!("Transfer function with {} outputs and {} inputs.\n", m.ny, m.nu)));
+            let kind = match m {
+                Model::Tf(_) => "Transfer function",
+                Model::Zpk(_) => "Zero/pole/gain model",
+            };
+            it.emit(OutputKind::Text(format!("{kind} with {ny} outputs and {nu} inputs.\n")));
             Ok(Vec::new())
         }
         ([], 1) => Ok(vec![Value::Num(Matrix::row(vec![dim(0), dim(1)]))]),
@@ -101,25 +113,25 @@ fn size(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<V
 
 /// `get(G)` lists the properties, `s = get(G)` gives them as a structure and `get(G,name)` one of
 /// them.
-fn get(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
-    let Value::Object(o) = to_value(m) else { unreachable!("a tf is an object") };
-    let props: Vec<(&str, Value)> = super::class::PROPS.iter().map(|p| (*p, o.get(p).unwrap_or_else(Value::empty))).collect();
+fn get(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+    let Value::Object(o) = model_value(m) else { unreachable!("a model is an object") };
+    let values: Vec<(&str, Value)> = props(&o.class.name).iter().map(|p| (*p, o.get(p).unwrap_or_else(Value::empty))).collect();
     match rest {
         [] if nargout == 0 => {
-            let lines: String = props.iter().map(|(n, v)| format!("{n:>16}: {}\n", listed(v, it.format))).collect();
+            let lines: String = values.iter().map(|(n, v)| format!("{n:>16}: {}\n", listed(v, it.format, false))).collect();
             it.emit(OutputKind::Text(lines + "\n"));
             Ok(Vec::new())
         }
         [] => {
             let mut s = StructArray::scalar();
-            for (n, v) in props {
+            for (n, v) in values {
                 s.set(n, v);
             }
             Ok(vec![Value::Struct(s)])
         }
         [name] if name.is_text() => {
-            let name = property(&name.text()?)?;
-            Ok(props.into_iter().filter(|(n, _)| *n == name).map(|(_, v)| v).collect())
+            let name = property(&o.class.name, &name.text()?)?;
+            Ok(values.into_iter().filter(|(n, _)| *n == name).map(|(_, v)| v).collect())
         }
         [_] => rt("The name of a property must be text."),
         _ => rt("Too many input arguments."),
@@ -127,31 +139,36 @@ fn get(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Va
 }
 
 /// The value of a property in the list `get(G)` shows.
-fn listed(v: &Value, f: NumFormat) -> String {
+fn listed(v: &Value, f: NumFormat, in_cell: bool) -> String {
     let text = match v {
-        Value::Cell(c) if c.data.len() == 1 => return format!("{{{}}}", listed(&c.data[0], f)),
+        Value::Cell(c) if c.data.len() == 1 => return format!("{{{}}}", listed(&c.data[0], f, true)),
         Value::Cell(_) => format!("{{{}}}", summary(v, f)),
+        Value::Num(m) if in_cell && m.is_scalar() => format!("[{}]", summary(v, f)),
         Value::Num(m) if m.numel() > 1 && m.kind != Kind::Char && !summary(v, f).starts_with('[') => format!("[{}]", summary(v, f)),
         _ => summary(v, f),
     };
-    text.replace('\u{d7}', "x")
+    text.replace('\u{d7}', "x").replace("complex ", "")
 }
 
 /// `H = set(G,name,value,...)` gives the changed model; without an output, the variable itself is
 /// changed.
-fn set(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+fn set(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let variable = std::mem::take(&mut it.arg_names).into_iter().next().flatten();
     if rest.is_empty() || rest.len() % 2 != 0 {
         return rt("The properties to set must come in pairs of name and value.");
     }
+    let class = match m {
+        Model::Tf(_) => "tf",
+        Model::Zpk(_) => "zpk",
+    };
     let mut pairs = Vec::new();
     for p in rest.chunks(2) {
         if !p[0].is_text() {
             return rt("The name of a property must be text.");
         }
-        pairs.push((property(&p[0].text()?)?, p[1].clone()));
+        pairs.push((property(class, &p[0].text()?)?, p[1].clone()));
     }
-    let new = to_value(&changed(m, &pairs)?);
+    let new = model_value(&changed(m, &pairs)?);
     if nargout > 0 {
         return Ok(vec![new]);
     }
@@ -167,17 +184,25 @@ fn set(it: &mut Interpreter, m: &Tf, rest: &[Value], nargout: usize) -> R<Vec<Va
 }
 
 /// The model with some properties replaced. They are taken together, because the sample time and
-/// the variable decide how the coefficients are read.
-fn changed(m: &Tf, pairs: &[(&str, Value)]) -> R<Tf> {
+/// the variable decide how the coefficients of a tf are read.
+fn changed(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
     let given = |p: &str| pairs.iter().rev().find(|(n, _)| *n == p).map(|(_, v)| v);
-    let ts = given("Ts").map_or(Ok(m.ts), sample_time)?;
+    let ts = given("Ts").map_or(Ok(m.ts()), sample_time)?;
     let variable = match given("Variable") {
         Some(v) => variable_named(v)?,
-        None if m.variable.is_continuous() == (ts == 0.0) => m.variable,
+        None if m.variable().is_continuous() == (ts == 0.0) => m.variable(),
         None => Variable::default_for(ts),
     };
     check_variable(variable, ts)?;
-    let num = given("Numerator").cloned().unwrap_or_else(|| cell_of(m, &m.num));
-    let den = given("Denominator").cloned().unwrap_or_else(|| cell_of(m, &m.den));
-    from_coefficients(&num, &den, variable, ts)
+    let new = |p: &str, old: &dyn Fn() -> Value| given(p).cloned().unwrap_or_else(old);
+    Ok(match m {
+        Model::Tf(m) => {
+            let (num, den) = (new("Numerator", &|| cell_of(m, &m.num)), new("Denominator", &|| cell_of(m, &m.den)));
+            Model::Tf(from_coefficients(&num, &den, variable, ts)?)
+        }
+        Model::Zpk(m) => {
+            let (z, p, k) = (new("Z", &|| roots_cell(m, &m.z)), new("P", &|| roots_cell(m, &m.p)), new("K", &|| gains(m)));
+            Model::Zpk(from_roots(&z, &p, &k, variable, ts)?)
+        }
+    })
 }

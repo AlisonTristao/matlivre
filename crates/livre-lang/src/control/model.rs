@@ -1,4 +1,5 @@
-//! The data of a transfer function model, without the interpreter.
+//! The data of transfer function (`tf`) and zero-pole-gain (`zpk`) models, without the
+//! interpreter.
 //!
 //! Channels are stored by column, like MATLAB arrays: entry (i, j), from input j to output i, is
 //! at `i + j * ny`.
@@ -135,6 +136,121 @@ impl Tf {
 
     pub fn is_finite(&self) -> bool {
         self.num.iter().chain(&self.den).flatten().all(|c| c.re.is_finite() && c.im.is_finite())
+    }
+}
+
+/// A zero-pole-gain matrix with `ny` outputs and `nu` inputs. A channel is the gain times
+/// (x - z1)(x - z2)... / ((x - p1)(x - p2)...), where x is s or z also when the model is written
+/// in z^-1.
+#[derive(Clone)]
+pub(crate) struct Zpk {
+    pub ny: usize,
+    pub nu: usize,
+    pub z: Vec<Vec<C>>,
+    pub p: Vec<Vec<C>>,
+    pub k: Vec<C>,
+    pub variable: Variable,
+    /// Sample time, as in `Tf`.
+    pub ts: f64,
+}
+
+impl Zpk {
+    pub fn is_static(&self) -> bool {
+        self.z.iter().chain(&self.p).all(|r| r.is_empty())
+    }
+
+    pub fn is_proper(&self) -> bool {
+        self.z.iter().zip(&self.p).all(|(z, p)| z.len() <= p.len())
+    }
+
+    /// Counted like the order of a `Tf`.
+    pub fn order(&self) -> usize {
+        self.z.iter().zip(&self.p).map(|(z, p)| if z.len() > p.len() { z.len() + 1 } else { p.len() }).sum()
+    }
+
+    pub fn is_real(&self) -> bool {
+        self.k.iter().all(|k| k.im == 0.0) && self.z.iter().chain(&self.p).all(|r| real_factors(r).is_some())
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.z.iter().chain(&self.p).flatten().chain(&self.k).all(|c| c.re.is_finite() && c.im.is_finite())
+    }
+}
+
+/// The factors with real coefficients of a polynomial.
+pub(crate) struct Factors {
+    pub real: Vec<f64>,
+    /// One root of each conjugate pair, the one with a positive imaginary part.
+    pub pairs: Vec<C>,
+}
+
+/// The real factors of the polynomial with these roots, or `None` when a complex root comes
+/// without its conjugate. The roots keep their order.
+pub(crate) fn real_factors(roots: &[C]) -> Option<Factors> {
+    let mut f = Factors { real: Vec::with_capacity(roots.len()), pairs: Vec::new() };
+    // Conjugates usually come together, so this list stays short.
+    let mut single: Vec<C> = Vec::new();
+    for r in roots {
+        if r.im == 0.0 {
+            f.real.push(r.re);
+        } else if let Some(at) = single.iter().position(|s| s.re == r.re && s.im == -r.im) {
+            single.swap_remove(at);
+            f.pairs.push(C::new(r.re, r.im.abs()));
+        } else {
+            single.push(*r);
+        }
+    }
+    single.is_empty().then_some(f)
+}
+
+/// A model of any of the classes.
+pub(crate) enum Model {
+    Tf(Tf),
+    Zpk(Zpk),
+}
+
+/// The same expression for the model of either class.
+macro_rules! either {
+    ($model:expr, $m:ident => $e:expr) => {
+        match $model {
+            Model::Tf($m) => $e,
+            Model::Zpk($m) => $e,
+        }
+    };
+}
+
+impl Model {
+    /// The numbers of outputs and inputs.
+    pub fn size(&self) -> (usize, usize) {
+        either!(self, m => (m.ny, m.nu))
+    }
+
+    pub fn ts(&self) -> f64 {
+        either!(self, m => m.ts)
+    }
+
+    pub fn variable(&self) -> Variable {
+        either!(self, m => m.variable)
+    }
+
+    pub fn is_static(&self) -> bool {
+        either!(self, m => m.is_static())
+    }
+
+    pub fn is_proper(&self) -> bool {
+        either!(self, m => m.is_proper())
+    }
+
+    pub fn order(&self) -> usize {
+        either!(self, m => m.order())
+    }
+
+    pub fn is_real(&self) -> bool {
+        either!(self, m => m.is_real())
+    }
+
+    pub fn is_finite(&self) -> bool {
+        either!(self, m => m.is_finite())
     }
 }
 

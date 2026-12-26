@@ -1,34 +1,102 @@
-//! Creating models: `tf`.
+//! Creating models: `tf` and `zpk`.
 
-use super::class::{channels, entries, from_object, is_tf, to_value};
-use super::model::{Tf, Variable, ONE, ZERO};
+use super::class::{channels, entries, is_model, model_from, to_value, zpk_value};
+use super::convert::{to_tf, to_zpk};
+use super::model::{Model, Tf, Variable, Zpk, ONE, ZERO};
 use crate::builtins::{one, Ret};
+use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
 use crate::value::*;
 
 type R<T> = Result<T, LangError>;
 
-pub const NAMES: &[&str] = &["tf"];
+pub const NAMES: &[&str] = &["tf", "zpk"];
 
-/// `tf(num,den)`, `tf(num,den,Ts)`, `tf(gain)`, `tf(sys)`, `tf('s')`, `tf('z',Ts)` and `tf`. The
-/// options 'Ts' and 'Variable' may follow the coefficients.
-pub fn call(_it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> Ret {
+pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
     if nargout > 1 {
         return rt("Too many output arguments.");
     }
-    let model = match a {
-        [] => gain(&Matrix::empty())?,
-        [first, rest @ ..] if first.is_text() => variable_model(&first.text()?, rest)?,
-        [Value::Object(o)] if is_tf(o) => from_object(o)?,
-        [Value::Num(k)] => gain(k)?,
-        [_] => return rt("The input of tf must be a numeric matrix, a tf model or the name of a variable."),
+    one(if name == "zpk" { zpk_value(&zpk(a)?) } else { to_value(&tf(a)?) })
+}
+
+/// `tf(num,den)`, `tf(num,den,Ts)`, `tf(gain)`, `tf(sys)`, `tf('s')`, `tf('z',Ts)` and `tf`. The
+/// options 'Ts' and 'Variable' may follow the coefficients.
+fn tf(a: &[Value]) -> R<Tf> {
+    match a {
+        [] => gain(&Matrix::empty()),
+        [first, rest @ ..] if first.is_text() => variable_model(&first.text()?, rest),
+        [Value::Object(o)] if is_model(o) => match model_from(o)? {
+            Model::Tf(m) => Ok(m),
+            Model::Zpk(m) => to_tf(&m),
+        },
+        [Value::Num(k)] => gain(k),
+        [_] => rt("The input of tf must be a numeric matrix, a model or the name of a variable."),
         [num, den, rest @ ..] => {
-            let (variable, ts) = options(rest)?;
-            from_coefficients(num, den, variable, ts)?
+            let (variable, ts) = options("tf", rest)?;
+            from_coefficients(num, den, variable, ts)
         }
+    }
+}
+
+/// `zpk(z,p,k)`, `zpk(z,p,k,Ts)`, `zpk(gain)`, `zpk(sys)`, `zpk('s')`, `zpk('z',Ts)` and `zpk`,
+/// with the options of `tf`.
+fn zpk(a: &[Value]) -> R<Zpk> {
+    match a {
+        [] => to_zpk(&gain(&Matrix::empty())?),
+        [first, rest @ ..] if first.is_text() => to_zpk(&variable_model(&first.text()?, rest)?),
+        [Value::Object(o)] if is_model(o) => match model_from(o)? {
+            Model::Tf(m) => to_zpk(&m),
+            Model::Zpk(m) => Ok(m),
+        },
+        [Value::Num(k)] => to_zpk(&gain(k)?),
+        [_] => rt("The input of zpk must be a numeric matrix, a model or the name of a variable."),
+        [_, _] => rt("The zeros, the poles and the gain of a zpk model must all be given."),
+        [z, p, k, rest @ ..] => {
+            let (variable, ts) = options("zpk", rest)?;
+            from_roots(z, p, k, variable, ts)
+        }
+    }
+}
+
+/// The model with these zeros, poles and gains. A vector next to a cell array, or a scalar gain,
+/// stands for every channel.
+pub(crate) fn from_roots(z: &Value, p: &Value, k: &Value, variable: Variable, ts: f64) -> R<Zpk> {
+    let Value::Num(gains) = k else {
+        return rt("The gain of a zpk model must be a numeric matrix.");
     };
-    one(to_value(&model))
+    if !gains.is_2d() || gains.kind == Kind::Char {
+        return rt("The gain of a zpk model must be a numeric matrix.");
+    }
+    let ((z_size, z), (p_size, p)) = (root_lists(z)?, root_lists(p)?);
+    let k_size = (!gains.is_scalar()).then(|| (gains.rows(), gains.cols()));
+    let mut sizes = [z_size, p_size, k_size].into_iter().flatten();
+    let (ny, nu) = sizes.next().unwrap_or((1, 1));
+    if sizes.any(|s| s != (ny, nu)) {
+        return rt("The zeros, the poles and the gains must have the same numbers of outputs and inputs.");
+    }
+    let n = ny * nu;
+    Ok(Zpk { ny, nu, z: for_each(z, n), p: for_each(p, n), k: for_each(entries(gains), n), variable, ts })
+}
+
+fn for_each<T: Clone>(v: Vec<T>, channels: usize) -> Vec<T> {
+    if v.len() == channels { v } else { vec![v[0].clone(); channels] }
+}
+
+/// The size and the vectors of a cell array, or one vector without a size of its own.
+fn root_lists(v: &Value) -> R<(Option<(usize, usize)>, Vec<Vec<C>>)> {
+    match v {
+        Value::Cell(c) if c.dims.len() == 2 => Ok((Some((c.rows(), c.cols())), c.data.iter().map(roots_in).collect::<R<_>>()?)),
+        Value::Cell(_) => rt("Arrays of models are not supported yet."),
+        v => Ok((None, vec![roots_in(v)?])),
+    }
+}
+
+fn roots_in(v: &Value) -> R<Vec<C>> {
+    match v {
+        Value::Num(m) if m.kind != Kind::Char && m.is_2d() && (m.is_empty() || m.rows() == 1 || m.cols() == 1) => Ok(entries(m)),
+        _ => rt("Zeros and poles must be numeric vectors, or cell arrays of them."),
+    }
 }
 
 pub(crate) fn from_coefficients(num: &Value, den: &Value, variable: Variable, ts: f64) -> R<Tf> {
@@ -73,7 +141,7 @@ fn variable_model(text: &str, rest: &[Value]) -> R<Tf> {
 }
 
 /// The variable and the sample time in `[Ts,] 'Name',value,...`.
-fn options(a: &[Value]) -> R<(Variable, f64)> {
+fn options(class: &str, a: &[Value]) -> R<(Variable, f64)> {
     let (mut ts, pairs) = match a {
         [first, rest @ ..] if !first.is_text() => (sample_time(first)?, rest),
         _ => (0.0, a),
@@ -86,7 +154,7 @@ fn options(a: &[Value]) -> R<(Variable, f64)> {
         match p[0].text()?.to_lowercase().as_str() {
             "ts" => ts = sample_time(&p[1])?,
             "variable" => variable = Some(variable_named(&p[1])?),
-            _ => return rt(format!("The option '{}' of tf is not supported yet.", p[0].text()?)),
+            _ => return rt(format!("The option '{}' of {class} is not supported yet.", p[0].text()?)),
         }
     }
     let variable = variable.unwrap_or(Variable::default_for(ts));

@@ -5,7 +5,7 @@
 //! A discrete-time channel is run as its difference equation.
 
 use super::analysis::{continuous, dc_gain, is_stable, poles};
-use super::class::{from_object, is_tf};
+use super::class::{from_object, is_tf, is_zpk, zpk_later};
 use super::model::{is_zero, period, Tf};
 use super::plots;
 use crate::builtins::{one, Ret};
@@ -447,6 +447,7 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
     let mut table = Vec::new();
     let (ny, nu);
     match data {
+        [Value::Object(o)] if is_zpk(o) => return zpk_later("stepinfo"),
         [Value::Object(o)] if is_tf(o) => {
             let m = from_object(o)?;
             (ny, nu) = (m.ny, m.nu);

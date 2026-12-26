@@ -1,24 +1,27 @@
-//! The `tf` class: its definition, its methods, and the conversion between objects and
-//! `model::Tf`.
+//! The `tf` and `zpk` classes: their definitions, their methods, and the conversion between
+//! objects and the models of `model`.
 
-use super::model::{Poly, Tf, Variable};
+use super::convert::{to_tf, to_zpk};
+use super::model::{Model, Poly, Tf, Variable, Zpk};
 use crate::builtins::{one, Ret};
 use crate::class::{ClassDef, Object};
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::{Interpreter, OutputKind};
+use crate::signal::poly::col_value;
 use crate::value::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 type R<T> = Result<T, LangError>;
 
-pub const NAMES: &[&str] = &["matlivre_tf_method"];
+pub const NAMES: &[&str] = &["matlivre_lti_method"];
 
-pub(crate) const PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
+const TF_PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
+const ZPK_PROPS: &[&str] = &["Z", "P", "K", "Variable", "Ts"];
 /// The methods implemented here; `all_methods` has those of the other modules too.
-const METHODS: &[&str] = &["tfdata", "disp"];
-/// The classes `isa` also accepts for a tf.
+const METHODS: &[&str] = &["tfdata", "zpkdata", "disp"];
+/// The classes `isa` also accepts for a model.
 const ANCESTORS: &[&str] = &["numlti", "lti", "DynamicSystem", "InputOutputModel"];
 
 fn all_methods() -> impl Iterator<Item = &'static &'static str> {
@@ -28,19 +31,31 @@ fn all_methods() -> impl Iterator<Item = &'static &'static str> {
 
 fn tf_class() -> Rc<ClassDef> {
     thread_local! {
-        static DEF: Rc<ClassDef> = build_class();
+        static DEF: Rc<ClassDef> = build_class("tf");
     }
     DEF.with(|d| d.clone())
 }
 
-fn build_class() -> Rc<ClassDef> {
-    let mut src = String::from("classdef tf\n  properties\n");
-    for p in PROPS {
+fn zpk_class() -> Rc<ClassDef> {
+    thread_local! {
+        static DEF: Rc<ClassDef> = build_class("zpk");
+    }
+    DEF.with(|d| d.clone())
+}
+
+/// The properties of a class that are supported.
+pub(crate) fn props(class: &str) -> &'static [&'static str] {
+    if class == "zpk" { ZPK_PROPS } else { TF_PROPS }
+}
+
+fn build_class(class: &str) -> Rc<ClassDef> {
+    let mut src = format!("classdef {class}\n  properties\n");
+    for p in props(class) {
         src += &format!("    {p}\n");
     }
     src += "  end\n  methods\n";
     for m in all_methods() {
-        src += &format!("    function varargout = {m}(obj, varargin)\n      varargout = matlivre_tf_method('{m}', nargout, obj, varargin{{:}});\n    end\n");
+        src += &format!("    function varargout = {m}(obj, varargin)\n      varargout = matlivre_lti_method('{m}', nargout, obj, varargin{{:}});\n    end\n");
     }
     src += "  end\nend\n";
     let ast = crate::class::parse_classdef(&src).expect("built-in class source parses");
@@ -52,6 +67,16 @@ fn build_class() -> Rc<ClassDef> {
 /// Whether the object is a `tf` of this toolbox (not a user's own class of that name).
 pub fn is_tf(o: &Object) -> bool {
     o.class.name == "tf" && o.class.is_a("lti")
+}
+
+/// Whether the object is a `zpk` of this toolbox.
+pub fn is_zpk(o: &Object) -> bool {
+    o.class.name == "zpk" && o.class.is_a("lti")
+}
+
+/// Whether the object is a model of this toolbox.
+pub fn is_model(o: &Object) -> bool {
+    is_tf(o) || is_zpk(o)
 }
 
 // ---- object <-> model ----------------------------------------------------------------------
@@ -68,6 +93,44 @@ pub(crate) fn from_object(o: &Object) -> R<Tf> {
     let ts = get("Ts").scalar()?;
     let variable = Variable::parse(&get("Variable").text()?).unwrap_or(Variable::default_for(ts));
     Ok(Tf { ny, nu, num, den, variable, ts })
+}
+
+pub(crate) fn zpk_value(m: &Zpk) -> Value {
+    let props = vec![roots_cell(m, &m.z), roots_cell(m, &m.p), gains(m), Value::chars(m.variable.text()), Value::num(m.ts)];
+    Value::Object(Object { class: zpk_class(), props: Rc::new(RefCell::new(props)) })
+}
+
+fn zpk_from_object(o: &Object) -> R<Zpk> {
+    let get = |p: &str| o.get(p).unwrap_or_else(Value::empty);
+    let ts = get("Ts").scalar()?;
+    let variable = Variable::parse(&get("Variable").text()?).unwrap_or(Variable::default_for(ts));
+    super::construct::from_roots(&get("Z"), &get("P"), &get("K"), variable, ts)
+}
+
+pub(crate) fn model_value(m: &Model) -> Value {
+    match m {
+        Model::Tf(m) => to_value(m),
+        Model::Zpk(m) => zpk_value(m),
+    }
+}
+
+/// The model in an object for which `is_model` holds.
+pub(crate) fn model_from(o: &Object) -> R<Model> {
+    Ok(if is_zpk(o) { Model::Zpk(zpk_from_object(o)?) } else { Model::Tf(from_object(o)?) })
+}
+
+/// The zeros or the poles of every channel, as an ny-by-nu cell array of column vectors.
+pub(crate) fn roots_cell(m: &Zpk, roots: &[Vec<C>]) -> Value {
+    Value::Cell(CellArray::new(m.ny, m.nu, roots.iter().map(|r| col_value(r)).collect()))
+}
+
+/// The ny-by-nu matrix of the gains.
+pub(crate) fn gains(m: &Zpk) -> Value {
+    matrix_of(m.ny, m.nu, &m.k)
+}
+
+pub(crate) fn matrix_of(rows: usize, cols: usize, v: &[C]) -> Value {
+    Value::Num(Matrix::complex(vec![rows, cols], v.iter().map(|c| c.re).collect(), v.iter().map(|c| c.im).collect()))
 }
 
 /// The coefficients of every channel, as an ny-by-nu cell array of row vectors.
@@ -101,13 +164,23 @@ pub(crate) fn entries(m: &Matrix) -> Vec<C> {
 
 // ---- methods -------------------------------------------------------------------------------
 
-/// `matlivre_tf_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
+/// The error of what a zpk model does not do yet.
+pub(crate) fn zpk_later<T>(what: &str) -> R<T> {
+    rt(format!("'{what}' of a zpk model is not supported yet: convert the model with tf first."))
+}
+
+/// `matlivre_lti_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> Ret {
     use super::{access, analysis, freqresp, interconnect, timeresp};
     let [which, wanted, args @ ..] = a else {
         return rt("Not enough input arguments.");
     };
     let (which, wanted) = (which.text()?, wanted.as_usize()?);
+    let only_tf = [interconnect::METHODS, timeresp::METHODS, freqresp::METHODS];
+    let any_zpk = args.iter().any(|v| matches!(v, Value::Object(o) if is_zpk(o)));
+    if any_zpk && only_tf.iter().any(|m| m.contains(&which.as_str())) {
+        return zpk_later(&which);
+    }
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(interconnect::method(&which, args)?)));
@@ -119,11 +192,18 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
         return one(Value::Cell(CellArray::row(freqresp::method(it, &which, args, wanted)?)));
     }
     let [Value::Object(o), rest @ ..] = args else {
-        return rt("The first argument must be a tf model.");
+        return rt("The first argument must be a model.");
     };
-    let m = from_object(o)?;
+    let m = model_from(o)?;
     let outputs = match which.as_str() {
-        "tfdata" => tfdata(&m, rest)?,
+        "tfdata" => match &m {
+            Model::Tf(m) => tfdata(m, rest)?,
+            Model::Zpk(m) => tfdata(&to_tf(m)?, rest)?,
+        },
+        "zpkdata" => match &m {
+            Model::Tf(m) => zpkdata(&to_zpk(m)?, rest)?,
+            Model::Zpk(m) => zpkdata(m, rest)?,
+        },
         "disp" => {
             it.emit(OutputKind::Text(super::display::body(&m) + "\n"));
             Vec::new()
@@ -137,13 +217,26 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
 /// `[num,den,Ts] = tfdata(G)`; with `'v'`, a model of one channel gives row vectors instead of
 /// cell arrays.
 fn tfdata(m: &Tf, options: &[Value]) -> R<Vec<Value>> {
-    let vectors = match options {
-        [] => false,
-        [v] if v.is_text() && v.text()?.eq_ignore_ascii_case("v") => true,
-        _ => return rt("The only option of tfdata is 'v'."),
-    };
-    if vectors && m.num.len() == 1 {
+    if as_vectors("tfdata", options)? && m.num.len() == 1 {
         return Ok(vec![row_of(&m.num[0]), row_of(&m.den[0]), Value::num(m.ts)]);
     }
     Ok(vec![cell_of(m, &m.num), cell_of(m, &m.den), Value::num(m.ts)])
+}
+
+/// `[z,p,k,Ts] = zpkdata(G)`; with `'v'`, a model of one channel gives column vectors instead of
+/// cell arrays.
+fn zpkdata(m: &Zpk, options: &[Value]) -> R<Vec<Value>> {
+    if as_vectors("zpkdata", options)? && m.k.len() == 1 {
+        return Ok(vec![col_value(&m.z[0]), col_value(&m.p[0]), gains(m), Value::num(m.ts)]);
+    }
+    Ok(vec![roots_cell(m, &m.z), roots_cell(m, &m.p), gains(m), Value::num(m.ts)])
+}
+
+/// Whether the option 'v' is given.
+fn as_vectors(name: &str, options: &[Value]) -> R<bool> {
+    match options {
+        [] => Ok(false),
+        [v] if v.is_text() && v.text()?.eq_ignore_ascii_case("v") => Ok(true),
+        _ => rt(format!("The only option of {name} is 'v'.")),
+    }
 }

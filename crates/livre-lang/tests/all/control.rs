@@ -547,3 +547,150 @@ fn frequency_functions_refuse_wrong_input() {
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
     }
 }
+
+// ---- zpk -----------------------------------------------------------------------------------
+
+#[test]
+fn zpk_display_reference_examples() {
+    let continuous = "\n \nContinuous-time zero/pole/gain model.";
+    let discrete = "\n \nSample time: 0.1 seconds\nDiscrete-time zero/pole/gain model.";
+    for (src, text) in [
+        ("zpk(0,[1-1i 1+1i 2],-2)", "          -2 s\n  --------------------\n  (s-2) (s^2 - 2s + 2)"),
+        ("zpk(1,-1,1)", "  (s-1)\n  -----\n  (s+1)"),
+        ("zpk(-2,[-2+1i -2-1i],1)", "      (s+2)\n  --------------\n  (s^2 + 4s + 5)"),
+        ("zpk(0,[0;-8],2)", "    2 s\n  -------\n  s (s+8)"),
+        ("zpk(1,[-3,5],0.8)", "   0.8 (s-1)\n  -----------\n  (s+3) (s-5)"),
+        ("zpk([],[-0.25+0.2i;-0.25-0.2i],1)", "            1\n  ---------------------\n  (s^2 + 0.5s + 0.1025)"),
+        ("zpk('s')", "  s"),
+        ("zpk(tf([1 0],[1 2 10]))", "         s\n  ---------------\n  (s^2 + 2s + 10)"),
+    ] {
+        assert_eq!(shown(&format!("sys = {src}")), [format!("sys =\n \n{text}{continuous}")], "{src}");
+    }
+    for (src, text) in [
+        ("zpk([1 2 3],[6 5 4],7,0.1)", "  7 (z-1) (z-2) (z-3)\n  -------------------\n   (z-6) (z-5) (z-4)"),
+        ("zpk('z',0.1)", "  z"),
+        ("zpk(tf([1 -1],[1 -1.85 0.9],0.1))", "         (z-1)\n  -------------------\n  (z^2 - 1.85z + 0.9)"),
+    ] {
+        assert_eq!(shown(&format!("sys = {src}")), [format!("sys =\n \n{text}{discrete}")], "{src}");
+    }
+}
+
+#[test]
+fn zpk_display_of_several_channels() {
+    assert_eq!(
+        shown("sys = zpk({[] 0;2 []},{-0.3 -0.3;-0.3 -0.3},[1 1;-1 3],0.2)"),
+        ["sys =\n \n  From input 1 to output...\n          1\n   1:  -------\n       (z+0.3)\n \n       - (z-2)\n   2:  -------\n       (z+0.3)\n \n  From input 2 to output...\n          z\n   1:  -------\n       (z+0.3)\n \n          3\n   2:  -------\n       (z+0.3)\n \nSample time: 0.2 seconds\nDiscrete-time zero/pole/gain model."]
+    );
+    assert_eq!(
+        shown("m = zpk([2,4;3,5])"),
+        ["m =\n \n  From input 1 to output...\n   1:  2\n \n   2:  3\n \n  From input 2 to output...\n   1:  4\n \n   2:  5\n \nStatic gain."]
+    );
+}
+
+#[test]
+fn zpk_display_of_factors() {
+    let first_lines = |src: &str| shown(&format!("G = {src}"))[0].lines().skip(2).take(3).map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    // Equal roots are one factor with an exponent, and a term equal to zero is left out.
+    assert_eq!(first_lines("zpk([0 0 -1],[-2 -3 -2 2i -2i 2i -2i],3)"), ["3 s^2 (s+1)", &"-".repeat(25), "(s+2)^2 (s+3) (s^2 + 4)^2"]);
+    // In z^-1 the roots at the origin only change the delay.
+    assert_eq!(first_lines("zpk(1.374,[0.8789 0.6958],-0.14256,0.04,'Variable','z^-1')")[0], "-0.14256 z^-1 (1-1.374z^-1)");
+    assert_eq!(first_lines("zpk([],[0.0301+0.4482i 0.0301-0.4482i 0],1,1,'Variable','z^-1')")[2], "(1 - 0.0602z^-1 + 0.2018z^-2)");
+    // A complex root without its conjugate.
+    assert_eq!(first_lines("zpk([],[1+2i -3],1)")[2], "(s-(1+2i)) (s+3)");
+}
+
+#[test]
+fn zpkdata_reference_example() {
+    let h = "H = zpk({[0];[-0.5]},{[0.3];[0.1+i 0.1-i]},[1;2],-1);\n";
+    holds(&format!("{h}[z,p,k,Ts] = zpkdata(H);\nassert(isequal(z,{{0;-0.5}}) && isequal(p,{{0.3;[0.1+1i;0.1-1i]}}) && isequal(k,[1;2]) && Ts == -1)\n"));
+    // With 'v', vectors for one channel.
+    holds("[z,p,k] = zpkdata(zpk([1 2],[],3),'v');\nassert(isequal(z,[1;2]) && isempty(p) && isnumeric(p) && k == 3)\n");
+    // Of a tf, and tfdata of a zpk.
+    holds("[z,p,k] = zpkdata(tf([2 -2],[1 5 6]),'v');\nassert(isequal(z,1) && norm(sort(p)-[-3;-2]) < 1e-12 && k == 2)\n");
+    holds("[n,d,Ts] = tfdata(zpk(1,[-2 -3],2,0.5),'v');\nassert(isequal(n,[0 2 -2]) && isequal(d,[1 5 6]) && Ts == 0.5)\n");
+}
+
+#[test]
+fn zpk_and_tf_conversions() {
+    // By hand: 2 (s-1) / ((s+3) (s^2 + 2 s + 5)).
+    holds("G = tf(zpk(1,[-1+2i -3 -1-2i],2));\nassert(strcmp(class(G),'tf') && isequal(G.num,{[0 0 2 -2]}) && isequal(G.den,{[1 5 11 15]}))\n");
+    // More zeros than poles.
+    holds("G = tf(zpk([-1 -2],-3,4));\nassert(isequal(G.num,{[4 12 8]}) && isequal(G.den,{[0 1 3]}))\n");
+    // A complex root without its conjugate.
+    holds("G = tf(zpk([],1i,1));\nassert(isequal(G.den,{[1 -1i]}))\n");
+    // The gain is the quotient of the leading coefficients, and a root at the origin is exact.
+    holds("H = zpk(tf([4 8],[2 6 0]));\nassert(isequal(H.Z,{-2}) && isequal(H.P,{[0;-3]}) && H.K == 2)\n");
+    // z^-1 / (1 - 0.5 z^-1) = 1 / (z - 0.5): the roots are those in z, there and back.
+    holds("H = zpk(tf([0 1],[1 -0.5],0.1,'Variable','z^-1'));\nassert(isempty(H.Z{1}) && isequal(H.P,{0.5}) && H.K == 1 && H.Ts == 0.1 && strcmp(H.Variable,'z^-1'))\nG = tf(H);\nassert(isequal(G.num,{[0 1]}) && isequal(G.den,{[1 -0.5]}))\n");
+    // Several channels, with denominators in common.
+    holds("G = tf({1 [1 0];[2 4] 3},{[1 3 2] [1 4];[1 4] [1 3 2]});\nB = tf(zpk(G));\nfor k = 1:4\n  assert(norm(B.num{k}-G.num{k}) < 1e-12 && norm(B.den{k}-G.den{k}) < 1e-12)\nend\n");
+    holds("H = zpk(zpk(1,2,3));\nassert(isequal(H.Z,{1}) && isequal(H.P,{2}) && H.K == 3)\n");
+}
+
+#[test]
+fn zpk_class_and_properties() {
+    holds("H = zpk([1 2],[],3);\nassert(strcmp(class(H),'zpk') && isa(H,'lti') && ~isa(H,'tf') && isequal(H.z,{[1;2]}) && isequal(size(H.p{1}),[0 1]) && H.k == 3)\n");
+    holds("H = zpk(1,-2,3);\nH.K = 5;\nH.P{1} = [-1 -4];\nassert(H.K == 5 && isequal(H.P,{[-1;-4]}) && isequal(H.Z,{1}))\n");
+    // The roots are not changed by the sample time or the variable.
+    holds("H = zpk(1,-2,3);\nset(H,'Ts',0.1);\nassert(H.Ts == 0.1 && strcmp(H.Variable,'z') && isequal(H.P,{-2}))\nH.Variable = 'z^-1';\nassert(isequal(H.Z,{1}))\n");
+    // One vector or one gain for every channel.
+    holds("H = zpk({1 2},-3,4);\nassert(isequal(H.P,{-3 -3}) && isequal(H.K,[4 4]))\nH = zpk([],-3,[1 2]);\nassert(isequal(size(H),[1 2]) && isequal(H.P,{-3 -3}))\n");
+    assert_eq!(shown("H = zpk(5,[7+1i 7-1i -3],1);\nget(H)"), ["               Z: {[5]}\n               P: {[3x1 double]}\n               K: 1\n        Variable: 's'\n              Ts: 0\n\n"]);
+}
+
+#[test]
+fn zpk_questions() {
+    holds("H = zpk(1,[-2 -3],1);\nassert(isct(H) && ~isdt(H) && issiso(H) && ~isstatic(H) && isreal(H) && isfinite(H) && ~isempty(H) && isproper(H) && order(H) == 2 && ndims(H) == 2)\n");
+    holds("assert(~isreal(zpk(1i,-1,1)) && isreal(zpk([],[1i -1i],1)) && ~isreal(zpk([],-1,1i)) && ~isfinite(zpk([],Inf,1)) && isempty(zpk) && isstatic(zpk(4)) && isdt(zpk(4)))\n");
+    // Improper models count as the equal tf does.
+    holds("H = zpk([-1 -2],-3,1);\nassert(~isproper(H) && order(H) == order(tf(H)))\n");
+    assert_eq!(shown("size(zpk([1 2;3 4]))"), ["Zero/pole/gain model with 2 outputs and 2 inputs.\n"]);
+}
+
+#[test]
+fn zpk_analysis() {
+    let h = "H = zpk([1 -4],[-1+2i -3 -1-2i],2);\n";
+    // The poles and zeros are the ones given, not roots of the expanded polynomials.
+    holds(&format!("{h}[z,k] = zero(H);\nassert(isequal(pole(H),[-1+2i;-3;-1-2i]) && isequal(z,[1;-4]) && k == 2)\n"));
+    // 2 (-1)(4) / (3 * 5); at s = 1i, against the quotient worked out.
+    holds(&format!("{h}s = 1i;\nassert(abs(dcgain(H)+8/15) < 1e-15 && isreal(dcgain(H)) && isreal(evalfr(H,2)) && abs(evalfr(H,s)-2*(s-1)*(s+4)/((s+3)*(s^2+2*s+5))) < 1e-15)\n"));
+    holds("assert(dcgain(zpk([],[0 -1],1)) == Inf && dcgain(zpk(0,-1,1)) == 0 && dcgain(zpk(0,[0 -2],3)) == 1.5 && dcgain(zpk([],0.5,1,0.1)) == 2)\n");
+    holds("assert(evalfr(zpk(1,2,3),Inf) == 3 && evalfr(zpk([],2,3),Inf) == 0 && evalfr(zpk([1 2],3,1),Inf) == Inf)\n");
+    holds("assert(isstable(zpk([],-1,1)) && ~isstable(zpk([],1,1)) && isstable(zpk([],0.5,1,1)))\n");
+    holds("[wn,zeta,p] = damp(zpk([],[-10 -1+2i -1-2i],1));\nassert(norm(wn-[sqrt(5);sqrt(5);10]) < 1e-14 && norm(zeta-[1/sqrt(5);1/sqrt(5);1]) < 1e-15 && p(3) == -10)\n");
+    // Channels with the same poles have them once, like a tf.
+    holds("assert(isequal(pole(zpk({1 2},{-3 -3},[1 1])),-3))\n");
+}
+
+#[test]
+fn zpk_refuses_wrong_input() {
+    for (src, part) in [
+        ("zpk(1,2)", "must all be given"),
+        ("zpk({1},{1 2},1)", "same numbers"),
+        ("zpk(1,2,'a')", "numeric matrix"),
+        ("zpk(magic(3),1,1)", "numeric vectors"),
+        ("zpk('w')", "not a transfer function variable"),
+        ("zpk(1,2,3,'InputName','u')", "not supported yet"),
+        ("G.foo", "class 'zpk'"),
+        ("G.DisplayFormat", "not supported yet"),
+        ("zpkdata(G,1)", "'v'"),
+        // Arithmetic and responses come later.
+        ("G*G", "'mtimes' of a zpk"),
+        ("2*G", "'mtimes' of a zpk"),
+        ("tf(1,[1 2])*G", "'mtimes' of a zpk"),
+        ("step(G)", "'step' of a zpk"),
+        ("step(tf(1,[1 2]),G)", "'step' of a zpk"),
+        ("bode(G)", "'bode' of a zpk"),
+        ("margin(G)", "'margin' of a zpk"),
+        ("stepinfo(G)", "'stepinfo' of a zpk"),
+    ] {
+        let out = shown(&format!("G = zpk(1,2,3);\n{src}"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+}
+
+#[test]
+fn zpk_does_not_get_in_the_way() {
+    holds("zpk = 3;\nassert(zpk == 3)\n");
+    holds("assert(zpk(2) == 4)\nfunction y = zpk(x)\n  y = 2*x;\nend\n");
+}
