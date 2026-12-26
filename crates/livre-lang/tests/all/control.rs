@@ -152,7 +152,6 @@ fn tf_refuses_wrong_input() {
         ("tf(1,[1 2],'Variable','z')", "discrete-time"),
         ("tf(1,[1 2],-3)", "sample time"),
         ("tf(1,[1 2],'InputName','u')", "not supported yet"),
-        ("G = tf(1,[1 2]);\nG.Ts = 1;", "not supported yet"),
     ] {
         let out = shown(src);
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -165,4 +164,77 @@ fn tf_does_not_get_in_the_way() {
     holds("tf = true;\nassert(tf)\n");
     holds("assert(tf(2) == 4)\nfunction y = tf(x)\n  y = 2*x;\nend\n");
     holds("d = designfilt('lowpassfir','FilterOrder',4,'CutoffFrequency',0.3);\n[b,a] = tf(d);\nassert(isnumeric(b) && numel(b) == 5)\n");
+}
+
+// ---- get, set and questions about a model ----------------------------------------------------
+
+#[test]
+fn tf_properties_by_dot() {
+    holds("G = tf(1,[1 2]);\nassert(isequal(G.num,{[0 1]}) && isequal(G.den{1},[1 2]) && G.ts == 0)\n");
+    // A longer numerator pads the denominator, and one coefficient list can be changed in place.
+    holds("G = tf(1,[1 2]);\nG.Numerator = [1 2 3];\nassert(isequal(G.num{1},[1 2 3]) && isequal(G.den{1},[0 1 2]))\n");
+    holds("G = tf(1,[1 2]);\nG.den{1} = [1 5 6];\nassert(isequal(G.num{1},[0 0 1]) && isequal(G.den{1},[1 5 6]))\n");
+    // The variable follows the sample time.
+    holds("G = tf(1,[1 2]);\nG.Ts = 0.5;\nassert(strcmp(G.Variable,'z'))\nG.Variable = 'z^-1';\nG.num = 1;\nassert(isequal(G.num{1},[1 0]))\n");
+    holds("G = tf(1,[1 2]);\nH = G;\nH.Ts = 1;\nassert(G.Ts == 0 && H.Ts == 1)\n");
+}
+
+#[test]
+fn tf_get() {
+    assert_eq!(shown("h = tf(1,[1 2],0.1);\nget(h)"), ["       Numerator: {[0 1]}\n     Denominator: {[1 2]}\n        Variable: 'z'\n              Ts: 0.1000\n\n"]);
+    holds("h = tf(1,[1 2],0.1);\ns = get(h);\nassert(isstruct(s) && s.Ts == 0.1 && isequal(get(h,'num'),{[0 1]}))\n");
+}
+
+#[test]
+fn tf_set() {
+    holds("h = tf(1,[1 2]);\nset(h,'num',[1 2],'den',[1 3 4]);\n[n,d] = tfdata(h,'v');\nassert(isequal(n,[0 1 2]) && isequal(d,[1 3 4]))\n");
+    holds("h = tf(1,[1 2]);\nk = set(h,'Ts',0.1);\nassert(h.Ts == 0 && k.Ts == 0.1)\n");
+    // Inside a function, set changes the function's own variable.
+    holds("h = tf(1,[1 2]);\nk = later(h);\nassert(h.Ts == 0 && k.Ts == 2)\nfunction g = later(g)\n  set(g,'Ts',2);\nend\n");
+    // The set of graphics objects still works.
+    let out = shown("p = plot(1:3);\nset(p,'LineWidth',3);\nassert(p.LineWidth == 3 && get(p,'LineWidth') == 3)\n");
+    assert!(!out.iter().any(|t| t.starts_with("Error")), "{out:?}");
+}
+
+#[test]
+fn tf_size_and_order() {
+    assert_eq!(shown("size(tf({1 1;1 1},[1 2]))"), ["Transfer function with 2 outputs and 2 inputs.\n"]);
+    holds("M = tf({1 [1 0];[-1 2] 3; 1 1},[1 0.3]);\nassert(isequal(size(M),[3 2]) && size(M,1) == 3 && size(M,2) == 2 && size(M,3) == 1 && ndims(M) == 2)\n[ny,nu] = size(M);\nassert(ny == 3 && nu == 2)\nassert(isequal(zeros(size(M)),zeros(3,2)))\n");
+    // The example of the reference page: [1, 1/(s*(s+1)); 1/(s+2), 1/(s*(s+1)*(s+2))].
+    holds("h = tf({1 1;1 1},{1 [1 1 0];[1 2] [1 3 2 0]});\nassert(order(h) == 6 && order(tf(1,[1 2 3])) == 2 && order(tf(4)) == 0)\n");
+}
+
+#[test]
+fn tf_questions() {
+    holds("G = tf(1,[1 2]);\nassert(isct(G) && ~isdt(G) && issiso(G) && ~isstatic(G) && isreal(G) && isfinite(G) && ~isempty(G) && isproper(G))\n");
+    holds("D = tf(1,[1 2],0.1);\nassert(~isct(D) && isdt(D))\nK = tf(5);\nassert(isct(K) && isdt(K) && isstatic(K))\n");
+    holds("assert(isempty(tf) && ~issiso(tf(ones(2))) && ~isreal(tf([1i 1],[1 2])) && ~isfinite(tf(Inf,[1 2])))\n");
+    // The reference page's examples: s is improper, s/(s+1) is proper.
+    holds("assert(~isproper(tf([1 0],1)) && isproper(tf([1 0],[1 1])))\n[p,H] = isproper(tf([1 0],[1 1]));\nassert(p && isequal(H.num,{[1 0]}))\n");
+    holds("G = tf(1,[1 2]);\nassert(isreal(G,'elem') && islogical(isct(G)))\n");
+}
+
+#[test]
+fn tf_access_refuses_wrong_input() {
+    for (src, part) in [
+        ("G.foo", "'foo'"),
+        ("G.foo = 1;", "'foo'"),
+        ("G.n", "ambiguous"),
+        ("G.InputName", "not supported yet"),
+        ("G.Variable = 'z';", "discrete-time"),
+        ("G.Ts = -3;", "sample time"),
+        ("G.den = [0 0];", "cannot be zero"),
+        ("set(G,'Ts');", "pairs"),
+        ("set(tf(1,[1 2]),'Ts',1);", "variable"),
+        ("size(G,0)", "positive integer"),
+        ("isct(G,1)", "Too many input"),
+    ] {
+        let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+}
+
+#[test]
+fn tf_methods_leave_other_types_alone() {
+    holds("assert(isequal(size(ones(2,3)),[2 3]) && isempty([]) && isreal(1) && ndims(ones(2,2,2)) == 3 && isequal(isfinite([1 Inf]),logical([1 0])))\norder = 3;\nassert(order == 3 && exist('isct') == 0)\n");
 }

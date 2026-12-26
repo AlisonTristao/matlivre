@@ -99,6 +99,25 @@ impl Tf {
     pub fn is_static(&self) -> bool {
         self.den.iter().all(|d| d.len() == 1)
     }
+
+    /// No channel has more zeros than poles.
+    pub fn is_proper(&self) -> bool {
+        self.den.iter().all(|d| !is_zero(&d[0]))
+    }
+
+    /// The number of poles, channel by channel. An improper channel with a numerator of degree n
+    /// counts the n + 1 states of its descriptor realization.
+    pub fn order(&self) -> usize {
+        self.den.iter().map(|d| if is_zero(&d[0]) { d.len() } else { d.len() - 1 }).sum()
+    }
+
+    pub fn is_real(&self) -> bool {
+        self.num.iter().chain(&self.den).flatten().all(|c| c.im == 0.0)
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.num.iter().chain(&self.den).flatten().all(|c| c.re.is_finite() && c.im.is_finite())
+    }
 }
 
 /// Pads the shorter polynomial with zeros and drops the leading zeros both share. In powers of

@@ -3,6 +3,7 @@
 //!
 //! The definitions follow the function reference at mathworks.com/help/control (R2023b).
 
+pub mod access;
 pub mod analysis;
 pub mod class;
 pub mod construct;

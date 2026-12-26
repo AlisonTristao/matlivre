@@ -32,7 +32,7 @@ pub fn call(_it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> 
     one(to_value(&model))
 }
 
-fn from_coefficients(num: &Value, den: &Value, variable: Variable, ts: f64) -> Result<Tf, LangError> {
+pub(super) fn from_coefficients(num: &Value, den: &Value, variable: Variable, ts: f64) -> Result<Tf, LangError> {
     let (ny, nu, mut n) = channels(num)?;
     let (dy, du, mut d) = channels(den)?;
     let (cell_n, cell_d) = (matches!(num, Value::Cell(_)), matches!(den, Value::Cell(_)));
@@ -86,10 +86,7 @@ fn options(a: &[Value]) -> Result<(Variable, f64), LangError> {
     for p in pairs.chunks(2) {
         match p[0].text()?.to_lowercase().as_str() {
             "ts" => ts = sample_time(&p[1])?,
-            "variable" => match Variable::parse(&p[1].text()?) {
-                Some(v) => variable = Some(v),
-                None => return rt("The variable must be 's', 'p', 'z', 'q', 'z^-1' or 'q^-1'."),
-            },
+            "variable" => variable = Some(variable_named(&p[1])?),
             _ => return rt(format!("The option '{}' of tf is not supported yet.", p[0].text()?)),
         }
     }
@@ -98,7 +95,14 @@ fn options(a: &[Value]) -> Result<(Variable, f64), LangError> {
     Ok((variable, ts))
 }
 
-fn check_variable(variable: Variable, ts: f64) -> Result<(), LangError> {
+pub(super) fn variable_named(v: &Value) -> Result<Variable, LangError> {
+    match Variable::parse(&v.text()?) {
+        Some(variable) => Ok(variable),
+        None => rt("The variable must be 's', 'p', 'z', 'q', 'z^-1' or 'q^-1'."),
+    }
+}
+
+pub(super) fn check_variable(variable: Variable, ts: f64) -> Result<(), LangError> {
     match (variable.is_continuous(), ts == 0.0) {
         (true, false) => rt(format!("The variable '{}' needs a continuous-time model (sample time 0).", variable.text())),
         (false, true) => rt(format!("The variable '{}' needs a discrete-time model (sample time other than 0).", variable.text())),
@@ -107,7 +111,7 @@ fn check_variable(variable: Variable, ts: f64) -> Result<(), LangError> {
 }
 
 /// A sample time: 0 or a positive number, or -1 (also written `[]`) when it is not specified.
-fn sample_time(v: &Value) -> Result<f64, LangError> {
+pub(super) fn sample_time(v: &Value) -> Result<f64, LangError> {
     match v {
         Value::Num(m) if m.kind != Kind::Char && m.is_empty() => Ok(-1.0),
         Value::Num(m) if m.is_scalar() && !m.is_complex() && m.data[0].is_finite() && (m.data[0] >= 0.0 || m.data[0] == -1.0) => Ok(m.data[0]),

@@ -1594,6 +1594,12 @@ impl Interpreter {
                         let new = self.apply_assign(None, rest, rhs)?;
                         return crate::io_more::matfile_assign(&o, f, new);
                     }
+                    // A tf accepts abbreviated names and checks the model as a whole.
+                    if crate::control::class::is_tf(&o) {
+                        let f = crate::control::access::property(f)?;
+                        let new = self.apply_assign(o.get(f), rest, rhs)?;
+                        return crate::control::access::assign_property(&o, f, new);
+                    }
                     if !o.has_prop(f) {
                         return rt(format!("Unrecognized property '{f}' for class '{}'.", o.class.name));
                     }
@@ -1605,9 +1611,6 @@ impl Interpreter {
                     }
                     if o.class.name == "LinearModel" {
                         return rt(format!("The {f} property for class LinearModel is read-only."));
-                    }
-                    if crate::control::class::is_tf(&o) {
-                        return rt("Changing the properties of a tf model is not supported yet.");
                     }
                     if o.class.name == "digitalFilter" {
                         return rt("You cannot change the specifications of a digital filter.
@@ -2026,7 +2029,7 @@ If you want to design a new filter with different specifications, use the design
                 }
                 match base.as_ref() {
                     Expr::Ident(name) if self.get_var(name).is_none() => {
-                        if name == "table" || name == "display" || crate::table_ops::wants_arg_names(name) {
+                        if name == "table" || name == "display" || crate::table_ops::wants_arg_names(name) || crate::control::access::set_names_variable(self, name, args) {
                             self.arg_names = args.iter().map(|a| if let Expr::Ident(n) = a { Some(n.clone()) } else { None }).collect();
                             if name == "display" {
                                 // Only a variable is shown under its name (not `true`, `pi`, ...).
@@ -2280,6 +2283,7 @@ If you want to design a new filter with different specifications, use the design
             Value::Object(o) if crate::settings::is_node(&o.class.name) => crate::settings::member(self, v, name),
             Value::Object(o) if o.class.name == crate::decomp::RF_CLASS => crate::decomp::rowfilter_member(o, name),
             Value::Object(o) if crate::sym::units::is_symunit(&o.class.name) => crate::sym::units::member(name),
+            Value::Object(o) if crate::control::class::is_tf(o) => Ok(o.get(crate::control::access::property(name)?).unwrap_or_else(Value::empty)),
             Value::Object(o) => {
                 let Some(i) = o.class.prop_index(name) else {
                     if let Some(v) = o.get(name) {

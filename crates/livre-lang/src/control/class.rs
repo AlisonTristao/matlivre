@@ -13,7 +13,8 @@ use std::rc::Rc;
 
 pub const NAMES: &[&str] = &["matlivre_tf_method"];
 
-const PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
+pub(super) const PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
+/// The methods implemented here; `access::METHODS` has the others.
 const METHODS: &[&str] = &["tfdata", "disp"];
 /// The classes `isa` also accepts for a tf.
 const ANCESTORS: &[&str] = &["numlti", "lti", "DynamicSystem", "InputOutputModel"];
@@ -31,8 +32,8 @@ fn build_class() -> Rc<ClassDef> {
         src += &format!("    {p}\n");
     }
     src += "  end\n  methods\n";
-    for m in METHODS {
-        src += &format!("    function varargout = {m}(obj, varargin)\n      varargout = matlivre_tf_method('{m}', obj, varargin{{:}});\n    end\n");
+    for m in METHODS.iter().chain(super::access::METHODS) {
+        src += &format!("    function varargout = {m}(obj, varargin)\n      varargout = matlivre_tf_method('{m}', nargout, obj, varargin{{:}});\n    end\n");
     }
     src += "  end\nend\n";
     let ast = crate::class::parse_classdef(&src).expect("built-in class source parses");
@@ -63,7 +64,7 @@ pub(super) fn from_object(o: &Object) -> Result<Tf, LangError> {
 }
 
 /// The coefficients of every channel, as an ny-by-nu cell array of row vectors.
-fn cell_of(m: &Tf, polys: &[Poly]) -> Value {
+pub(super) fn cell_of(m: &Tf, polys: &[Poly]) -> Value {
     Value::Cell(CellArray::new(m.ny, m.nu, polys.iter().map(row_of).collect()))
 }
 
@@ -93,9 +94,9 @@ pub(super) fn entries(m: &Matrix) -> Vec<C> {
 
 // ---- methods -------------------------------------------------------------------------------
 
-/// `matlivre_tf_method(method, obj, args...)`: the class methods take their outputs from a cell.
+/// `matlivre_tf_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> Ret {
-    let [which, Value::Object(o), rest @ ..] = a else {
+    let [which, wanted, Value::Object(o), rest @ ..] = a else {
         return rt("The first argument must be a tf model.");
     };
     let m = from_object(o)?;
@@ -105,7 +106,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
             it.emit(OutputKind::Text(super::display::body(&m) + "\n"));
             Vec::new()
         }
-        _ => return Ok(None),
+        other => super::access::call(it, other, &m, rest, wanted.as_usize()?)?,
     };
     one(Value::Cell(CellArray::row(outputs)))
 }
