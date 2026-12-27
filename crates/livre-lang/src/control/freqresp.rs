@@ -1,12 +1,13 @@
 //! Frequency responses: `bode`, `nyquist` and `bandwidth`.
 //!
-//! A response is the ratio of the two polynomials on the imaginary axis or the unit circle. The
+//! A response is the ratio of the two polynomials, or of the factors of a zpk, on the imaginary
+//! axis or the unit circle. For a tf the
 //! zeros and poles only choose the frequencies and which turn of 360 degrees the phase is in.
 
-use super::analysis::{continuous, dc_gain, ratio_at};
-use super::model::{is_zero, leading, period, Tf, ONE};
+use super::analysis::{continuous, factored_at, ratio_at};
+use super::model::{is_zero, leading, period, ONE};
 use super::plots;
-use super::timeresp::systems;
+use super::timeresp::{systems, Entry};
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
@@ -42,8 +43,8 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     let (entries, rest) = systems(a)?;
     if which == "bandwidth" {
         return match (entries.as_slice(), rest) {
-            ([e], []) => Ok(vec![Value::num(bandwidth(&e.model, -3.0)?)]),
-            ([e], [drop]) => Ok(vec![Value::num(bandwidth(&e.model, drop.scalar()?)?)]),
+            ([e], []) => Ok(vec![Value::num(bandwidth(e, -3.0)?)]),
+            ([e], [drop]) => Ok(vec![Value::num(bandwidth(e, drop.scalar()?)?)]),
             _ => rt("bandwidth needs one model and, optionally, the gain drop."),
         };
     }
@@ -55,8 +56,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         [w] => sweep(w)?,
         _ => return rt("Only one frequency argument can follow the models."),
     };
-    let models: Vec<&Tf> = entries.iter().map(|e| &e.model).collect();
-    let loci = loci(&models, &sweep)?;
+    let loci = loci(&entries, &sweep)?;
     if nargout == 0 {
         match which {
             "bode" => plots::bode(it, &entries, &loci, None)?,
@@ -64,7 +64,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         }
         return Ok(Vec::new());
     }
-    let (m, l) = (models[0], &loci[0]);
+    let (m, l) = (&entries[0].model, &loci[0]);
     let pages = |f: &dyn Fn(usize, usize) -> f64| {
         let data = (0..l.w.len()).flat_map(|p| (0..l.h.len()).map(move |k| (k, p))).map(|(k, p)| f(k, p)).collect();
         Value::Num(Matrix::from_dims(vec![m.ny, m.nu, l.w.len()], data))
@@ -93,31 +93,32 @@ pub(crate) fn sweep(v: &Value) -> R<Sweep> {
 }
 
 /// The responses of the models, over the same range of frequencies when it is automatic.
-pub(crate) fn loci<'a>(models: &[&'a Tf], sweep: &Sweep) -> R<Vec<Locus<'a>>> {
+pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep) -> R<Vec<Locus<'a>>> {
     let mut channels = Vec::new();
-    for &m in models {
-        channels.push((0..m.num.len()).map(|k| Channel::new(m, k)).collect::<R<Vec<_>>>()?);
+    for e in entries {
+        channels.push((0..e.model.num.len()).map(|k| Channel::new(e, k)).collect::<R<Vec<_>>>()?);
     }
     let range = match sweep {
         Sweep::Range(low, high) => Some((*low, *high)),
         Sweep::Auto => {
-            let each = channels.iter().zip(models).map(|(c, m)| usual_range(c, m.ts));
+            let each = channels.iter().zip(entries).map(|(c, e)| usual_range(c, e.model.ts));
             each.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
         }
         Sweep::Points(_) => None,
     };
-    let locus = |(channels, m): (Vec<Channel<'a>>, &&Tf)| {
+    let locus = |(channels, e): (Vec<Channel<'a>>, &Entry)| {
+        let ts = e.model.ts;
         let w = match (sweep, range) {
             (Sweep::Points(w), _) => w.clone(),
-            (_, Some(range)) => grid(&channels, m.ts, range),
+            (_, Some(range)) => grid(&channels, ts, range),
             _ => Vec::new(),
         };
-        let points: Vec<(f64, C)> = w.iter().map(|&w| (w, point(w, m.ts))).collect();
-        let h: Vec<Vec<C>> = channels.iter().map(|c| points.iter().map(|&(_, x)| ratio_at(c.num, c.den, x)).collect()).collect();
+        let points: Vec<(f64, C)> = w.iter().map(|&w| (w, point(w, ts))).collect();
+        let h: Vec<Vec<C>> = channels.iter().map(|c| points.iter().map(|&(_, x)| c.value(x)).collect()).collect();
         let phase = channels.iter().zip(&h).map(|(c, h)| points.iter().zip(h).map(|(&(w, x), &h)| c.phase(w, x, h)).collect()).collect();
         Locus { channels, w, h, phase }
     };
-    Ok(channels.into_iter().zip(models).map(locus).collect())
+    Ok(channels.into_iter().zip(entries).map(locus).collect())
 }
 
 // ---- one channel ---------------------------------------------------------------------------
@@ -127,21 +128,32 @@ pub(crate) struct Channel<'a> {
     num: &'a [C],
     den: &'a [C],
     ts: f64,
-    /// The angle of the gain of the zero-pole-gain form.
+    /// The gain of the zero-pole-gain form, and its angle.
+    k: C,
     gain: f64,
+    /// Whether the zeros and poles are the model itself, not computed from the polynomials.
+    factored: bool,
     zeros: Vec<C>,
     poles: Vec<C>,
 }
 
 impl<'a> Channel<'a> {
-    pub fn new(m: &'a Tf, k: usize) -> R<Channel<'a>> {
-        let (num, den) = (&m.num[k], &m.den[k]);
-        let gain = leading(num).div(leading(den)).arg();
-        Ok(Channel { num, den, ts: m.ts, gain, zeros: roots_matlab(num)?, poles: roots_matlab(den)? })
+    pub fn new(e: &'a Entry, k: usize) -> R<Channel<'a>> {
+        let (num, den) = (&e.model.num[k], &e.model.den[k]);
+        let (zeros, poles, gain) = match &e.factors {
+            Some(m) => (m.z[k].clone(), m.p[k].clone(), m.k[k]),
+            None => (roots_matlab(num)?, roots_matlab(den)?, leading(num).div(leading(den))),
+        };
+        Ok(Channel { num, den, ts: e.model.ts, k: gain, gain: gain.arg(), factored: e.factors.is_some(), zeros, poles })
+    }
+
+    /// The value at a point of the complex plane, which may be infinite.
+    pub fn value(&self, x: C) -> C {
+        if self.factored { factored_at(&self.zeros, &self.poles, self.k, x) } else { ratio_at(self.num, self.den, x) }
     }
 
     pub fn at(&self, w: f64) -> C {
-        ratio_at(self.num, self.den, point(w, self.ts))
+        self.value(point(w, self.ts))
     }
 
     /// The phase of `h`, the response at `w` and so at the point `x`, in the turn that the zeros
@@ -183,7 +195,7 @@ impl<'a> Channel<'a> {
         };
         let last = |p: &[C]| p.iter().rev().find(|c| !is_zero(c)).map_or(0.0, |c| c.abs());
         let origin = |r: &[C]| r.iter().filter(|r| is_zero(r)).count() as i32;
-        reach(leading(self.num).abs() / leading(self.den).abs(), self.poles.len() as i32 - self.zeros.len() as i32);
+        reach(self.k.abs(), self.poles.len() as i32 - self.zeros.len() as i32);
         reach(last(self.num) / last(self.den), origin(&self.poles) - origin(&self.zeros));
         grid(one, self.ts, (low, high))
     }
@@ -289,18 +301,18 @@ pub(crate) fn crossing(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
 
 /// The first frequency where the gain is `drop` dB from its value at 0; infinite when it never
 /// falls so far.
-fn bandwidth(m: &Tf, drop: f64) -> R<f64> {
-    if !m.is_siso() {
+fn bandwidth(e: &Entry, drop: f64) -> R<f64> {
+    if !e.model.is_siso() {
         return rt("bandwidth needs a model with one input and one output.");
     }
     if !(drop < 0.0 && drop.is_finite()) {
         return rt("The gain drop must be a negative number of dB.");
     }
-    let level = dc_gain(&m.num[0], &m.den[0], m.ts).abs() * 10f64.powf(drop / 20.0);
+    let level = e.dc_gain(0).abs() * 10f64.powf(drop / 20.0);
     if !level.is_finite() {
         return Ok(f64::NAN);
     }
-    let c = Channel::new(m, 0)?;
+    let c = Channel::new(e, 0)?;
     let excess = |w: f64| c.at(w).abs() - level;
     let mut before = 0.0;
     for w in c.wide_grid(level) {

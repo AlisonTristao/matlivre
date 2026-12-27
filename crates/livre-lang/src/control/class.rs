@@ -1,8 +1,8 @@
-//! The `tf` and `zpk` classes: their definitions, their methods, and the conversion between
+//! The `tf`, `zpk` and `ss` classes: their definitions, their methods, and the conversion between
 //! objects and the models of `model`.
 
-use super::convert::{to_tf, to_zpk};
-use super::model::{Model, Poly, Tf, Variable, Zpk};
+use super::convert::{tf_of, zpk_of};
+use super::model::{Model, Poly, Ss, Tf, Variable, Zpk};
 use crate::builtins::{one, Ret};
 use crate::class::{ClassDef, Object};
 use crate::cplx::C;
@@ -19,14 +19,15 @@ pub const NAMES: &[&str] = &["matlivre_lti_method"];
 
 const TF_PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
 const ZPK_PROPS: &[&str] = &["Z", "P", "K", "Variable", "Ts"];
+const SS_PROPS: &[&str] = &["A", "B", "C", "D", "Ts"];
 /// The methods implemented here; `all_methods` has those of the other modules too.
 const METHODS: &[&str] = &["tfdata", "zpkdata", "disp"];
 /// The classes `isa` also accepts for a model.
 const ANCESTORS: &[&str] = &["numlti", "lti", "DynamicSystem", "InputOutputModel"];
 
 fn all_methods() -> impl Iterator<Item = &'static &'static str> {
-    use super::{access, analysis, freqresp, interconnect, timeresp};
-    [METHODS, access::METHODS, analysis::METHODS, freqresp::METHODS, interconnect::METHODS, timeresp::METHODS].into_iter().flatten()
+    use super::{access, analysis, freqresp, interconnect, statespace, timeresp};
+    [METHODS, access::METHODS, analysis::METHODS, freqresp::METHODS, interconnect::METHODS, statespace::METHODS, timeresp::METHODS].into_iter().flatten()
 }
 
 fn tf_class() -> Rc<ClassDef> {
@@ -43,9 +44,20 @@ fn zpk_class() -> Rc<ClassDef> {
     DEF.with(|d| d.clone())
 }
 
+fn ss_class() -> Rc<ClassDef> {
+    thread_local! {
+        static DEF: Rc<ClassDef> = build_class("ss");
+    }
+    DEF.with(|d| d.clone())
+}
+
 /// The properties of a class that are supported.
 pub(crate) fn props(class: &str) -> &'static [&'static str] {
-    if class == "zpk" { ZPK_PROPS } else { TF_PROPS }
+    match class {
+        "zpk" => ZPK_PROPS,
+        "ss" => SS_PROPS,
+        _ => TF_PROPS,
+    }
 }
 
 fn build_class(class: &str) -> Rc<ClassDef> {
@@ -74,9 +86,14 @@ pub fn is_zpk(o: &Object) -> bool {
     o.class.name == "zpk" && o.class.is_a("lti")
 }
 
+/// Whether the object is an `ss` of this toolbox.
+pub fn is_ss(o: &Object) -> bool {
+    o.class.name == "ss" && o.class.is_a("lti")
+}
+
 /// Whether the object is a model of this toolbox.
 pub fn is_model(o: &Object) -> bool {
-    is_tf(o) || is_zpk(o)
+    is_tf(o) || is_zpk(o) || is_ss(o)
 }
 
 // ---- object <-> model ----------------------------------------------------------------------
@@ -107,16 +124,31 @@ fn zpk_from_object(o: &Object) -> R<Zpk> {
     super::construct::from_roots(&get("Z"), &get("P"), &get("K"), variable, ts)
 }
 
+pub(crate) fn ss_value(m: &Ss) -> Value {
+    let props = [&m.a, &m.b, &m.c, &m.d].into_iter().map(|m| Value::Num(m.clone())).chain([Value::num(m.ts)]).collect();
+    Value::Object(Object { class: ss_class(), props: Rc::new(RefCell::new(props)) })
+}
+
+fn ss_from_object(o: &Object) -> R<Ss> {
+    let get = |p: &str| o.get(p).unwrap_or_else(Value::empty);
+    super::construct::from_matrices(&get("A"), &get("B"), &get("C"), &get("D"), get("Ts").scalar()?)
+}
+
 pub(crate) fn model_value(m: &Model) -> Value {
     match m {
         Model::Tf(m) => to_value(m),
         Model::Zpk(m) => zpk_value(m),
+        Model::Ss(m) => ss_value(m),
     }
 }
 
 /// The model in an object for which `is_model` holds.
 pub(crate) fn model_from(o: &Object) -> R<Model> {
-    Ok(if is_zpk(o) { Model::Zpk(zpk_from_object(o)?) } else { Model::Tf(from_object(o)?) })
+    Ok(match o.class.name.as_str() {
+        "zpk" => Model::Zpk(zpk_from_object(o)?),
+        "ss" => Model::Ss(ss_from_object(o)?),
+        _ => Model::Tf(from_object(o)?),
+    })
 }
 
 /// The zeros or the poles of every channel, as an ny-by-nu cell array of column vectors.
@@ -164,23 +196,13 @@ pub(crate) fn entries(m: &Matrix) -> Vec<C> {
 
 // ---- methods -------------------------------------------------------------------------------
 
-/// The error of what a zpk model does not do yet.
-pub(crate) fn zpk_later<T>(what: &str) -> R<T> {
-    rt(format!("'{what}' of a zpk model is not supported yet: convert the model with tf first."))
-}
-
 /// `matlivre_lti_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> Ret {
-    use super::{access, analysis, freqresp, interconnect, timeresp};
+    use super::{access, analysis, freqresp, interconnect, statespace, timeresp};
     let [which, wanted, args @ ..] = a else {
         return rt("Not enough input arguments.");
     };
     let (which, wanted) = (which.text()?, wanted.as_usize()?);
-    let only_tf = [interconnect::METHODS, timeresp::METHODS, freqresp::METHODS];
-    let any_zpk = args.iter().any(|v| matches!(v, Value::Object(o) if is_zpk(o)));
-    if any_zpk && only_tf.iter().any(|m| m.contains(&which.as_str())) {
-        return zpk_later(&which);
-    }
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(interconnect::method(&which, args)?)));
@@ -196,18 +218,13 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
     };
     let m = model_from(o)?;
     let outputs = match which.as_str() {
-        "tfdata" => match &m {
-            Model::Tf(m) => tfdata(m, rest)?,
-            Model::Zpk(m) => tfdata(&to_tf(m)?, rest)?,
-        },
-        "zpkdata" => match &m {
-            Model::Tf(m) => zpkdata(&to_zpk(m)?, rest)?,
-            Model::Zpk(m) => zpkdata(m, rest)?,
-        },
+        "tfdata" => tfdata(&tf_of(m)?, rest)?,
+        "zpkdata" => zpkdata(&zpk_of(m)?, rest)?,
         "disp" => {
             it.emit(OutputKind::Text(super::display::body(&m) + "\n"));
             Vec::new()
         }
+        other if statespace::METHODS.contains(&other) => statespace::method(other, m, rest)?,
         other if analysis::METHODS.contains(&other) => analysis::method(it, other, &m, rest, wanted)?,
         other => access::method(it, other, &m, rest, wanted)?,
     };

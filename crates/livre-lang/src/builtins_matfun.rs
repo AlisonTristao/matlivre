@@ -2981,6 +2981,12 @@ fn balance_of(a: &M, permute: bool) -> (M, M) {
     (t, b)
 }
 
+/// The finite generalized eigenvalues of a square pencil, A*v = e*B*v.
+pub(crate) fn eig_pencil(a: &Matrix, b: &Matrix) -> R<Vec<C>> {
+    let (aa, bb, _, _) = qz_of(&M::of(a), &M::of(b), !a.is_complex() && !b.is_complex())?;
+    Ok(ordeig_pencil(&aa, &bb).into_iter().map(|e| C::new(e.re, e.im)).filter(|e| e.re.is_finite() && e.im.is_finite()).collect())
+}
+
 /// Givens-based rank-one update of a full QR factorization: Q1*R1 = Q*R + u*v'.
 fn qr_update(q: &M, r: &M, u: &[Z], v: &[Z]) -> (M, M) {
     let (m, n) = (r.r, r.c);

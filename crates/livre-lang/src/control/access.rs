@@ -5,7 +5,7 @@
 //! are left alone. `class::call` runs them.
 
 use super::class::{cell_of, gains, is_model, model_from, model_value, props, roots_cell};
-use super::construct::{check_variable, from_coefficients, from_roots, sample_time, variable_named};
+use super::construct::{check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
 use super::model::{Model, Variable};
 use crate::ast::Expr;
 use crate::class::Object;
@@ -19,20 +19,25 @@ type R<T> = Result<T, LangError>;
 /// The methods implemented here.
 pub(crate) const METHODS: &[&str] = &["get", "set", "size", "ndims", "order", "isct", "isdt", "isempty", "isproper", "issiso", "isstatic", "isreal", "isfinite"];
 
-/// The properties of the data of a tf and of a zpk.
+/// The properties of the data of a tf, of a zpk and of an ss.
 const TF_DATA: &[&str] = &["Numerator", "Denominator"];
 const ZPK_DATA: &[&str] = &["Z", "P", "K", "DisplayFormat"];
-/// The other properties MATLAB gives a model. All of them are listed, supported or not, so that an
+const SS_DATA: &[&str] = &["A", "B", "C", "D", "E", "Scaled", "StateName", "StatePath", "StateUnit", "InternalDelay"];
+/// The other properties MATLAB gives a model, except that an ss has neither of the first two. All of them are listed, supported or not, so that an
 /// abbreviation is ambiguous here when it is there.
 const SHARED_PROPS: &[&str] = &[
     "Variable", "IODelay", "InputDelay", "OutputDelay", "InputName", "InputUnit", "InputGroup", "OutputName", "OutputUnit",
     "OutputGroup", "Notes", "UserData", "Name", "Ts", "TimeUnit", "SamplingGrid",
 ];
 
-/// The full name of a property of a tf or a zpk, given in any case or abbreviated (`num`, `den`).
+/// The full name of a property of a model, given in any case or abbreviated (`num`, `den`).
 pub fn property(class: &str, name: &str) -> R<&'static str> {
-    let data = if class == "zpk" { ZPK_DATA } else { TF_DATA };
-    let all = || data.iter().chain(SHARED_PROPS);
+    let (data, shared) = match class {
+        "zpk" => (ZPK_DATA, SHARED_PROPS),
+        "ss" => (SS_DATA, &SHARED_PROPS[2..]),
+        _ => (TF_DATA, SHARED_PROPS),
+    };
+    let all = || data.iter().chain(shared);
     let lower = name.to_ascii_lowercase();
     let full = match all().find(|p| p.to_ascii_lowercase() == lower) {
         Some(p) => p,
@@ -97,6 +102,10 @@ fn size(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Ve
             let kind = match m {
                 Model::Tf(_) => "Transfer function",
                 Model::Zpk(_) => "Zero/pole/gain model",
+                Model::Ss(m) => {
+                    it.emit(OutputKind::Text(format!("State-space model with {ny} outputs, {nu} inputs, and {} states.\n", m.order())));
+                    return Ok(Vec::new());
+                }
             };
             it.emit(OutputKind::Text(format!("{kind} with {ny} outputs and {nu} inputs.\n")));
             Ok(Vec::new())
@@ -160,6 +169,7 @@ fn set(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec
     let class = match m {
         Model::Tf(_) => "tf",
         Model::Zpk(_) => "zpk",
+        Model::Ss(_) => "ss",
     };
     let mut pairs = Vec::new();
     for p in rest.chunks(2) {
@@ -188,13 +198,21 @@ fn set(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec
 fn changed(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
     let given = |p: &str| pairs.iter().rev().find(|(n, _)| *n == p).map(|(_, v)| v);
     let ts = given("Ts").map_or(Ok(m.ts()), sample_time)?;
+    let new = |p: &str, old: &dyn Fn() -> Value| given(p).cloned().unwrap_or_else(old);
+    let own = match m {
+        Model::Tf(m) => m.variable,
+        Model::Zpk(m) => m.variable,
+        Model::Ss(m) => {
+            let of = |p: &str, m: &Matrix| new(p, &|| Value::Num(m.clone()));
+            return Ok(Model::Ss(from_matrices(&of("A", &m.a), &of("B", &m.b), &of("C", &m.c), &of("D", &m.d), ts)?));
+        }
+    };
     let variable = match given("Variable") {
         Some(v) => variable_named(v)?,
-        None if m.variable().is_continuous() == (ts == 0.0) => m.variable(),
+        None if own.is_continuous() == (ts == 0.0) => own,
         None => Variable::default_for(ts),
     };
     check_variable(variable, ts)?;
-    let new = |p: &str, old: &dyn Fn() -> Value| given(p).cloned().unwrap_or_else(old);
     Ok(match m {
         Model::Tf(m) => {
             let (num, den) = (new("Numerator", &|| cell_of(m, &m.num)), new("Denominator", &|| cell_of(m, &m.den)));
@@ -204,5 +222,6 @@ fn changed(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
             let (z, p, k) = (new("Z", &|| roots_cell(m, &m.z)), new("P", &|| roots_cell(m, &m.p)), new("K", &|| gains(m)));
             Model::Zpk(from_roots(&z, &p, &k, variable, ts)?)
         }
+        Model::Ss(_) => unreachable!("changed above"),
     })
 }

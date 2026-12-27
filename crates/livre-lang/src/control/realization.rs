@@ -1,5 +1,7 @@
-//! State-space matrices: controllability (`ctrb`) and observability (`obsv`).
+//! State-space matrices: controllability (`ctrb`) and observability (`obsv`), of the matrices or of
+//! an `ss` model.
 
+use super::class::is_ss;
 use crate::builtins::{m_arg, one, Ret};
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
@@ -10,9 +12,13 @@ type R<T> = Result<T, LangError>;
 
 pub const NAMES: &[&str] = &["ctrb", "obsv"];
 
-pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
-    if let [Value::Object(_)] = a {
-        return rt(format!("'{name}' of a model is not supported yet: use the state-space matrices."));
+pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
+    if let [Value::Object(o)] = a {
+        if !is_ss(o) {
+            return rt(format!("'{name}' needs a state-space model or its matrices."));
+        }
+        let other = o.get(if name == "ctrb" { "B" } else { "C" });
+        return call(it, name, &[o.get("A").unwrap_or_else(Value::empty), other.unwrap_or_else(Value::empty)], nargout);
     }
     if a.len() < 2 {
         return rt("Not enough input arguments.");

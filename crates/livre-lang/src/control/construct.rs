@@ -1,8 +1,8 @@
-//! Creating models: `tf` and `zpk`.
+//! Creating models: `tf`, `zpk` and `ss`.
 
-use super::class::{channels, entries, is_model, model_from, to_value, zpk_value};
-use super::convert::{to_tf, to_zpk};
-use super::model::{Model, Tf, Variable, Zpk, ONE, ZERO};
+use super::class::{channels, entries, is_model, model_from, ss_value, to_value, zpk_value};
+use super::convert::{ss_of, tf_of, to_zpk, zpk_of};
+use super::model::{Ss, Tf, Variable, Zpk, ONE, ZERO};
 use crate::builtins::{one, Ret};
 use crate::cplx::C;
 use crate::error::{rt, LangError};
@@ -11,13 +11,17 @@ use crate::value::*;
 
 type R<T> = Result<T, LangError>;
 
-pub const NAMES: &[&str] = &["tf", "zpk"];
+pub const NAMES: &[&str] = &["tf", "zpk", "ss"];
 
 pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
     if nargout > 1 {
         return rt("Too many output arguments.");
     }
-    one(if name == "zpk" { zpk_value(&zpk(a)?) } else { to_value(&tf(a)?) })
+    one(match name {
+        "zpk" => zpk_value(&zpk(a)?),
+        "ss" => ss_value(&ss(a)?),
+        _ => to_value(&tf(a)?),
+    })
 }
 
 /// `tf(num,den)`, `tf(num,den,Ts)`, `tf(gain)`, `tf(sys)`, `tf('s')`, `tf('z',Ts)` and `tf`. The
@@ -26,10 +30,7 @@ fn tf(a: &[Value]) -> R<Tf> {
     match a {
         [] => gain(&Matrix::empty()),
         [first, rest @ ..] if first.is_text() => variable_model(&first.text()?, rest),
-        [Value::Object(o)] if is_model(o) => match model_from(o)? {
-            Model::Tf(m) => Ok(m),
-            Model::Zpk(m) => to_tf(&m),
-        },
+        [Value::Object(o)] if is_model(o) => tf_of(model_from(o)?),
         [Value::Num(k)] => gain(k),
         [_] => rt("The input of tf must be a numeric matrix, a model or the name of a variable."),
         [num, den, rest @ ..] => {
@@ -45,10 +46,7 @@ fn zpk(a: &[Value]) -> R<Zpk> {
     match a {
         [] => to_zpk(&gain(&Matrix::empty())?),
         [first, rest @ ..] if first.is_text() => to_zpk(&variable_model(&first.text()?, rest)?),
-        [Value::Object(o)] if is_model(o) => match model_from(o)? {
-            Model::Tf(m) => to_zpk(&m),
-            Model::Zpk(m) => Ok(m),
-        },
+        [Value::Object(o)] if is_model(o) => zpk_of(model_from(o)?),
         [Value::Num(k)] => to_zpk(&gain(k)?),
         [_] => rt("The input of zpk must be a numeric matrix, a model or the name of a variable."),
         [_, _] => rt("The zeros, the poles and the gain of a zpk model must all be given."),
@@ -77,6 +75,62 @@ pub(crate) fn from_roots(z: &Value, p: &Value, k: &Value, variable: Variable, ts
     }
     let n = ny * nu;
     Ok(Zpk { ny, nu, z: for_each(z, n), p: for_each(p, n), k: for_each(entries(gains), n), variable, ts })
+}
+
+/// `ss(A,B,C,D)`, `ss(A,B,C,D,Ts)`, `ss(D)`, `ss(sys)` and `ss`, with the option 'Ts'.
+fn ss(a: &[Value]) -> R<Ss> {
+    let none = Value::empty();
+    match a {
+        [] => from_matrices(&none, &none, &none, &none, 0.0),
+        [Value::Object(o)] if is_model(o) => ss_of(model_from(o)?),
+        [Value::Object(o), ..] if is_model(o) => rt("The options of the conversion to ss are not supported yet."),
+        [d @ Value::Num(_)] => from_matrices(&none, &none, &none, d, 0.0),
+        [_] => rt("The input of ss must be a numeric matrix or a model."),
+        [_, _] | [_, _, _] => rt("The A, B, C and D matrices of an ss model must all be given."),
+        [a, b, c, d, rest @ ..] => {
+            let (_, ts) = options("ss", rest)?;
+            from_matrices(a, b, c, d, ts)
+        }
+    }
+}
+
+/// The state-space model with these matrices. A `d` of 0 stands for a matrix of zeros, and without
+/// states B and C may be empty in any way.
+pub(crate) fn from_matrices(a: &Value, b: &Value, c: &Value, d: &Value, ts: f64) -> R<Ss> {
+    let matrix = |v: &Value| match v {
+        Value::Num(m) if m.kind != Kind::Char && m.is_2d() => {
+            let mut m = m.clone().cast_to(Kind::Double);
+            m.sparse = false;
+            Ok(m)
+        }
+        _ => rt("The A, B, C and D matrices must be numeric matrices."),
+    };
+    let (a, mut b, mut c, mut d) = (matrix(a)?, matrix(b)?, matrix(c)?, matrix(d)?);
+    let n = a.rows();
+    if a.cols() != n {
+        return rt("The A matrix must be square.");
+    }
+    if n == 0 && b.is_empty() && c.is_empty() {
+        let (ny, nu) = (c.rows().max(d.rows()), b.cols().max(d.cols()));
+        (b, c) = (Matrix::zeros(0, nu), Matrix::zeros(ny, 0));
+    }
+    if b.rows() != n {
+        return rt("The A and B matrices must have the same number of rows.");
+    }
+    if c.cols() != n {
+        return rt("The A and C matrices must have the same number of columns.");
+    }
+    let (ny, nu) = (c.rows(), b.cols());
+    if (d.rows(), d.cols()) != (ny, nu) && (d.is_empty() || (d.is_scalar() && d.data[0] == 0.0 && d.im_at(0) == 0.0)) {
+        d = Matrix::zeros(ny, nu);
+    }
+    if d.cols() != nu {
+        return rt("The B and D matrices must have the same number of columns.");
+    }
+    if d.rows() != ny {
+        return rt("The C and D matrices must have the same number of rows.");
+    }
+    Ok(Ss { a, b, c, d, ts })
 }
 
 fn for_each<T: Clone>(v: Vec<T>, channels: usize) -> Vec<T> {
@@ -153,7 +207,7 @@ fn options(class: &str, a: &[Value]) -> R<(Variable, f64)> {
     for p in pairs.chunks(2) {
         match p[0].text()?.to_lowercase().as_str() {
             "ts" => ts = sample_time(&p[1])?,
-            "variable" => variable = Some(variable_named(&p[1])?),
+            "variable" if class != "ss" => variable = Some(variable_named(&p[1])?),
             _ => return rt(format!("The option '{}' of {class} is not supported yet.", p[0].text()?)),
         }
     }

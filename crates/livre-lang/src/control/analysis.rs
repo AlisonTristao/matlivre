@@ -2,7 +2,8 @@
 //! `zero`, `dcgain`, `evalfr`, `isstable` and `damp`.
 
 use super::class::matrix_of;
-use super::model::{is_zero, leading, period, real_factors, Model, Tf, ONE, ZERO};
+use super::model::{is_zero, leading, period, real_factors, Model, Tf, Zpk, ONE, ZERO};
+use super::statespace;
 use crate::builtins::{m_arg, Ret};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
@@ -62,10 +63,16 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
     match which {
         "pole" => Ok(vec![col_value(&all_poles(m)?)]),
         "zero" => zero(m),
-        "dcgain" => Ok(vec![each_channel(m, |n, d, ts| dc_gain(n, d, ts), factored_dc_gain)]),
+        "dcgain" => match m {
+            Model::Ss(m) => Ok(vec![Value::Num(statespace::dc_gain(m)?)]),
+            m => Ok(vec![each_channel(m, |n, d, ts| dc_gain(n, d, ts), factored_dc_gain)]),
+        },
         "evalfr" => match rest {
             [Value::Num(x)] if x.is_scalar() => {
                 let x = C::new(x.data[0], x.im_at(0));
+                if let Model::Ss(m) = m {
+                    return Ok(vec![Value::Num(statespace::value_at(m, x)?)]);
+                }
                 Ok(vec![each_channel(m, |n, d, _| ratio_at(n, d, x), |z, p, k, _| factored_at(z, p, k, x))])
             }
             _ => rt("evalfr needs a model and one point of the complex plane."),
@@ -91,11 +98,14 @@ pub(crate) fn poles(m: &Tf) -> R<Vec<C>> {
 fn all_poles(m: &Model) -> R<Vec<C>> {
     match m {
         Model::Tf(m) => poles(m),
-        Model::Zpk(m) => {
-            let own = m.p.iter().enumerate().filter(|(k, p)| !m.p[..*k].contains(p));
-            Ok(own.flat_map(|(_, p)| p.iter().copied()).collect())
-        }
+        Model::Zpk(m) => Ok(zpk_poles(m)),
+        Model::Ss(m) => statespace::poles(m),
     }
+}
+
+pub(crate) fn zpk_poles(m: &Zpk) -> Vec<C> {
+    let own = m.p.iter().enumerate().filter(|(k, p)| !m.p[..*k].contains(p));
+    own.flat_map(|(_, p)| p.iter().copied()).collect()
 }
 
 pub(crate) fn is_stable(poles: &[C], ts: f64) -> bool {
@@ -110,22 +120,28 @@ fn zero(m: &Model) -> R<Vec<Value>> {
     let (zeros, gain) = match m {
         Model::Tf(m) => (col_value(&roots_matlab(&m.num[0])?), leading(&m.num[0]).div(leading(&m.den[0]))),
         Model::Zpk(m) => (col_value(&m.z[0]), m.k[0]),
+        Model::Ss(m) => {
+            let (z, gain) = statespace::zeros(m)?;
+            (col_value(&z), gain)
+        }
     };
     Ok(vec![zeros, Value::Num(Matrix::complex_scalar(gain.re, gain.im))])
 }
 
-/// A matrix with the value of every channel: `tf(num, den, ts)` or `zpk(z, p, k, ts)`.
+/// A matrix with the value of every channel: `tf(num, den, ts)` or `zpk(z, p, k, ts)`. The values
+/// of an ss are found together, by `statespace`.
 fn each_channel(m: &Model, tf: impl Fn(&[C], &[C], f64) -> C, zpk: impl Fn(&[C], &[C], C, f64) -> C) -> Value {
     let v: Vec<C> = match m {
         Model::Tf(m) => m.num.iter().zip(&m.den).map(|(n, d)| tf(n, d, m.ts)).collect(),
         Model::Zpk(m) => m.z.iter().zip(&m.p).zip(&m.k).map(|((z, p), k)| zpk(z, p, *k, m.ts)).collect(),
+        Model::Ss(_) => unreachable!("an ss has no separate channels"),
     };
     let (ny, nu) = m.size();
     matrix_of(ny, nu, &v)
 }
 
 /// The value at `x`, which may be infinite, straight from the factors.
-fn factored_at(z: &[C], p: &[C], k: C, x: C) -> C {
+pub(crate) fn factored_at(z: &[C], p: &[C], k: C, x: C) -> C {
     if !x.abs().is_finite() {
         return match z.len().cmp(&p.len()) {
             Ordering::Less => ZERO,
@@ -141,7 +157,7 @@ fn factored_at(z: &[C], p: &[C], k: C, x: C) -> C {
 }
 
 /// `dc_gain` from the factors.
-fn factored_dc_gain(z: &[C], p: &[C], k: C, ts: f64) -> C {
+pub(crate) fn factored_dc_gain(z: &[C], p: &[C], k: C, ts: f64) -> C {
     let x = dc_point(ts);
     let at = |roots: &[C]| roots.iter().filter(|r| **r == x).count();
     let shared = at(z).min(at(p));

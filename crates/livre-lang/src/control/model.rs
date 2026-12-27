@@ -1,11 +1,12 @@
-//! The data of transfer function (`tf`) and zero-pole-gain (`zpk`) models, without the
-//! interpreter.
+//! The data of transfer function (`tf`), zero-pole-gain (`zpk`) and state-space (`ss`) models,
+//! without the interpreter.
 //!
 //! Channels are stored by column, like MATLAB arrays: entry (i, j), from input j to output i, is
 //! at `i + j * ny`.
 
 use crate::cplx::C;
 use crate::error::{rt, LangError};
+use crate::value::Matrix;
 
 type R<T> = Result<T, LangError>;
 
@@ -177,6 +178,37 @@ impl Zpk {
     }
 }
 
+/// A state-space model, x' = A x + B u and y = C x + D u, or x[k+1] = A x[k] + B u[k] in discrete
+/// time. The sizes of the matrices agree also when there are no states.
+#[derive(Clone)]
+pub(crate) struct Ss {
+    pub a: Matrix,
+    pub b: Matrix,
+    pub c: Matrix,
+    pub d: Matrix,
+    /// Sample time, as in `Tf`.
+    pub ts: f64,
+}
+
+impl Ss {
+    /// The number of states.
+    pub fn order(&self) -> usize {
+        self.a.rows()
+    }
+
+    pub fn is_real(&self) -> bool {
+        self.matrices().iter().all(|m| !m.is_complex())
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.matrices().iter().all(|m| super::statespace::is_finite(m))
+    }
+
+    fn matrices(&self) -> [&Matrix; 4] {
+        [&self.a, &self.b, &self.c, &self.d]
+    }
+}
+
 /// The factors with real coefficients of a polynomial.
 pub(crate) struct Factors {
     pub real: Vec<f64>,
@@ -207,14 +239,16 @@ pub(crate) fn real_factors(roots: &[C]) -> Option<Factors> {
 pub(crate) enum Model {
     Tf(Tf),
     Zpk(Zpk),
+    Ss(Ss),
 }
 
-/// The same expression for the model of either class.
+/// The same expression for the model of any class.
 macro_rules! either {
     ($model:expr, $m:ident => $e:expr) => {
         match $model {
             Model::Tf($m) => $e,
             Model::Zpk($m) => $e,
+            Model::Ss($m) => $e,
         }
     };
 }
@@ -222,23 +256,31 @@ macro_rules! either {
 impl Model {
     /// The numbers of outputs and inputs.
     pub fn size(&self) -> (usize, usize) {
-        either!(self, m => (m.ny, m.nu))
+        match self {
+            Model::Tf(m) => (m.ny, m.nu),
+            Model::Zpk(m) => (m.ny, m.nu),
+            Model::Ss(m) => (m.d.rows(), m.d.cols()),
+        }
     }
 
     pub fn ts(&self) -> f64 {
         either!(self, m => m.ts)
     }
 
-    pub fn variable(&self) -> Variable {
-        either!(self, m => m.variable)
-    }
-
     pub fn is_static(&self) -> bool {
-        either!(self, m => m.is_static())
+        match self {
+            Model::Tf(m) => m.is_static(),
+            Model::Zpk(m) => m.is_static(),
+            Model::Ss(m) => m.order() == 0,
+        }
     }
 
     pub fn is_proper(&self) -> bool {
-        either!(self, m => m.is_proper())
+        match self {
+            Model::Tf(m) => m.is_proper(),
+            Model::Zpk(m) => m.is_proper(),
+            Model::Ss(_) => true,
+        }
     }
 
     pub fn order(&self) -> usize {

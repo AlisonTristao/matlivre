@@ -1,0 +1,298 @@
+//! Arithmetic and connections with zero-pole-gain models, for the methods of `interconnect`.
+//!
+//! The factors are kept: a product only joins the lists of roots. Only a sum has new zeros and
+//! only a feedback loop has new poles, and those are the only roots that are computed.
+
+use super::class::{is_model, model_from, zpk_value};
+use super::construct::gain;
+use super::convert::{expand, to_zpk, zpk_of};
+use super::interconnect::{connected, domain, shared_channels};
+use super::model::{is_zero, leading, real_factors, Variable, Zpk, ONE, ZERO};
+use crate::cplx::C;
+use crate::error::{rt, LangError};
+use crate::signal::poly::roots_matlab;
+use crate::value::*;
+
+type R<T> = Result<T, LangError>;
+
+/// `which`, for arguments whose number is already checked.
+pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
+    let arg = |i: usize| match a.get(i) {
+        Some(v) => operand(v),
+        None => rt("Not enough input arguments."),
+    };
+    let m = match which {
+        "uplus" => arg(0)?,
+        "uminus" => negated(arg(0)?),
+        "inv" => inverse(arg(0)?)?,
+        "transpose" => transposed(&arg(0)?),
+        "ctranspose" => adjoint(&arg(0)?),
+        "plus" => sum(&arg(0)?, &arg(1)?)?,
+        "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
+        "mtimes" => product(&arg(0)?, &arg(1)?)?,
+        "mrdivide" => product(&arg(0)?, &inverse(arg(1)?)?)?,
+        "mldivide" => product(&inverse(arg(0)?)?, &arg(1)?)?,
+        "mpower" => match a.get(1) {
+            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(arg(0)?, k.data[0])?,
+            _ => return rt("The exponent of a model must be an integer."),
+        },
+        "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
+        "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
+        "feedback" => feedback(&arg(0)?, &arg(1)?, &a[2..])?,
+        _ => return rt(format!("Unrecognized method '{which}' for class 'zpk'.")),
+    };
+    Ok(vec![zpk_value(&m)])
+}
+
+/// A model of any class, or a numeric matrix as a static gain.
+fn operand(v: &Value) -> R<Zpk> {
+    match v {
+        Value::Object(o) if is_model(o) => zpk_of(model_from(o)?),
+        Value::Num(k) => to_zpk(&gain(k)?),
+        _ => rt("A zpk model can only be combined with another model or a numeric matrix."),
+    }
+}
+
+// ---- channels ------------------------------------------------------------------------------
+
+/// The zeros, the poles and the gain.
+type Channel = (Vec<C>, Vec<C>, C);
+type ChannelRef<'a> = (&'a [C], &'a [C], C);
+
+const NOTHING: ChannelRef = (&[], &[], ZERO);
+
+fn owned((z, p, k): ChannelRef) -> Channel {
+    (z.to_vec(), p.to_vec(), k)
+}
+
+/// Takes the roots that both lists have out of them: (shared, rest of a, rest of b).
+fn split(a: &[C], b: &[C]) -> (Vec<C>, Vec<C>, Vec<C>) {
+    let mut rest_b = b.to_vec();
+    let (mut shared, mut rest_a) = (Vec::new(), Vec::with_capacity(a.len()));
+    for r in a {
+        match rest_b.iter().position(|q| q == r) {
+            Some(at) => shared.push(rest_b.remove(at)),
+            None => rest_a.push(*r),
+        }
+    }
+    (shared, rest_a, rest_b)
+}
+
+/// The roots and the leading coefficient of the sum of the terms `k (x - r1)(x - r2)...`. The
+/// roots that all of them have stay exact, and the others are computed once for the whole sum.
+fn added(mut terms: Vec<(Vec<C>, C)>) -> R<(Vec<C>, C)> {
+    terms.retain(|(_, k)| !is_zero(k));
+    if terms.len() < 2 {
+        return Ok(terms.pop().unwrap_or((Vec::new(), ZERO)));
+    }
+    let mut shared = terms[1..].iter().fold(terms[0].0.clone(), |s, (r, _)| split(&s, r).0);
+    for (r, _) in &mut terms {
+        *r = split(r, &shared).1;
+    }
+    let len = terms.iter().map(|(r, _)| r.len()).max().unwrap_or(0) + 1;
+    let mut p = vec![ZERO; len];
+    for (r, k) in &terms {
+        p.iter_mut().zip(expand(r, *k, len)).for_each(|(sum, c)| *sum = sum.add(c));
+    }
+    let k = leading(&p);
+    if is_zero(&k) {
+        return Ok((Vec::new(), ZERO));
+    }
+    shared.extend(roots_matlab(&p)?);
+    Ok((shared, k))
+}
+
+/// The sum over a common denominator, where the poles that several terms have count once.
+fn channel_sum(terms: &[ChannelRef]) -> R<Channel> {
+    let terms: Vec<&ChannelRef> = terms.iter().filter(|t| !is_zero(&t.2)).collect();
+    let (first, others) = match terms.as_slice() {
+        [] => return Ok(owned(NOTHING)),
+        [one] => return Ok(owned(**one)),
+        [first, others @ ..] => (first, others),
+    };
+    let mut poles = first.1.to_vec();
+    for t in others {
+        poles.extend(split(&poles, t.1).2);
+    }
+    let (z, k) = added(terms.iter().map(|t| ([t.0, &split(&poles, t.1).1].concat(), t.2)).collect())?;
+    Ok(if is_zero(&k) { owned(NOTHING) } else { (z, poles, k) })
+}
+
+fn channel_product(a: ChannelRef, b: ChannelRef) -> Channel {
+    if is_zero(&a.2) || is_zero(&b.2) {
+        return owned(NOTHING);
+    }
+    ([a.0, b.0].concat(), [a.1, b.1].concat(), a.2.mul(b.2))
+}
+
+/// The model of size `ny`-by-`nu` with the channels that `f(i, j)` gives.
+fn build(ny: usize, nu: usize, (variable, ts): (Variable, f64), f: impl Fn(usize, usize) -> R<Channel>) -> R<Zpk> {
+    let n = ny * nu;
+    let mut m = Zpk { ny, nu, z: Vec::with_capacity(n), p: Vec::with_capacity(n), k: Vec::with_capacity(n), variable, ts };
+    for at in 0..n {
+        let (z, p, k) = f(at % ny, at / ny)?;
+        m.z.push(z);
+        m.p.push(p);
+        m.k.push(k);
+    }
+    Ok(m)
+}
+
+impl Zpk {
+    fn is_siso(&self) -> bool {
+        (self.ny, self.nu) == (1, 1)
+    }
+
+    /// Entry (i, j); a model of one channel stands for every entry.
+    fn at(&self, i: usize, j: usize) -> ChannelRef<'_> {
+        let n = if self.k.len() == 1 { 0 } else { i + j * self.ny };
+        (&self.z[n], &self.p[n], self.k[n])
+    }
+
+    fn setting(&self) -> (Variable, f64, bool) {
+        (self.variable, self.ts, self.is_static())
+    }
+}
+
+// ---- operators -----------------------------------------------------------------------------
+
+fn negated(mut m: Zpk) -> Zpk {
+    m.k.iter_mut().for_each(|k| *k = ZERO.sub(*k));
+    m
+}
+
+fn sum(a: &Zpk, b: &Zpk) -> R<Zpk> {
+    let (ny, nu) = if a.is_siso() { (b.ny, b.nu) } else { (a.ny, a.nu) };
+    if !b.is_siso() && (b.ny, b.nu) != (ny, nu) {
+        return rt("The models to add must have the same numbers of outputs and inputs.");
+    }
+    build(ny, nu, domain(a.setting(), b.setting())?, |i, j| channel_sum(&[a.at(i, j), b.at(i, j)]))
+}
+
+fn product(a: &Zpk, b: &Zpk) -> R<Zpk> {
+    let on = domain(a.setting(), b.setting())?;
+    if a.is_siso() || b.is_siso() {
+        let (ny, nu) = if a.is_siso() { (b.ny, b.nu) } else { (a.ny, a.nu) };
+        return build(ny, nu, on, |i, j| Ok(channel_product(a.at(i, j), b.at(i, j))));
+    }
+    if a.nu != b.ny {
+        return rt("The number of inputs of the first model must be the number of outputs of the second one.");
+    }
+    build(a.ny, b.nu, on, |i, j| {
+        let terms: Vec<Channel> = (0..a.nu).map(|k| channel_product(a.at(i, k), b.at(k, j))).collect();
+        channel_sum(&terms.iter().map(|(z, p, k)| (&z[..], &p[..], *k)).collect::<Vec<_>>())
+    })
+}
+
+fn inverse(mut m: Zpk) -> R<Zpk> {
+    if !m.is_siso() {
+        return rt("Inverting a model with several inputs or outputs is not supported yet.");
+    }
+    if is_zero(&m.k[0]) {
+        return rt("A model equal to zero cannot be inverted.");
+    }
+    std::mem::swap(&mut m.z, &mut m.p);
+    m.k[0] = ONE.div(m.k[0]);
+    Ok(m)
+}
+
+fn power(m: Zpk, k: f64) -> R<Zpk> {
+    if m.ny != m.nu {
+        return rt("Only a model with as many inputs as outputs can be raised to a power.");
+    }
+    let base = if k < 0.0 { inverse(m)? } else { m };
+    let times = k.abs() as usize;
+    if base.is_siso() {
+        let gain = (0..times).fold(ONE, |v, _| v.mul(base.k[0]));
+        return Ok(Zpk { z: vec![base.z[0].repeat(times)], p: vec![base.p[0].repeat(times)], k: vec![gain], ..base });
+    }
+    let mut out = build(base.ny, base.nu, (base.variable, base.ts), |i, j| Ok((Vec::new(), Vec::new(), if i == j { ONE } else { ZERO })))?;
+    for _ in 0..times {
+        out = product(&out, &base)?;
+    }
+    Ok(out)
+}
+
+fn transposed(m: &Zpk) -> Zpk {
+    let order = || (0..m.k.len()).map(|n| (n / m.nu) + (n % m.nu) * m.ny);
+    let turned = |roots: &[Vec<C>]| order().map(|n| roots[n].clone()).collect();
+    Zpk { ny: m.nu, nu: m.ny, z: turned(&m.z), p: turned(&m.p), k: order().map(|n| m.k[n]).collect(), ..*m }
+}
+
+/// `G'`: the transpose of G(-s) or G(1/z), with everything conjugated.
+fn adjoint(m: &Zpk) -> Zpk {
+    let mut t = transposed(m);
+    for ((z, p), k) in t.z.iter_mut().zip(&mut t.p).zip(&mut t.k) {
+        *k = k.conj();
+        if m.ts == 0.0 {
+            // -s - conj(r) = -(s + conj(r))
+            if z.len().abs_diff(p.len()) % 2 == 1 {
+                *k = ZERO.sub(*k);
+            }
+            z.iter_mut().chain(p).for_each(|r| *r = C::new(-r.re, r.im));
+        } else {
+            let real = k.im == 0.0 && real_factors(z).is_some() && real_factors(p).is_some();
+            let extra = p.len() as i64 - z.len() as i64;
+            *k = k.mul(reflected(z)).div(reflected(p));
+            if real {
+                k.im = 0.0;
+            }
+            let (more, count) = if extra > 0 { (z, extra) } else { (p, -extra) };
+            more.extend(vec![ZERO; count as usize]);
+        }
+    }
+    t
+}
+
+/// Replaces the roots r by 1/conj(r), and gives the factor that is left:
+/// 1/z - conj(r) = -conj(r) (z - 1/conj(r)) / z.
+fn reflected(roots: &mut Vec<C>) -> C {
+    // 1/z itself, of a root at the origin, only counts in the power of z.
+    roots.retain(|r| !is_zero(r));
+    let factor = roots.iter().fold(ONE, |v, r| v.mul(ZERO.sub(r.conj())));
+    roots.iter_mut().for_each(|r| *r = ONE.div(r.conj()));
+    factor
+}
+
+// ---- connections ---------------------------------------------------------------------------
+
+fn series(a: &Zpk, b: &Zpk, channels: &[Value]) -> R<Zpk> {
+    let Some((o, i)) = connected((a.ny, a.nu), (b.ny, b.nu), channels)? else {
+        return product(b, a);
+    };
+    let pick = |m: &Zpk, rows: &[usize], cols: &[usize]| build(rows.len(), cols.len(), (m.variable, m.ts), |i, j| Ok(owned(m.at(rows[i], cols[j]))));
+    let all = |n: usize| (0..n).collect::<Vec<_>>();
+    product(&pick(b, &all(b.ny), &i)?, &pick(a, &o, &all(a.nu))?)
+}
+
+fn parallel(a: &Zpk, b: &Zpk, channels: &[Value]) -> R<Zpk> {
+    let Some([rows1, cols1, rows2, cols2]) = shared_channels((a.ny, a.nu), (b.ny, b.nu), channels)? else {
+        return sum(a, b);
+    };
+    let spread = |m: &Zpk, rows: &[Option<usize>], cols: &[Option<usize>]| {
+        build(rows.len(), cols.len(), (m.variable, m.ts), |i, j| {
+            Ok(owned(match (rows[i], cols[j]) {
+                (Some(r), Some(c)) => m.at(r, c),
+                _ => NOTHING,
+            }))
+        })
+    };
+    sum(&spread(a, &rows1, &cols1)?, &spread(b, &rows2, &cols2)?)
+}
+
+/// G / (1 + G K), whose zeros are the zeros of G and the poles of K.
+fn feedback(g: &Zpk, k: &Zpk, rest: &[Value]) -> R<Zpk> {
+    let sign = super::interconnect::feedback_sign(rest)?;
+    if !g.is_siso() || !k.is_siso() {
+        return rt("Feedback with several inputs or outputs is not supported yet.");
+    }
+    let (variable, ts) = domain(g.setting(), k.setting())?;
+    let ((z1, p1, k1), (z2, p2, k2)) = (g.at(0, 0), k.at(0, 0));
+    let open = k1.mul(k2);
+    let looped = if sign > 0.0 { ZERO.sub(open) } else { open };
+    let (poles, lead) = added(vec![([p1, p2].concat(), ONE), ([z1, z2].concat(), looped)])?;
+    if is_zero(&lead) {
+        return rt("The feedback loop is algebraic: 1 plus the loop gain is zero.");
+    }
+    Ok(Zpk { ny: 1, nu: 1, z: vec![[z1, p2].concat()], p: vec![poles], k: vec![k1.div(lead)], variable, ts })
+}

@@ -674,15 +674,20 @@ fn zpk_refuses_wrong_input() {
         ("G.foo", "class 'zpk'"),
         ("G.DisplayFormat", "not supported yet"),
         ("zpkdata(G,1)", "'v'"),
-        // Arithmetic and responses come later.
-        ("G*G", "'mtimes' of a zpk"),
-        ("2*G", "'mtimes' of a zpk"),
-        ("tf(1,[1 2])*G", "'mtimes' of a zpk"),
-        ("step(G)", "'step' of a zpk"),
-        ("step(tf(1,[1 2]),G)", "'step' of a zpk"),
-        ("bode(G)", "'bode' of a zpk"),
-        ("margin(G)", "'margin' of a zpk"),
-        ("stepinfo(G)", "'stepinfo' of a zpk"),
+        ("G+zpk(1,2,3,0.1)", "same sample time"),
+        ("zpk(ones(2))+zpk(ones(3))", "same numbers"),
+        ("zpk(ones(2))*zpk(ones(3))", "number of inputs"),
+        ("G^0.5", "integer"),
+        ("inv(zpk(1,2,0))", "equal to zero"),
+        ("inv(zpk(ones(2)))", "not supported yet"),
+        ("feedback(G,zpk(ones(2)))", "not supported yet"),
+        ("feedback(zpk(-1),1)", "algebraic"),
+        ("series(G,G,1)", "outputs of the first"),
+        ("G+'a'", "numeric matrix"),
+        ("step(zpk([1 2],3,1))", "more zeros than poles"),
+        ("step(zpk([],1i,1))", "complex coefficients"),
+        ("bandwidth(zpk(ones(2)))", "one input"),
+        ("margin(zpk(ones(2)))", "one input"),
     ] {
         let out = shown(&format!("G = zpk(1,2,3);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -693,4 +698,255 @@ fn zpk_refuses_wrong_input() {
 fn zpk_does_not_get_in_the_way() {
     holds("zpk = 3;\nassert(zpk == 3)\n");
     holds("assert(zpk(2) == 4)\nfunction y = zpk(x)\n  y = 2*x;\nend\n");
+}
+
+// ---- arithmetic and responses of zpk ---------------------------------------------------------
+
+/// Two models as a zpk (`G`, `H`) and as the equal tf (`g`, `h`), and a check that a zpk and a tf
+/// are the same function. The coefficients of the tf lose some digits near its poles.
+const PAIR: &str = "G = zpk(-3,[-1 -2+1i -2-1i],2); H = zpk([-5 1],[-2+1i -4 -2-1i],0.5);\ng = tf(G); h = tf(H);\n";
+const EQUAL: &str = "function equal(Z,t)\n  assert(strcmp(class(Z),'zpk') && strcmp(class(t),'tf'))\n  for x = [0.3 2i -1.5+0.7i 4-1i]\n    a = evalfr(Z,x); b = evalfr(t,x);\n    assert(norm(a-b) <= 1e-11*norm(b))\n  end\nend\n";
+
+#[test]
+fn zpk_arithmetic_equals_that_of_tf() {
+    for op in ["#+@", "#-@", "#*@", "#/@", "#\\@", "#^3", "#^-2", "#^0", "-#", "+#", "inv(#)", "#.'", "#'", "2*#", "#*2", "#+1", "1-#", "3/#", "series(#,@)", "parallel(#,@)", "feedback(#,@)", "feedback(#,@,1)", "feedback(#,1)", "feedback(1,#)"] {
+        let (z, t) = (op.replace('#', "G").replace('@', "H"), op.replace('#', "g").replace('@', "h"));
+        holds(&format!("{PAIR}equal({z},{t})\n{EQUAL}"));
+        // Discrete time.
+        holds(&format!("G = zpk([-0.3 0],[0.5 0.1+0.2i 0.1-0.2i],2,0.1); H = zpk([],[0.5 -0.4],1,0.1);\ng = tf(G); h = tf(H);\nequal({z},{t})\n{EQUAL}"));
+    }
+    // A tf and a zpk give a zpk, in either order.
+    holds(&format!("{PAIR}equal(g*H,g*h)\nequal(G+h,g+h)\nequal(feedback(g,H),feedback(g,h))\n{EQUAL}"));
+}
+
+#[test]
+fn zpk_arithmetic_keeps_the_factors() {
+    // Joined, never computed again.
+    holds("P = zpk([1 2],-3,4)*zpk(5,[-6 -7],0.5);\nassert(isequal(P.Z,{[1;2;5]}) && isequal(P.P,{[-3;-6;-7]}) && P.K == 2)\n");
+    holds("P = zpk(1,[-0.1 -0.1],3)^2;\nassert(isequal(P.Z,{[1;1]}) && isequal(P.P,{-0.1*ones(4,1)}) && P.K == 9)\n");
+    holds("P = inv(zpk(1,[-2 -3],4));\nassert(isequal(P.Z,{[-2;-3]}) && isequal(P.P,{1}) && P.K == 0.25)\n");
+    // 1/((s+1)(s+2)) + 1/((s+1)(s+3)) = 2 (s+2.5) / ((s+1)(s+2)(s+3)): the common pole counts once.
+    holds("S = zpk([],[-1 -2],1) + zpk([],[-1 -3],1);\nassert(isequal(S.P,{[-1;-2;-3]}) && abs(S.Z{1}+2.5) < 1e-14 && S.K == 2)\n");
+    holds("G = zpk([],[-1 -2],1);\nS = G - G;\nassert(S.K == 0 && order(S) == 0)\nS = G + 0;\nassert(isequal(S.P,G.P))\n");
+    // Against the value worked out, close to the poles.
+    holds("G = zpk(-3,[-1 -2+1i -2-1i],2)^3; x = -1.5+0.7i;\nassert(abs(evalfr(G,x)/(2*(x+3)/((x+1)*((x+2)^2+1)))^3-1) < 1e-14)\n");
+    // 4/(s (s+4)) in a loop: s^2 + 4 s + 4.
+    holds("T = feedback(zpk([],[0 -4],4),1);\nassert(isempty(T.Z{1}) && norm(T.P{1}+2) < 1e-7 && T.K == 4)\n");
+    // The zeros of the loop are the zeros of G and the poles of K, and a factor of both terms is exact.
+    holds("T = feedback(zpk(-1,-2,3),zpk(-2,-5,1));\nassert(isequal(T.Z,{[-1;-5]}) && any(T.P{1} == -2))\nT = feedback(zpk(1,[2 3],4),0);\nassert(isequal(T.P,{[2;3]}))\n");
+    // G(-s) and G(1/z) by hand: (z-0.5)/z becomes (1/z-0.5) z = -0.5 (z-2).
+    holds("T = zpk(-1,[-2 -3],4)';\nassert(isequal(T.Z,{1}) && isequal(T.P,{[2;3]}) && T.K == -4)\nT = zpk(0.5,0,1,1)';\nassert(isequal(T.Z,{2}) && isempty(T.P{1}) && T.K == -0.5)\n");
+}
+
+#[test]
+fn zpk_rational_expression_reference_examples() {
+    assert_eq!(shown("s = zpk('s');\nsys = s/(s^2 + 2*s + 10)"), ["sys =\n \n         s\n  ---------------\n  (s^2 + 2s + 10)\n \nContinuous-time zero/pole/gain model."]);
+    assert_eq!(
+        shown("z = zpk('z',0.1);\nsys = (z - 1) / (z^2 - 1.85*z + 0.9)"),
+        ["sys =\n \n         (z-1)\n  -------------------\n  (z^2 - 1.85z + 0.9)\n \nSample time: 0.1 seconds\nDiscrete-time zero/pole/gain model."]
+    );
+    let channel = |k: usize| format!("           {k} s\n   {}:  -----------\n       (s+1) (s-7)\n \n", if k % 2 == 0 { 1 } else { 2 });
+    assert_eq!(
+        shown("sys = series(zpk([2,4;3,5]),zpk(0,[-1 7],1))"),
+        [format!("sys =\n \n  From input 1 to output...\n{}{}  From input 2 to output...\n{}{}Continuous-time zero/pole/gain model.", channel(2), channel(3), channel(4), channel(5))]
+    );
+}
+
+#[test]
+fn zpk_arithmetic_of_several_channels() {
+    let models = "G = zpk({-3 [];1 []},{[-1 -2] -4;-5 [-1+1i -1-1i]},[1 2;3 4]); H = zpk({[] 2;[] []},{-1 -6;[] -2},[2 1;0 1]);\ng = tf(G); h = tf(H);\n";
+    for op in ["#*@", "#+@", "#-@", "#^2", "#.'", "#'", "#*[1;2]", "zpk(-1,-2,3)*#", "series(#,@,2,1)", "parallel(#,@,1,2,2,1)"] {
+        let (z, t) = (op.replace('#', "G").replace('@', "H"), op.replace('#', "g").replace('@', "h"));
+        let t = t.replace("zpk(", "tf(").replace("tf(-1,-2,3)", "tf([3 3],[1 2])");
+        holds(&format!("{models}equal({z},{t})\n{EQUAL}"));
+    }
+}
+
+#[test]
+fn zpk_responses_equal_those_of_tf() {
+    // The same samples and values, and for the automatic times, the same final time.
+    holds(&format!("{PAIR}for w = {{@step @impulse}}\n  [y,t] = w{{1}}(G); [v,r] = w{{1}}(g);\n  assert(numel(t) == numel(r) && norm(t-r) < 1e-10 && norm(y-v) < 1e-9)\nend\n"));
+    holds(&format!("{PAIR}t = (0:0.01:3)'; u = sin(t);\nassert(norm(lsim(G,u,t)-lsim(g,u,t)) < 1e-12)\na = stepinfo(G); b = stepinfo(g);\nassert(abs(a.RiseTime-b.RiseTime) < 1e-9 && abs(a.SettlingTime-b.SettlingTime) < 1e-9)\n"));
+    holds(&format!("{PAIR}w = logspace(-2,2,50);\n[m,p] = bode(G,w); [n,q] = bode(g,w);\nassert(max(abs(m(:)./n(:)-1)) < 1e-12 && max(abs(p(:)-q(:))) < 1e-10)\n[a,b] = nyquist(G,w); [c,d] = nyquist(g,w);\nassert(max(abs(a(:)-c(:))) < 1e-12 && max(abs(b(:)-d(:))) < 1e-12)\n"));
+    holds(&format!("{PAIR}assert(abs(bandwidth(G)-bandwidth(g)) < 1e-12)\nL = zpk([],[0 -1 -1],1);\n[a,b,c,d] = margin(L); [e,f,k,l] = margin(tf(1,[1 2 1 0]));\nassert(norm([a b c d]-[e f k l]) < 1e-9 && abs(a-2) < 1e-12)\n"));
+    // Discrete time, and several channels.
+    holds("G = zpk(0.2,[0.5 0.8],1,0.1); g = tf(G);\nassert(norm(step(G)-step(g)) < 1e-12 && abs(bandwidth(G)-bandwidth(g)) < 1e-10)\nM = zpk({[] -1},{-2 [-3 -4]},[1 2]);\ny = step(M,0:0.1:1);\nassert(isequal(size(y),[11 1 2]) && norm(y(:,1,1)-(1-exp(-2*(0:0.1:1)'))/2) < 1e-14)\n");
+}
+
+#[test]
+fn zpk_responses_use_the_given_roots() {
+    // Eight equal poles, which are not found exactly from the coefficients: w and phase by hand.
+    holds("G = zpk([],-ones(1,8),1);\n[m,p] = bode(G,[1 2]);\nassert(max(abs(squeeze(m)-[2;5].^-4)) < 1e-16 && max(abs(squeeze(p)+8*atand([1;2]))) < 1e-10)\n");
+    holds("w = bandwidth(zpk([],-ones(1,8),1));\nassert(abs(w-sqrt(10^(3/80)-1)) < 1e-12)\n");
+}
+
+#[test]
+fn zpk_plots() {
+    // Together with a tf, and without an error.
+    for plot in ["step(G,'r',tf(1,[1 2]))", "impulse(tf(1,[1 2]),G)", "lsim(G,ones(11,1),0:0.1:1)", "bode(G,tf(1,[1 2]))", "nyquist(G)", "margin(G)"] {
+        let out = shown(&format!("G = zpk(-3,[-1 -2+1i -2-1i],2);\n{plot};"));
+        assert!(out.is_empty(), "{plot}: {out:?}");
+    }
+}
+
+// ---- state space -----------------------------------------------------------------------------
+
+/// A model with two inputs, two outputs and a real, badly scaled A, and a check that a model has
+/// the values of C (x I - A)^-1 B + D.
+const STATES: &str = "A = [-1 200 0;0 -3 0.01;0 -50 -2]; B = [1 0;0 2;1 1]; C = [1 0 3;0 1 0]; D = [0 1;0 0];\nG = ss(A,B,C,D);\n";
+const SAME_VALUES: &str = "function same(H,A,B,C,D,tol)\n  for x = [0.3 2i -1.5+0.7i 40-10i]\n    v = C*((x*eye(size(A,1))-A)\\B)+D;\n    assert(norm(evalfr(H,x)-v) <= tol*norm(v))\n  end\nend\n";
+
+#[test]
+fn ss_display_reference_examples() {
+    assert_eq!(
+        shown("sys = ss([-1.5,-2;1,0],[0.5;0],[0,1],0)"),
+        ["sys =\n \n  A = \n         x1    x2\n   x1  -1.5    -2\n   x2     1     0\n \n  B = \n        u1\n   x1  0.5\n   x2    0\n \n  C = \n       x1  x2\n   y1   0   1\n \n  D = \n       u1\n   y1   0\n \nContinuous-time state-space model."]
+    );
+    assert_eq!(
+        shown("sys = ss([-7,0;0,-10],[5,0;0,2],[1,-4;-4,0.5],[0,-2;2,0],0.2)"),
+        ["sys =\n \n  A = \n        x1   x2\n   x1   -7    0\n   x2    0  -10\n \n  B = \n       u1  u2\n   x1   5   0\n   x2   0   2\n \n  C = \n        x1   x2\n   y1    1   -4\n   y2   -4  0.5\n \n  D = \n       u1  u2\n   y1   0  -2\n   y2   2   0\n \nSample time: 0.2 seconds\nDiscrete-time state-space model."]
+    );
+    assert_eq!(shown("sys1 = ss([2,4;3,5])"), ["sys1 =\n \n  D = \n       u1  u2\n   y1   2   4\n   y2   3   5\n \nStatic gain."]);
+    // Four significant digits, and D = 0 stands for a matrix of zeros.
+    let out = shown("J = [8 -3 -3; -3 8 -3; -3 -3 8]; sys = ss(-J\\(0.2*eye(3)),inv(J),eye(3),0)");
+    assert!(out[0].contains("  A = \n             x1        x2        x3\n   x1  -0.04545  -0.02727  -0.02727\n"), "{out:?}");
+    assert!(out[0].contains("  D = \n       u1  u2  u3\n   y1   0   0   0\n   y2   0   0   0\n   y3   0   0   0\n"), "{out:?}");
+}
+
+#[test]
+fn ss_display_of_wide_and_empty_models() {
+    let out = shown("G = ss(-eye(12),ones(12,1),123.25*ones(1,12),0)");
+    assert!(out[0].lines().all(|l| l.len() <= 80), "{out:?}");
+    // The columns that do not fit follow below, and the names have the width of the longest.
+    let c = out[0].split("  C = \n").nth(1).unwrap();
+    let row = "  123.2";
+    let expected = format!("     {}    x10\n   y1{}\n \n         x11    x12\n   y1{}\n", (1..=9).map(|i| format!("     x{i}")).collect::<String>(), row.repeat(10), row.repeat(2));
+    assert!(c.starts_with(&expected), "{c}");
+    assert!(out[0].contains("\n   x9    1\n   x10   1\n"), "{out:?}");
+    assert_eq!(shown("G = ss()"), ["G =\n \nEmpty state-space model."]);
+    let out = shown("G = ss(1+2i,1,1,0)");
+    assert!(out[0].contains("   x1  (1+2i)\n"), "{out:?}");
+}
+
+#[test]
+fn ss_class_and_properties() {
+    holds("G = ss([0 1;-5 -2],[0;3],[0 1],0,0.25);\nassert(strcmp(class(G),'ss') && isa(G,'lti') && ~isa(G,'tf') && isequal(G.A,[0 1;-5 -2]) && isequal(G.b,[0;3]) && isequal(G.C,[0 1]) && G.d == 0 && G.Ts == 0.25)\n");
+    holds("[a,b,c,d,Ts] = ssdata(ss(1,2,3,4,'Ts',0.5));\nassert(isequal([a b c d Ts],[1 2 3 4 0.5]))\n");
+    holds("G = ss(-1,1,1,0);\nG.A = -3;\nset(G,'B',5,'Ts',0.1);\nassert(G.A == -3 && G.B == 5 && G.Ts == 0.1 && get(G,'c') == 1)\n");
+    // The number of states can change when all the matrices are given together.
+    holds("G = set(ss(-1,1,1,0),'A',-eye(2),'B',[1;1],'C',[1 1]);\nassert(order(G) == 2)\n");
+    holds("G = ss(ones(2,3));\nassert(isstatic(G) && isequal(size(G),[2 3]) && isequal(size(G.A),[0 0]) && isequal(size(G.B),[0 3]) && isequal(size(G.C),[2 0]))\n");
+    holds("G = ss(-1,1,1,0);\nassert(isproper(G) && issiso(G) && isreal(G) && isfinite(G) && isct(G) && ~isdt(G) && ~isstatic(G) && ~isempty(G) && isempty(ss()))\nassert(~isreal(ss(1i,1,1,0)) && ~isfinite(ss(Inf,1,1,0)))\n");
+    assert_eq!(shown("size(ss(-eye(5),ones(5,1),ones(2,5),0))"), ["State-space model with 2 outputs, 1 inputs, and 5 states.\n"]);
+}
+
+#[test]
+fn ss_from_tf_reference_examples() {
+    // The realizations that the reference pages of c2d and the guide on time delays print.
+    holds("G = ss(tf([1,2],[1,4,2]));\nassert(isequal(G.A,[-4 -2;1 0]) && isequal(G.B,[2;0]) && isequal(G.C,[0.5 1]) && G.D == 0)\n");
+    holds("G = ss(tf(2,[1 -0.95],0.1));\nassert(G.A == 0.95 && G.B == 2 && G.C == 1 && G.D == 0 && G.Ts == 0.1)\n");
+    // Five states for two outputs with different denominators.
+    holds("H = tf({[1 1];[1 0 3]},{[1 3 3 2];[1 1 1]});\nassert(order(ss(H)) == 5)\n");
+    // The guide on conversions between model types.
+    holds("[num,den] = tfdata(ss(0,1,1,0));\nassert(isequal(num,{[0 1]}) && isequal(den,{[1 0]}))\nassert(isequal(ssdata(ss(tf(ss(0,1,1,0)))),0))\n");
+}
+
+#[test]
+fn ss_conversions_keep_the_function() {
+    // Real and complex zeros and poles, repeated, at the origin, large and small.
+    for z in ["zpk([-1 -2+3i -2-3i],[-1+1i -1-1i -4 -5],3)", "zpk([-1 -2],[1i -1i],-2)", "zpk([1+1i 1-1i],[-3 -3 0],5)", "zpk([],[-1e5 -2e5 -1e5+3e5i -1e5-3e5i],1e18)", "zpk(-1,[-0.5+2i -0.5-2i],7)", "zpk([2i -2i -4 -5],[-1 -2 -6+1i -6-1i],1)", "zpk([1 2i],[3i -1+1i],2-1i)"] {
+        holds(&format!("Z = {z};\nG = ss(Z); H = ss(tf(Z)); w = max(1,max(abs(Z.P{{1}})));\nassert(order(G) == numel(Z.P{{1}}) && order(H) == order(G))\nfor x = [0.3 2i -1.5+0.7i 4-1i]*w\n  v = evalfr(Z,x);\n  for r = [evalfr(G,x) evalfr(H,x) evalfr(zpk(G),x) evalfr(tf(G),x)]\n    assert(abs(r-v) <= 1e-11*abs(v))\n  end\nend\n"));
+    }
+    // The poles of a chain are those that were given.
+    holds("p = [-1+1i;-1-1i;-4;-5;-5;-5];\nassert(norm(esort(pole(ss(zpk(-1,p,2))))-esort(p)) < 1e-14)\n");
+    // Several channels.
+    holds(&format!("{STATES}same(G,A,B,C,D,1e-14)\nsame(zpk(G),A,B,C,D,1e-11)\nsame(tf(G),A,B,C,D,1e-11)\nsame(ss(zpk(G)),A,B,C,D,1e-10)\nsame(ss(tf(G)),A,B,C,D,1e-10)\n{SAME_VALUES}"));
+}
+
+#[test]
+fn ss_zeros_with_little_or_no_feedthrough() {
+    holds("[z,k] = zero(ss(tf([2 -4],[1 5 6 7])));\nassert(abs(z-2) < 1e-13 && abs(k-2) < 1e-13)\n");
+    // By hand: 1/(s+1) + d is zero at -1-1/d.
+    holds("[z,k] = zero(ss(-1,1,1,1e-9));\nassert(abs(z+1+1e9) < 1e-3 && k == 1e-9)\n");
+    // One zero is very far away, and the others keep their digits.
+    holds("G = zpk([-1 -2 -3],[-4 -5 -6 -7],1); g = ss(G); g.D = 1e-9;\nz = zero(g);\nassert(numel(z) == 4 && norm(sort(z(abs(z) < 10))-[-3;-2;-1]) < 1e-6 && abs(max(abs(z))-1e9) < 100)\n");
+    // A channel that is zero has no zeros or poles.
+    holds("Z = zpk(ss(-1,[1 0],1,0));\nassert(isequal(Z.K,[1 0]) && isempty(Z.P{2}) && isequal(Z.P{1},-1))\n[z,k] = zero(ss(-1,0,1,0));\nassert(isempty(z) && k == 0)\n");
+    // States that a channel does not see are not poles of it.
+    holds("H = tf(ss(tf({1 1},{[1 1] [1 2]})));\nassert(isequal(H.den,{[1 1] [1 2]}) && isequal(H.num,{[0 1] [0 1]}))\n");
+}
+
+#[test]
+fn ss_shares_states_between_channels() {
+    // The same poles along a column, along a row, or in one channel only.
+    for (den, states) in [("{[1 3 2];[1 3 2]}", 2), ("{[1 3 2] [1 3 2]}", 2), ("{[1 3 2] [1 4]}", 3), ("{[1 3 2] [1 3 2];[1 4] [1 4]}", 3), ("{[1 3 2] [1 4];[1 3 2] [1 4]}", 3)] {
+        holds(&format!("den = {den}; num = cell(size(den));\nfor k = 1:numel(den), num{{k}} = [k 1]; end\nG = tf(num,den);\nfor g = {{ss(G), ss(zpk(G))}}\n  assert(order(g{{1}}) == {states})\n  for x = [0.3 2i 4-1i]\n    assert(norm(evalfr(g{{1}},x)-evalfr(G,x)) < 1e-13)\n  end\nend\n"));
+    }
+    holds("assert(order(ss(tf({0 1},{[1 1] 1}))) == 0)\n");
+}
+
+#[test]
+fn ss_analysis() {
+    holds("G = ss([0 1;-5 -2],[0;3],[1 0],0);\nassert(norm(pole(G)-[-1+2i;-1-2i]) < 1e-14 && abs(dcgain(G)-0.6) < 1e-15 && isstable(G))\n[wn,zeta] = damp(G);\nassert(norm(wn-sqrt(5)) < 1e-14 && norm(zeta-1/sqrt(5)) < 1e-14)\n");
+    // At a pole: infinite, unless a zero cancels it or the channel does not have it.
+    holds("assert(dcgain(ss(0,1,1,0)) == Inf && dcgain(ss(0,-1,1,0)) == -Inf && evalfr(ss(2,1,1,0),2) == Inf)\nassert(abs(dcgain(ss(tf([1 0],[1 1 0])))-1) < 1e-14)\nassert(isequal(dcgain(ss(tf({1 1},{[1 0] [1 2]}))),[Inf 0.5]))\n");
+    holds("G = ss(0.5,1,1,0,0.1);\nassert(dcgain(G) == 2 && isstable(G) && ~isstable(ss(1.5,1,1,0,0.1)) && evalfr(G,Inf) == 0)\n");
+    holds("assert(isequal(evalfr(ss([1 2;3 4]),5),[1 2;3 4]))\n");
+}
+
+#[test]
+fn ss2ss_changes_the_states() {
+    holds("T = [1 -2;3 5]; A = [0 1;-5 -2]; B = [0;3]; C = [1 0];\nG = ss2ss(ss(A,B,C,7,0.1),T);\nassert(norm(G.A-T*A/T) < 1e-14 && isequal(G.B,T*B) && norm(G.C-C/T) < 1e-15 && G.D == 7 && G.Ts == 0.1)\n");
+    // Complex matrices, as in the reference page.
+    holds("rng(0); A = randn(5)+1i*randn(5); B = randn(5,3); C = randn(2,5)+1i*randn(2,5);\nG = ss2ss(ss(A,B,C,0,.1),randn(5)+1i*randn(5));\nsame(G,A,B,C,0,1e-11)\nsame(zpk(G),A,B,C,0,1e-10)\nfunction same(H,A,B,C,D,tol)\n  for x = [0.3 2i 4-1i]\n    v = C*((x*eye(5)-A)\\B)+D;\n    assert(norm(evalfr(H,x)-v) <= tol*norm(v))\n  end\nend\n");
+}
+
+#[test]
+fn ctrb_and_obsv_of_ss() {
+    holds("A = [1 1; 4 -2]; B = [1 -1; 1 -1]; C = [-1 1; 1 -1];\nG = ss(A,B,C,0);\nassert(isequal(ctrb(G),ctrb(A,B)) && isequal(obsv(G),obsv(A,C)))\n");
+}
+
+#[test]
+fn ss_refuses_wrong_input() {
+    for (src, part) in [
+        ("ss(1,2)", "must all be given"),
+        ("ss([1 2],1,1,0)", "must be square"),
+        ("ss(eye(2),1,[1 1],0)", "A and B matrices"),
+        ("ss(eye(2),[1;1],1,0)", "A and C matrices"),
+        ("ss(1,1,1,[1 2])", "B and D matrices"),
+        ("ss(1,1,1,[1;2])", "C and D matrices"),
+        ("ss('a',1,1,0)", "numeric matri"),
+        ("ss({1})", "numeric matrix or a model"),
+        ("ss(1,1,1,0,-2)", "sample time"),
+        ("ss(1,1,1,0,'Variable','s')", "not supported yet"),
+        ("ss(1,1,1,0,'StateName','x')", "not supported yet"),
+        ("ss(tf(1,[1 1]),'min')", "not supported yet"),
+        ("ss(tf([1 0],1))", "not supported yet"),
+        ("ss(zpk([1 2],3,1))", "not supported yet"),
+        ("G.foo", "class 'ss'"),
+        ("G.Variable", "class 'ss'"),
+        ("G.E", "not supported yet"),
+        ("G.A = [1 2]", "must be square"),
+        ("ss2ss(G,0)", "invertible"),
+        ("ss2ss(G,[1 2])", "square matrix"),
+        ("ss2ss(tf(1,[1 1]),1)", "state-space model"),
+        ("ctrb(tf(1,[1 1]))", "state-space model"),
+        ("ssdata(G,'cell')", "not supported yet"),
+        ("pole(ss(NaN,1,1,0))", "NaN or Inf"),
+        ("G+1", "not supported yet"),
+        ("tf(1,[1 1])*G", "not supported yet"),
+        ("feedback(G,1)", "not supported yet"),
+        ("step(G)", "not supported yet"),
+        ("bode(tf(1,[1 1]),G)", "not supported yet"),
+        ("margin(G)", "not supported yet"),
+    ] {
+        let out = shown(&format!("G = ss(-1,1,1,0);\n{src}"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+}
+
+#[test]
+fn ss_does_not_get_in_the_way() {
+    holds("ss = 3;\nassert(ss == 3)\n");
+    holds("assert(ss(2) == 4)\nfunction y = ss(x)\n  y = 2*x;\nend\n");
 }

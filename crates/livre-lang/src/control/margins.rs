@@ -1,7 +1,7 @@
 //! Stability margins: `margin`.
 
-use super::analysis::{is_stable, ratio_at};
-use super::class::{from_object, is_tf, is_zpk, zpk_later};
+use super::analysis::is_stable;
+use super::class::is_model;
 use super::freqresp::{crossing, loci, nyquist_frequency, sweep, Channel, Sweep};
 use super::model::Tf;
 use super::plots;
@@ -33,10 +33,9 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
         return rt("Too many output arguments.");
     }
     let found = match a {
-        [Value::Object(o), ..] if is_zpk(o) => return zpk_later("margin"),
-        [Value::Object(o), rest @ ..] if is_tf(o) => {
-            let model = from_object(o)?;
-            if !model.is_siso() {
+        [Value::Object(o), rest @ ..] if is_model(o) => {
+            let entry = Entry::new(o)?;
+            if !entry.model.is_siso() {
                 return rt("margin needs a model with one input and one output.");
             }
             let sweep = match rest {
@@ -44,14 +43,14 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
                 [w] if nargout == 0 => sweep(w)?,
                 _ => return rt("Too many input arguments."),
             };
-            let found = of_model(&model)?;
-            if !closed_loop_is_stable(&model)? {
+            let found = of_model(&entry)?;
+            if !closed_loop_is_stable(&entry.model)? {
                 warn(it, "The closed-loop system is unstable.");
             }
             if nargout == 0 {
-                let entry = Entry { model, style: None };
-                let loci = loci(&[&entry.model], &sweep)?;
-                plots::bode(it, std::slice::from_ref(&entry), &loci, Some(&found))?;
+                let entries = [entry];
+                let loci = loci(&entries, &sweep)?;
+                plots::bode(it, &entries, &loci, Some(&found))?;
                 return Ok(Some(Vec::new()));
             }
             found
@@ -62,7 +61,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             }
             of_data(&mag.data, &phase.data, &w.data)
         }
-        _ => return rt("margin needs a tf model, or the magnitude, the phase and the frequencies of a response."),
+        _ => return rt("margin needs a tf or zpk model, or the magnitude, the phase and the frequencies of a response."),
     };
     Ok(Some([found.gm, found.pm, found.wcg, found.wcp].map(Value::num).to_vec()))
 }
@@ -88,14 +87,14 @@ fn phase_margin(phase: f64) -> f64 {
     phase.rem_euclid(360.0) - 180.0
 }
 
-fn of_model(m: &Tf) -> R<Margins> {
-    let c = Channel::new(m, 0)?;
+fn of_model(e: &Entry) -> R<Margins> {
+    let c = Channel::new(e, 0)?;
     let w = c.wide_grid(1.0);
     let h: Vec<C> = w.iter().map(|&w| c.at(w)).collect();
     let (mut gains, mut phases) = (Vec::new(), Vec::new());
     // The ends of the range: w = 0, and the Nyquist frequency or infinity.
-    let end = nyquist_frequency(m.ts);
-    let last = if end.is_finite() { c.at(end) } else { ratio_at(&m.num[0], &m.den[0], C::new(f64::INFINITY, 0.0)) };
+    let end = nyquist_frequency(e.model.ts);
+    let last = if end.is_finite() { c.at(end) } else { c.value(C::new(f64::INFINITY, 0.0)) };
     for (h, w) in [(c.at(0.0), 0.0), (last, end)] {
         if h.im == 0.0 && h.re < 0.0 && h.re.is_finite() {
             gains.push((-1.0 / h.re, w));

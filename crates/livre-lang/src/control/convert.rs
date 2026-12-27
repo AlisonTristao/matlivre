@@ -1,11 +1,39 @@
-//! Conversions between transfer functions and zero-pole-gain models.
+//! Conversions between the classes. Those of state-space models are in `statespace`.
 
-use super::model::{leading, real_factors, Poly, Tf, Zpk, ONE, ZERO};
+use super::model::{leading, real_factors, Model, Poly, Ss, Tf, Zpk, ONE, ZERO};
+use super::statespace;
 use crate::cplx::C;
 use crate::error::LangError;
 use crate::signal::poly::{poly_of, roots_matlab};
 
 type R<T> = Result<T, LangError>;
+
+/// Any model as a transfer function.
+pub(crate) fn tf_of(m: Model) -> R<Tf> {
+    match m {
+        Model::Tf(m) => Ok(m),
+        Model::Zpk(m) => to_tf(&m),
+        Model::Ss(m) => to_tf(&statespace::to_zpk(&m)?),
+    }
+}
+
+/// Any model as zeros, poles and gains.
+pub(crate) fn zpk_of(m: Model) -> R<Zpk> {
+    match m {
+        Model::Tf(m) => to_zpk(&m),
+        Model::Zpk(m) => Ok(m),
+        Model::Ss(m) => statespace::to_zpk(&m),
+    }
+}
+
+/// Any model in state space.
+pub(crate) fn ss_of(m: Model) -> R<Ss> {
+    match m {
+        Model::Tf(m) => statespace::from_tf(&m),
+        Model::Zpk(m) => statespace::from_zpk(&m),
+        Model::Ss(m) => Ok(m),
+    }
+}
 
 /// The coefficients of a zero-pole-gain model.
 pub(crate) fn to_tf(m: &Zpk) -> R<Tf> {
@@ -20,7 +48,7 @@ pub(crate) fn to_tf(m: &Zpk) -> R<Tf> {
 }
 
 /// The coefficients of gain (x - r1)(x - r2)..., after as many zeros as `len` needs.
-fn expand(roots: &[C], gain: C, len: usize) -> Poly {
+pub(crate) fn expand(roots: &[C], gain: C, len: usize) -> Poly {
     let mut out = vec![ZERO; len - roots.len() - 1];
     let Some(f) = real_factors(roots) else {
         out.extend(poly_of(roots).into_iter().map(|c| c.mul(gain)));

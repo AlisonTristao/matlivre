@@ -1,5 +1,5 @@
 //! Control System Toolbox. Each area has its own module. Functions are in a `NAMES` list with a
-//! `call` dispatcher, and `call` here routes a name to its module. Methods of the `tf` class are in
+//! `call` dispatcher, and `call` here routes a name to its module. Methods of the model classes are in
 //! a `METHODS` list with a `method` dispatcher, which `class::call` runs. `model`, `display` and
 //! `plots` only serve the others.
 //!
@@ -17,7 +17,9 @@ pub mod margins;
 pub mod model;
 pub mod plots;
 pub mod realization;
+pub mod statespace;
 pub mod timeresp;
+pub mod zpk_interconnect;
 
 use crate::builtins::Ret;
 use crate::interp::Interpreter;

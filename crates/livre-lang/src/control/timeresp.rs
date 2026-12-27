@@ -4,11 +4,13 @@
 //! exponential gives the transition over a time step, which is then applied sample after sample.
 //! A discrete-time channel is run as its difference equation.
 
-use super::analysis::{continuous, dc_gain, is_stable, poles};
-use super::class::{from_object, is_tf, is_zpk, zpk_later};
-use super::model::{is_zero, period, Tf};
+use super::analysis::{continuous, dc_gain, factored_dc_gain, is_stable, poles, zpk_poles};
+use super::class::{is_model, model_from};
+use super::convert::to_tf;
+use super::model::{is_zero, period, Model, Tf, Zpk};
 use super::plots;
 use crate::builtins::{one, Ret};
+use crate::class::Object;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
@@ -27,7 +29,32 @@ const MOST_SAMPLES: f64 = 10_000.0;
 /// One system to simulate, with the line style it is drawn with.
 pub(crate) struct Entry {
     pub model: Tf,
+    /// The factors of `model` when they are known, because it was given as a zpk.
+    pub factors: Option<Zpk>,
     pub style: Option<Value>,
+}
+
+impl Entry {
+    /// The model in an object for which `is_model` holds.
+    pub fn new(o: &Object) -> R<Entry> {
+        Ok(match model_from(o)? {
+            Model::Tf(model) => Entry { model, factors: None, style: None },
+            Model::Zpk(m) => Entry { model: to_tf(&m)?, factors: Some(m), style: None },
+            Model::Ss(_) => return rt("The responses of ss models are not supported yet."),
+        })
+    }
+
+    pub fn poles(&self) -> R<Vec<C>> {
+        self.factors.as_ref().map_or_else(|| poles(&self.model), |m| Ok(zpk_poles(m)))
+    }
+
+    /// The gain of channel `k` for a constant input.
+    pub fn dc_gain(&self, k: usize) -> C {
+        match &self.factors {
+            Some(m) => factored_dc_gain(&m.z[k], &m.p[k], m.k[k], m.ts),
+            None => dc_gain(&self.model.num[k], &self.model.den[k], self.model.ts),
+        }
+    }
 }
 
 /// The samples of a response: `y[i + j * ny]` is output i for input j.
@@ -59,7 +86,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     };
     // The poles choose the times and tell a plot which responses settle.
     let needed = nargout == 0 || !matches!(span, Span::Samples(..));
-    let poles = entries.iter().map(|e| if needed { poles(&e.model) } else { Ok(Vec::new()) }).collect::<R<Vec<_>>>()?;
+    let poles = entries.iter().map(|e| if needed { e.poles() } else { Ok(Vec::new()) }).collect::<R<Vec<_>>>()?;
     // Every system of a plot runs to the same final time.
     let span = match span {
         Span::Auto => Span::To(0.0, entries.iter().zip(&poles).map(|(e, p)| horizon(p, e.model.ts, 0.005)).fold(0.0, f64::max)),
@@ -86,14 +113,14 @@ pub(crate) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
     let mut at = 0;
     while let Some(v) = a.get(at) {
         match v {
-            Value::Object(o) if is_tf(o) => entries.push(Entry { model: from_object(o)?, style: None }),
+            Value::Object(o) if is_model(o) => entries.push(Entry::new(o)?),
             v if v.is_text() && entries.last().is_some_and(|e| e.style.is_none()) => entries.last_mut().unwrap().style = Some(v.clone()),
             _ => break,
         }
         at += 1;
     }
     let Some(first) = entries.first() else {
-        return rt("The first argument must be a tf model.");
+        return rt("The first argument must be a tf or zpk model.");
     };
     if entries.iter().any(|e| (e.model.ny, e.model.nu) != (first.model.ny, first.model.nu)) {
         return rt("The models must have the same numbers of outputs and inputs.");
@@ -447,11 +474,11 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
     let mut table = Vec::new();
     let (ny, nu);
     match data {
-        [Value::Object(o)] if is_zpk(o) => return zpk_later("stepinfo"),
-        [Value::Object(o)] if is_tf(o) => {
-            let m = from_object(o)?;
+        [Value::Object(o)] if is_model(o) => {
+            let e = Entry::new(o)?;
+            let m = &e.model;
             (ny, nu) = (m.ny, m.nu);
-            let p = poles(&m)?;
+            let p = e.poles()?;
             if is_stable(&p, m.ts) {
                 // Far enough for the smallest error that is asked about.
                 let last = horizon(&p, m.ts, limits.settling.clamp(1e-10, 0.02) / 100.0);
@@ -462,9 +489,9 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
                 } else {
                     Span::To(0.0, last)
                 };
-                let r = respond(it, Input::Step, &m, &p, &span)?;
+                let r = respond(it, Input::Step, m, &p, &span)?;
                 for (k, y) in r.y.iter().enumerate() {
-                    let last = dc_gain(&m.num[k], &m.den[k], m.ts).re;
+                    let last = e.dc_gain(k).re;
                     table.push(characteristics(&r.t, y, 0.0, last, &limits, m.ts == 0.0));
                 }
             } else {
@@ -493,7 +520,7 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
                 table.push(characteristics(&t, y, level(1, k)?.unwrap_or(0.0), last, &limits, true));
             }
         }
-        _ => return rt("stepinfo needs a tf model, or a response and its time vector."),
+        _ => return rt("stepinfo needs a tf or zpk model, or a response and its time vector."),
     }
     let mut s = StructArray::empty_with(FIELDS.iter().map(|f| f.to_string()).collect());
     s.dims = vec![ny, nu];

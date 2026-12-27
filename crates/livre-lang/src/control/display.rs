@@ -1,11 +1,15 @@
 //! The text of a model: the fraction of each channel, in coefficients (`tf`) or in factors
-//! (`zpk`), the sample time and the kind of model.
+//! (`zpk`), or the matrices (`ss`), then the sample time and the kind of model.
 
 use super::class::{is_model, model_from};
-use super::model::{is_zero, real_factors, Model, Variable, ONE};
+use super::model::{is_zero, real_factors, Model, Ss, Variable, ONE};
 use crate::class::Object;
 use crate::cplx::C;
 use crate::display::fmt_g;
+use crate::value::Matrix;
+
+/// The columns of the Command Window that the matrices of an `ss` may take.
+const LINE_WIDTH: usize = 80;
 
 /// `name = ...` for a model, in the Live Editor style or, with `command_window`, as `matlab -batch`
 /// prints it. `None` for other objects.
@@ -23,12 +27,16 @@ pub(crate) fn body(m: &Model) -> String {
     let kind = match m {
         Model::Tf(_) => "transfer function",
         Model::Zpk(_) => "zero/pole/gain model",
+        Model::Ss(_) => "state-space model",
     };
     if ny * nu == 0 {
         return format!("Empty {kind}.");
     }
     let mut out: Vec<String> = Vec::new();
-    for j in 0..nu {
+    if let Model::Ss(m) = m {
+        matrices(m, &mut out);
+    }
+    for j in 0..if matches!(m, Model::Ss(_)) { 0 } else { nu } {
         if ny * nu > 1 {
             let from = if nu > 1 { format!("input {}", j + 1) } else { "input".into() };
             out.push(format!("  From {from} to {}", if ny > 1 { "output..." } else { "output:" }));
@@ -41,6 +49,7 @@ pub(crate) fn body(m: &Model) -> String {
                     let (n, d) = factored(&m.z[k], &m.p[k], m.k[k], m.variable);
                     fraction(n, d)
                 }
+                Model::Ss(_) => unreachable!("written above"),
             };
             // The number of the output goes next to the fraction bar.
             let label = if ny > 1 { format!("   {}:  ", i + 1) } else { "  ".into() };
@@ -63,6 +72,41 @@ pub(crate) fn body(m: &Model) -> String {
         (false, false) => format!("Discrete-time {kind}."),
     });
     out.join("\n")
+}
+
+/// The matrices, with a name for each state, input and output; only D when there are no states.
+fn matrices(m: &Ss, out: &mut Vec<String>) {
+    let all = [("A", &m.a, 'x', 'x'), ("B", &m.b, 'x', 'u'), ("C", &m.c, 'y', 'x'), ("D", &m.d, 'y', 'u')];
+    for (name, m, row, col) in &all[if m.order() == 0 { 3 } else { 0 }..] {
+        out.push(format!("  {name} = "));
+        named_matrix(m, *row, *col, out);
+    }
+}
+
+/// The rows of a matrix with names (`x1`, `x2`...) for its rows and columns. All columns have the
+/// width of the widest, and those that do not fit in a line follow below.
+fn named_matrix(m: &Matrix, row: char, col: char, out: &mut Vec<String>) {
+    let (rows, cols) = (m.rows(), m.cols());
+    let cells: Vec<String> = (0..rows * cols).map(|k| {
+        let (negative, size) = coefficient(C::new(m.data[k], m.im_at(k)), 4);
+        if negative { format!("-{size}") } else { size }
+    }).collect();
+    let labels = |letter: char, n: usize| (1..=n).map(|i| format!("{letter}{i}")).collect::<Vec<_>>();
+    let (names, heads) = (labels(row, rows), labels(col, cols));
+    let width = cells.iter().chain(&heads).map(|t| t.len()).max().unwrap_or(0);
+    let margin = names.iter().map(|t| t.len()).max().unwrap_or(0);
+    let fit = ((LINE_WIDTH - 3 - margin) / (width + 2)).max(1);
+    let line = |name: &str, cells: &mut dyn Iterator<Item = &String>| {
+        cells.fold(format!("   {name:margin$}"), |line, t| line + &format!("  {t:>width$}"))
+    };
+    for first in (0..cols).step_by(fit) {
+        let last = (first + fit).min(cols);
+        out.push(line("", &mut heads[first..last].iter()));
+        for (i, name) in names.iter().enumerate() {
+            out.push(line(name, &mut (first..last).map(|j| &cells[i + j * rows])));
+        }
+        out.push(" ".into());
+    }
 }
 
 /// Numerator, bar and denominator, centered; only the numerator when the denominator is 1.

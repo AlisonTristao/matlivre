@@ -1,0 +1,696 @@
+//! State-space models (`ss`): the methods `ssdata` and `ss2ss`, their poles, zeros and values, and
+//! the conversions to and from the other classes.
+//!
+//! A transfer function becomes a companion form, straight from its coefficients, and a zpk a
+//! chain of sections of one or two poles, straight from its factors. In the other direction the
+//! poles are the eigenvalues of A, and the zeros of a channel those of a smaller matrix, so no
+//! polynomial is formed either.
+
+use super::analysis::{factored_at, factored_dc_gain};
+use super::class::{matrix_of, ss_value};
+use super::convert::{expand, ss_of};
+use super::model::{is_zero, real_factors, Model, Poly, Ss, Tf, Variable, Zpk, ONE, ZERO};
+use crate::builtins_matfun::{eig_pencil, eig_values};
+use crate::cplx::C;
+use crate::error::{rt, LangError};
+use crate::ops::{matmul_any, solve_any, take_warnings};
+use crate::signal::lapack_eig;
+use crate::value::*;
+
+type R<T> = Result<T, LangError>;
+
+/// The methods implemented here.
+pub(crate) const METHODS: &[&str] = &["ssdata", "ss2ss"];
+
+pub(crate) fn method(which: &str, m: Model, rest: &[Value]) -> R<Vec<Value>> {
+    match (which, m, rest) {
+        ("ssdata", m, []) => {
+            let Ss { a, b, c, d, ts } = ss_of(m)?;
+            Ok([a, b, c, d].into_iter().map(Value::Num).chain([Value::num(ts)]).collect())
+        }
+        ("ssdata", ..) => rt("The options of ssdata are not supported yet."),
+        (_, Model::Ss(m), [Value::Num(t)]) => Ok(vec![ss_value(&transformed(&m, t)?)]),
+        (_, Model::Ss(_), _) => rt("ss2ss needs a model and the matrix of the state transformation."),
+        _ => rt("ss2ss needs a state-space model."),
+    }
+}
+
+/// The same model in the states T x.
+fn transformed(m: &Ss, t: &Matrix) -> R<Ss> {
+    let n = m.order();
+    if !t.is_2d() || t.kind == Kind::Char || (t.rows(), t.cols()) != (n, n) {
+        return rt("The state transformation must be a square matrix with as many rows as the model has states.");
+    }
+    // T A and C are divided by T together, with one factorization.
+    let (ta, ny) = (matmul_any(t, &m.a)?, m.c.rows());
+    let stacked = built(n, n + ny, |j, i| if i < n { at(&ta, i, j) } else { at(&m.c, i - n, j) });
+    let x = solve_any(&t.transpose(), &stacked)?;
+    if !take_warnings().is_empty() || !is_finite(&x) {
+        return rt("The state transformation must be an invertible matrix.");
+    }
+    Ok(Ss { a: built(n, n, |i, j| at(&x, j, i)), b: matmul_any(t, &m.b)?, c: built(ny, n, |i, j| at(&x, j, n + i)), d: m.d.clone(), ts: m.ts })
+}
+
+fn at(m: &Matrix, i: usize, j: usize) -> C {
+    let k = i + j * m.rows();
+    C::new(m.data[k], m.im_at(k))
+}
+
+/// The matrix with these entries, by columns.
+fn full(rows: usize, cols: usize, v: &[C]) -> Matrix {
+    match matrix_of(rows, cols, v) {
+        Value::Num(m) => m,
+        _ => unreachable!("a matrix is numeric"),
+    }
+}
+
+fn built(rows: usize, cols: usize, entry: impl Fn(usize, usize) -> C) -> Matrix {
+    let v: Vec<C> = (0..rows * cols).map(|k| entry(k % rows, k / rows)).collect();
+    full(rows, cols, &v)
+}
+
+pub(crate) fn is_finite(m: &Matrix) -> bool {
+    m.data.iter().chain(m.im.iter().flatten()).all(|v| v.is_finite())
+}
+
+// ---- poles and values ----------------------------------------------------------------------
+
+/// The eigenvalues of a square matrix, those of a real one in the order MATLAB gives them.
+fn eigenvalues(a: &Matrix) -> R<Vec<C>> {
+    if !is_finite(a) {
+        return rt("The matrices of the model must not contain NaN or Inf.");
+    }
+    if a.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !a.is_complex() {
+        if let Some(e) = lapack_eig::eigenvalues(a.rows(), &a.data) {
+            return Ok(e.into_iter().map(|(re, im)| C::new(re, im)).collect());
+        }
+    }
+    let Value::Num(e) = eig_values(a)? else { unreachable!("eigenvalues are numeric") };
+    Ok((0..e.numel()).map(|k| C::new(e.data[k], e.im_at(k))).collect())
+}
+
+pub(crate) fn poles(m: &Ss) -> R<Vec<C>> {
+    eigenvalues(&m.a)
+}
+
+/// C (x I - A)^-1 B + D at a point, which may be infinite.
+pub(crate) fn value_at(m: &Ss, x: C) -> R<Matrix> {
+    match resolvent(m, x)? {
+        Some(v) => Ok(v),
+        // A pole of some channel, but perhaps not of all of them.
+        None => per_channel(m, x, factored_at),
+    }
+}
+
+/// The value at s = 0 or z = 1, without the zeros and poles of a channel that cancel there.
+pub(crate) fn dc_gain(m: &Ss) -> R<Matrix> {
+    let x = if m.ts == 0.0 { ZERO } else { ONE };
+    match resolvent(m, x)? {
+        Some(v) => Ok(v),
+        None => per_channel(m, x, |z, p, k, _| factored_dc_gain(z, p, k, m.ts)),
+    }
+}
+
+/// The value at `x`, or `None` when it is a pole.
+fn resolvent(m: &Ss, x: C) -> R<Option<Matrix>> {
+    let n = m.order();
+    if n == 0 || !x.abs().is_finite() {
+        return Ok(Some(m.d.clone()));
+    }
+    let mut shifted = Matrix::complex(vec![n, n], m.a.data.iter().map(|v| -v).collect(), (0..n * n).map(|k| -m.a.im_at(k)).collect());
+    for i in 0..n {
+        shifted.data[i * (n + 1)] += x.re;
+    }
+    if x.im != 0.0 {
+        let im = shifted.im.get_or_insert_with(|| vec![0.0; n * n]);
+        (0..n).for_each(|i| im[i * (n + 1)] += x.im);
+    }
+    let states = solve_any(&shifted, &m.b)?;
+    if !take_warnings().is_empty() || !is_finite(&states) {
+        return Ok(None);
+    }
+    let v = matmul_any(&m.c, &states)?;
+    let (ny, nu) = (m.d.rows(), m.d.cols());
+    Ok(Some(built(ny, nu, |i, j| at(&v, i, j).add(at(&m.d, i, j)))))
+}
+
+/// The value of every channel from its factors, where `x` is a pole. The zeros and poles that are
+/// `x` to rounding are taken as equal to it.
+fn per_channel(m: &Ss, x: C, value: impl Fn(&[C], &[C], C, C) -> C) -> R<Matrix> {
+    let f = to_zpk(m)?;
+    let near = m.order() as f64 * f64::EPSILON * m.a.data.iter().chain(m.a.im.iter().flatten()).fold(x.abs(), |s, v| s.max(v.abs()));
+    let snapped = |roots: &[C]| roots.iter().map(|r| if r.sub(x).abs() <= near { x } else { *r }).collect::<Vec<_>>();
+    let v: Vec<C> = f.k.iter().enumerate().map(|(k, gain)| if is_zero(gain) { ZERO } else { value(&snapped(&f.z[k]), &snapped(&f.p[k]), *gain, x) }).collect();
+    Ok(full(f.ny, f.nu, &v))
+}
+
+// ---- to zeros, poles and gains -------------------------------------------------------------
+
+/// The real or the complex numbers, so that a real model needs no complex arithmetic.
+trait Num: Copy + PartialEq {
+    const ZERO: Self;
+    const ONE: Self;
+    fn add(self, o: Self) -> Self;
+    fn sub(self, o: Self) -> Self;
+    fn mul(self, o: Self) -> Self;
+    fn div(self, o: Self) -> Self;
+    fn conj(self) -> Self;
+    fn abs(self) -> f64;
+    fn times(self, f: f64) -> Self;
+    fn complex(self) -> C;
+    fn entries(m: &Matrix) -> Vec<Self>;
+    fn matrix(rows: usize, cols: usize, v: Vec<Self>) -> Matrix;
+}
+
+impl Num for f64 {
+    const ZERO: f64 = 0.0;
+    const ONE: f64 = 1.0;
+    fn add(self, o: f64) -> f64 {
+        self + o
+    }
+    fn sub(self, o: f64) -> f64 {
+        self - o
+    }
+    fn mul(self, o: f64) -> f64 {
+        self * o
+    }
+    fn div(self, o: f64) -> f64 {
+        self / o
+    }
+    fn conj(self) -> f64 {
+        self
+    }
+    fn abs(self) -> f64 {
+        f64::abs(self)
+    }
+    fn times(self, f: f64) -> f64 {
+        self * f
+    }
+    fn complex(self) -> C {
+        C::new(self, 0.0)
+    }
+    fn entries(m: &Matrix) -> Vec<f64> {
+        m.data.clone()
+    }
+    fn matrix(rows: usize, cols: usize, v: Vec<f64>) -> Matrix {
+        Matrix::new(rows, cols, v)
+    }
+}
+
+impl Num for C {
+    const ZERO: C = ZERO;
+    const ONE: C = ONE;
+    fn add(self, o: C) -> C {
+        C::add(self, o)
+    }
+    fn sub(self, o: C) -> C {
+        C::sub(self, o)
+    }
+    fn mul(self, o: C) -> C {
+        C::mul(self, o)
+    }
+    fn div(self, o: C) -> C {
+        C::div(self, o)
+    }
+    fn conj(self) -> C {
+        C::conj(self)
+    }
+    fn abs(self) -> f64 {
+        C::abs(self)
+    }
+    fn times(self, f: f64) -> C {
+        C::new(self.re * f, self.im * f)
+    }
+    fn complex(self) -> C {
+        self
+    }
+    fn entries(m: &Matrix) -> Vec<C> {
+        super::class::entries(m)
+    }
+    fn matrix(rows: usize, cols: usize, v: Vec<C>) -> Matrix {
+        full(rows, cols, &v)
+    }
+}
+
+/// The zeros, poles and gain of every channel.
+pub(crate) fn to_zpk(m: &Ss) -> R<Zpk> {
+    if m.is_real() { channels::<f64>(m) } else { channels::<C>(m) }
+}
+
+fn channels<T: Num>(m: &Ss) -> R<Zpk> {
+    let (n, ny, nu) = (m.order(), m.d.rows(), m.d.cols());
+    let (a, b, c, d) = (T::entries(&m.a), T::entries(&m.b), T::entries(&m.c), T::entries(&m.d));
+    let linked = |from: usize, to: usize| a[to + from * n] != T::ZERO;
+    // A channel only has the states that its input reaches and that reach its output.
+    let driven: Vec<Vec<bool>> = (0..nu).map(|j| reached((0..n).map(|s| b[s + j * n] != T::ZERO).collect(), linked)).collect();
+    let seen: Vec<Vec<bool>> = (0..ny).map(|i| reached((0..n).map(|s| c[i + s * ny] != T::ZERO).collect(), |from, to| linked(to, from))).collect();
+    let mut out = Zpk { ny, nu, z: Vec::new(), p: Vec::new(), k: Vec::new(), variable: Variable::default_for(m.ts), ts: m.ts };
+    // The poles are the costly part, so channels with the same states share them.
+    let mut known: Vec<(Vec<usize>, Vec<C>)> = Vec::new();
+    for j in 0..nu {
+        for i in 0..ny {
+            let states: Vec<usize> = (0..n).filter(|&s| driven[j][s] && seen[i][s]).collect();
+            let own: Vec<T> = states.iter().flat_map(|&q| states.iter().map(move |&p| (p, q))).map(|(p, q)| a[p + q * n]).collect();
+            let poles = match known.iter().find(|(s, _)| *s == states) {
+                Some((_, poles)) => poles.clone(),
+                None => {
+                    let poles = eigenvalues(&T::matrix(states.len(), states.len(), own.clone()))?;
+                    known.push((states.clone(), poles.clone()));
+                    poles
+                }
+            };
+            let (input, output) = (states.iter().map(|&s| b[s + j * n]).collect(), states.iter().map(|&s| c[i + s * ny]).collect());
+            let (zeros, gain) = zeros_and_gain(own, input, output, d[i + j * ny])?;
+            // A channel that is zero has no dynamics.
+            out.p.push(if is_zero(&gain) { Vec::new() } else { poles });
+            out.z.push(zeros);
+            out.k.push(gain);
+        }
+    }
+    Ok(out)
+}
+
+/// The states that can be reached from the marked ones.
+fn reached(mut marked: Vec<bool>, linked: impl Fn(usize, usize) -> bool) -> Vec<bool> {
+    let mut open: Vec<usize> = (0..marked.len()).filter(|&s| marked[s]).collect();
+    while let Some(from) = open.pop() {
+        for to in 0..marked.len() {
+            if !marked[to] && linked(from, to) {
+                marked[to] = true;
+                open.push(to);
+            }
+        }
+    }
+    marked
+}
+
+/// `[z,k]` of a model with one input and one output.
+pub(crate) fn zeros(m: &Ss) -> R<(Vec<C>, C)> {
+    fn of<T: Num>(m: &Ss) -> R<(Vec<C>, C)> {
+        zeros_and_gain(T::entries(&m.a), T::entries(&m.b), T::entries(&m.c), T::entries(&m.d)[0])
+    }
+    if m.is_real() { of::<f64>(m) } else { of::<C>(m) }
+}
+
+/// The zeros and the gain of c (x I - A)^-1 b + d.
+///
+/// While d = 0, the states that make the output zero are those of a model with one state less: in
+/// coordinates where the output is a multiple g of the last state, that state must stay zero, so
+/// its derivative is the output of the smaller model. The gain is the product of the g and of the
+/// final d (Emami-Naeini and Van Dooren, "Computation of zeros of linear multivariable systems",
+/// Automatica 18, 1982).
+fn zeros_and_gain<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>, mut d: T) -> R<(Vec<C>, C)> {
+    let ld = b.len();
+    if d == T::ZERO && (b.iter().all(|v| *v == T::ZERO) || c.iter().all(|v| *v == T::ZERO)) {
+        return Ok((Vec::new(), ZERO));
+    }
+    let (mut a, mut b, mut c) = scaled(a, b, c)?;
+    let mut n = ld;
+    let rounding = 4.0 * ld as f64 * f64::EPSILON;
+    let (size_a, size_b) = (rounding * norm(&a), rounding * norm(&b));
+    let mut gain: Option<T> = None;
+    while n > 0 && (d == T::ZERO || (gain.is_some() && d.abs() <= size_b)) {
+        if norm(&c[..n]) <= if gain.is_some() { size_a } else { 0.0 } {
+            return Ok((Vec::new(), ZERO));
+        }
+        let (v, g) = reflector(&c[..n]);
+        if let Some((v, f)) = v {
+            a.chunks_exact_mut(ld).take(n).for_each(|col| reflect(&mut col[..n], &v, f));
+            reflect(&mut b[..n], &v, f);
+            reflect_rows(&mut a, ld, n, &v, f);
+        }
+        gain = Some(gain.map_or(g, |k| k.mul(g)));
+        n -= 1;
+        c = (0..n).map(|j| a[n + j * ld]).collect();
+        d = b[n];
+    }
+    let gain = gain.map_or(d, |k| k.mul(d)).complex();
+    if is_zero(&gain) {
+        return Ok((Vec::new(), ZERO));
+    }
+    // What is left has an output that depends on the input, u = -c x / d keeps it at zero.
+    let kept: Vec<T> = (0..n).flat_map(|j| a[j * ld..j * ld + n].iter().copied()).collect();
+    b.truncate(n);
+    let closed = kept.iter().enumerate().map(|(k, v)| v.sub(b[k % n].mul(c[k / n]).div(d))).collect();
+    let all = eigenvalues(&T::matrix(n, n, closed))?;
+    let (own, added) = (norm(&kept), norm(&b) * norm(&c) / d.abs());
+    if added <= 1e3 * own {
+        return Ok((all, gain));
+    }
+    // With a small d some zeros are very large, and only those keep their digits here. The pencil
+    // gives the others.
+    let limit = (own * added).sqrt();
+    let mut zeros: Vec<C> = all.iter().copied().filter(|z| z.abs() > limit).collect();
+    let mut small = pencil_zeros(n, kept, b, c, d)?;
+    small.sort_by(|x, y| x.abs().total_cmp(&y.abs()));
+    small.truncate(n - zeros.len());
+    zeros.extend(small);
+    let whole = zeros.len() == n && (all.iter().all(|z| z.im == 0.0) || real_factors(&all).is_none() || real_factors(&zeros).is_some());
+    Ok((if whole { zeros } else { all }, gain))
+}
+
+/// The zeros as the generalized eigenvalues of the pencil [A b; c d] - x [I 0; 0 0], without the
+/// column that sees the output, so that nothing is divided by d.
+fn pencil_zeros<T: Num>(n: usize, a: Vec<T>, b: Vec<T>, c: Vec<T>, d: T) -> R<Vec<C>> {
+    let mut left = [a, b].concat();
+    let mut right = vec![T::ZERO; n * (n + 1)];
+    (0..n).for_each(|i| right[i * (n + 1)] = T::ONE);
+    if let (Some((v, f)), _) = reflector(&[c, vec![d]].concat()) {
+        reflect_rows(&mut left, n, n, &v, f);
+        reflect_rows(&mut right, n, n, &v, f);
+    }
+    left.truncate(n * n);
+    right.truncate(n * n);
+    eig_pencil(&T::matrix(n, n, left), &T::matrix(n, n, right))
+}
+
+/// The same model in states of similar sizes.
+#[allow(clippy::type_complexity)]
+fn scaled<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>) -> R<(Vec<T>, Vec<T>, Vec<T>)> {
+    let n = b.len();
+    if n == 0 {
+        return Ok((a, b, c));
+    }
+    // Scaling the last row and column too changes b and c, but not the product of their sizes.
+    let mut whole = Vec::with_capacity((n + 1) * (n + 1));
+    for (col, last) in a.chunks_exact(n).zip(c).chain([(b.as_slice(), T::ZERO)]) {
+        whole.extend_from_slice(col);
+        whole.push(last);
+    }
+    if whole.iter().any(|v| !v.abs().is_finite()) {
+        return rt("The matrices of the model must not contain NaN or Inf.");
+    }
+    balance(&mut whole, n + 1);
+    let cols = || whole.chunks_exact(n + 1);
+    let a = cols().take(n).flat_map(|col| col[..n].iter().copied()).collect();
+    Ok((a, whole[n * (n + 1)..][..n].to_vec(), cols().take(n).map(|col| col[n]).collect()))
+}
+
+/// Replaces a matrix by T\A*T, where T is a diagonal matrix of powers of two that gives each row
+/// about the size of the column of the same number (Parlett and Reinsch, "Balancing a matrix for
+/// calculation of eigenvalues and eigenvectors", Numerische Mathematik 13, 1969). Gives the
+/// diagonal of T.
+fn balance<T: Num>(a: &mut [T], n: usize) -> Vec<f64> {
+    let largest = a.iter().fold(0.0, |s: f64, v| s.max(v.abs()));
+    let mut scale = vec![1.0; n];
+    if largest == 0.0 {
+        return scale;
+    }
+    // Only the squares of the relative sizes matter until the end.
+    let mut sizes: Vec<f64> = a.iter().map(|v| (v.abs() / largest).powi(2)).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            let col: f64 = sizes[i * n..(i + 1) * n].iter().sum();
+            let row: f64 = sizes[i..].iter().step_by(n).sum();
+            let diagonal = sizes[i * (n + 1)];
+            if col == diagonal || row == diagonal {
+                continue;
+            }
+            let (mut c, mut r, mut f) = (col, row, 1.0);
+            while c < r / 4.0 {
+                (c, r, f) = (c * 4.0, r / 4.0, f * 2.0);
+            }
+            while c / 4.0 >= r {
+                (c, r, f) = (c / 4.0, r * 4.0, f / 2.0);
+            }
+            if f == 1.0 || c.sqrt() + r.sqrt() >= 0.95 * (col.sqrt() + row.sqrt()) {
+                continue;
+            }
+            changed = true;
+            scale[i] *= f;
+            sizes[i..].iter_mut().step_by(n).for_each(|v| *v /= f * f);
+            sizes[i * n..(i + 1) * n].iter_mut().for_each(|v| *v *= f * f);
+        }
+    }
+    for (col, t) in a.chunks_exact_mut(n).zip(&scale) {
+        col.iter_mut().zip(&scale).for_each(|(v, s)| *v = v.times(t / s));
+    }
+    scale
+}
+
+fn norm<T: Num>(v: &[T]) -> f64 {
+    let largest = v.iter().fold(0.0, |s: f64, x| s.max(x.abs()));
+    if largest == 0.0 { 0.0 } else { largest * v.iter().map(|x| (x.abs() / largest).powi(2)).sum::<f64>().sqrt() }
+}
+
+/// The reflection H = I - f v v' for which `row` H is zero except for its last entry, which is
+/// also given. No reflection when that is already so.
+fn reflector<T: Num>(row: &[T]) -> (Option<(Vec<T>, f64)>, T) {
+    let (last, others) = row.split_last().expect("a row is not empty");
+    if others.iter().all(|v| *v == T::ZERO) {
+        return (None, *last);
+    }
+    let size = norm(row);
+    // Scaled to a unit row, with the sign that does not cancel digits.
+    let mut v: Vec<T> = row.iter().map(|x| x.conj().times(1.0 / size)).collect();
+    let end = v[row.len() - 1];
+    let shift = if end == T::ZERO { T::ONE } else { end.times(1.0 / end.abs()) };
+    v[row.len() - 1] = end.add(shift);
+    let f = 1.0 / (1.0 + end.abs());
+    (Some((v, f)), shift.conj().times(-size))
+}
+
+/// H x for a column x.
+fn reflect<T: Num>(x: &mut [T], v: &[T], f: f64) {
+    let s = x.iter().zip(v).fold(T::ZERO, |s, (x, v)| s.add(v.conj().mul(*x))).times(f);
+    for (x, v) in x.iter_mut().zip(v) {
+        *x = x.sub(v.mul(s));
+    }
+}
+
+/// M H for the first rows and columns of a matrix with `ld` rows. The columns are as many as the
+/// entries of `v`.
+fn reflect_rows<T: Num>(m: &mut [T], ld: usize, rows: usize, v: &[T], f: f64) {
+    let mut s = vec![T::ZERO; rows];
+    for (col, v) in m.chunks_exact(ld).zip(v) {
+        s.iter_mut().zip(col).for_each(|(s, x)| *s = s.add(x.mul(*v)));
+    }
+    for (col, v) in m.chunks_exact_mut(ld).zip(v) {
+        let w = v.conj().times(f);
+        col.iter_mut().zip(&s).for_each(|(x, s)| *x = x.sub(s.mul(w)));
+    }
+}
+
+// ---- from transfer functions and factors ---------------------------------------------------
+
+/// States that one input drives and several outputs see, by columns: x' = A x + b u, y = C x.
+struct Block {
+    a: Vec<C>,
+    b: Vec<C>,
+    /// One row for each output.
+    c: Vec<Vec<C>>,
+}
+
+const IMPROPER: &str = "A model with more zeros than poles needs a descriptor state-space form, which is not supported yet.";
+
+pub(crate) fn from_tf(m: &Tf) -> R<Ss> {
+    if !m.is_proper() {
+        return rt(IMPROPER);
+    }
+    let d: Vec<C> = m.num.iter().zip(&m.den).map(|(n, d)| n[0].div(d[0])).collect();
+    let order = |k: usize| if m.num[k].iter().all(is_zero) { 0 } else { m.den[k].len() - 1 };
+    realized((m.ny, m.nu), m.ts, &d, order, |k, l| m.den[k] == m.den[l], |ks| companion(&m.den[ks[0]], ks.iter().map(|&k| &m.num[k])))
+}
+
+pub(crate) fn from_zpk(m: &Zpk) -> R<Ss> {
+    if !m.is_proper() {
+        return rt(IMPROPER);
+    }
+    let d: Vec<C> = m.k.iter().enumerate().map(|(k, gain)| if m.z[k].len() == m.p[k].len() { *gain } else { ZERO }).collect();
+    let order = |k: usize| if is_zero(&m.k[k]) { 0 } else { m.p[k].len() };
+    realized((m.ny, m.nu), m.ts, &d, order, |k, l| m.p[k] == m.p[l], |ks| match ks {
+        [k] => chain(&m.z[*k], &m.p[*k], m.k[*k]),
+        // Outputs with the same poles share the states, which takes the coefficients.
+        ks => {
+            let len = m.p[ks[0]].len() + 1;
+            let nums: Vec<Poly> = ks.iter().map(|&k| expand(&m.z[k], m.k[k], len)).collect();
+            companion(&expand(&m.p[ks[0]], ONE, len), nums.iter())
+        }
+    })
+}
+
+/// The model with the gains `d` and the states of each channel (`order`). Channels with the same
+/// poles share them along a column or, when that takes fewer states, along a row.
+fn realized(
+    (ny, nu): (usize, usize),
+    ts: f64,
+    d: &[C],
+    order: impl Fn(usize) -> usize,
+    same: impl Fn(usize, usize) -> bool,
+    block: impl Fn(&[usize]) -> Block,
+) -> R<Ss> {
+    let grouped = |lines: usize, length: usize, channel: &dyn Fn(usize, usize) -> usize| {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for line in 0..lines {
+            let first = groups.len();
+            for k in (0..length).map(|e| channel(line, e)).filter(|&k| order(k) > 0) {
+                match groups[first..].iter().position(|g| same(g[0], k)) {
+                    Some(at) => groups[first + at].push(k),
+                    None => groups.push(vec![k]),
+                }
+            }
+        }
+        let states: usize = groups.iter().map(|g| order(g[0])).sum();
+        (states, groups)
+    };
+    let (columns, rows) = (grouped(nu, ny, &|j, i| i + j * ny), grouped(ny, nu, &|i, j| i + j * ny));
+    let by_rows = rows.0 < columns.0;
+    let (n, groups) = if by_rows { rows } else { columns };
+    let (mut a, mut b, mut c) = (vec![ZERO; n * n], vec![ZERO; n * nu], vec![ZERO; ny * n]);
+    let mut at = 0;
+    for ks in &groups {
+        let own = shared_gain(block(ks));
+        let size = own.b.len();
+        for q in 0..size {
+            for p in 0..size {
+                // Along a row, the transpose of the block that would serve a column.
+                let (row, col) = if by_rows { (q, p) } else { (p, q) };
+                a[at + row + (at + col) * n] = own.a[p + q * size];
+            }
+            let (i, j) = (ks[0] % ny, ks[0] / ny);
+            if by_rows {
+                c[i + (at + q) * ny] = own.b[q];
+                ks.iter().zip(&own.c).for_each(|(k, row)| b[at + q + k / ny * n] = row[q]);
+            } else {
+                b[at + q + j * n] = own.b[q];
+                ks.iter().zip(&own.c).for_each(|(k, row)| c[k % ny + (at + q) * ny] = row[q]);
+            }
+        }
+        at += size;
+    }
+    Ok(Ss { a: full(n, n, &a), b: full(n, nu, &b), c: full(ny, n, &c), d: full(ny, nu, d), ts })
+}
+
+/// Splits the gain of a block between b and C, by a power of two.
+fn shared_gain(mut m: Block) -> Block {
+    let largest = |v: &mut dyn Iterator<Item = &C>| v.fold(0.0, |s: f64, x| s.max(x.abs()));
+    let ratio = largest(&mut m.c.iter().flatten()) / largest(&mut m.b.iter());
+    if ratio > 0.0 && ratio.is_finite() {
+        // An odd power of two is halfway: away from 1, also with a rounding error in the ratio.
+        let g = 2f64.powi((ratio.log2() * 0.5 * (1.0 + 1e-12)).round() as i32);
+        m.b.iter_mut().for_each(|v| *v = v.times(g));
+        m.c.iter_mut().flatten().for_each(|v| *v = v.times(1.0 / g));
+    }
+    m
+}
+
+/// The controllable companion form of numerators over one denominator, with scaled states.
+fn companion<'a>(den: &[C], nums: impl Iterator<Item = &'a Poly>) -> Block {
+    let n = den.len() - 1;
+    let lead = den[0];
+    let den: Vec<C> = den.iter().map(|v| v.div(lead)).collect();
+    let mut a = vec![ZERO; n * n];
+    for k in 0..n {
+        a[k * n] = ZERO.sub(den[k + 1]);
+        if k + 1 < n {
+            a[k * n + k + 1] = ONE;
+        }
+    }
+    let scale = balance(&mut a, n);
+    let c = nums.map(|num| (0..n).map(|k| num[k + 1].sub(den[k + 1].mul(num[0])).div(lead).times(scale[k])).collect()).collect();
+    let mut b = vec![ZERO; n];
+    b[0] = C::new(1.0 / scale[0], 0.0);
+    Block { a, b, c }
+}
+
+/// The poles and the zeros of a section of a chain.
+type Section = (Vec<C>, Vec<C>);
+
+/// Sections of one or two poles in series, each with the zeros that are nearest to its poles. A
+/// real model has real sections.
+fn chain(z: &[C], p: &[C], gain: C) -> Block {
+    let sections = match (real_factors(z), real_factors(p)) {
+        (Some(z), Some(p)) => real_sections(z.real, z.pairs, p.real, p.pairs),
+        _ => {
+            let mut z = z.to_vec();
+            p.iter().map(|p| (vec![*p], nearest(&mut z, *p).into_iter().collect())).collect()
+        }
+    };
+    let n = p.len();
+    let (mut a, mut b, mut c) = (vec![ZERO; n * n], vec![ZERO; n], vec![ZERO; n]);
+    // `c` and `through` go from the input to the output of the sections so far. The states of the
+    // last section come first, so that A is triangular but for the blocks of the complex pairs.
+    let (mut through, mut first) = (gain, n);
+    for (p, z) in &sections {
+        let (size, end) = (p.len(), first);
+        first -= size;
+        // Powers of two about as large as the poles keep the states of all sections alike.
+        let largest = p.iter().fold(0.0, |s: f64, p| s.max(p.abs()));
+        let unit = if largest > 0.0 { 2f64.powi(largest.log2().round() as i32) } else { 1.0 };
+        let free = size - z.len();
+        let lead = C::new(unit.powi(free as i32), 0.0);
+        let numerator = |x: C| z.iter().fold(lead, |v, z| v.mul(x.sub(*z)));
+        let direct = if free == 0 { ONE } else { ZERO };
+        // The output of the section is `own` times its states, plus `direct` times its input,
+        // which only drives the last state.
+        let own = match p.as_slice() {
+            [p] => vec![numerator(*p)],
+            [p, q] => {
+                let slope = match free {
+                    0 => p.sub(z[0]).add(q.sub(z[1])),
+                    1 => lead,
+                    _ => ZERO,
+                };
+                if p.im == 0.0 {
+                    (a[first + first * n], a[first + (first + 1) * n], a[first + 1 + (first + 1) * n]) = (*q, C::new(unit, 0.0), *p);
+                    vec![numerator(*q).times(1.0 / unit), slope]
+                } else {
+                    let (re, im) = (C::new(p.re, 0.0), p.im);
+                    (a[first + first * n], a[first + 1 + (first + 1) * n]) = (re, re);
+                    (a[first + (first + 1) * n], a[first + 1 + first * n]) = (C::new(im, 0.0), C::new(-im, 0.0));
+                    let rest = numerator(re).sub(direct.times(im * im));
+                    vec![rest.times(1.0 / im), slope]
+                }
+            }
+            _ => unreachable!("a section has one or two poles"),
+        };
+        if size == 1 {
+            a[first + first * n] = p[0];
+        }
+        // The input of this section is the output of the previous ones.
+        for k in end..n {
+            a[end - 1 + k * n] = c[k];
+            c[k] = c[k].mul(direct);
+        }
+        b[end - 1] = through;
+        own.iter().enumerate().for_each(|(k, v)| c[first + k] = *v);
+        through = through.mul(direct);
+        // What the powers of two add is taken back at the input of the whole chain.
+        if free > 0 {
+            let back = 1.0 / lead.re;
+            b.iter_mut().for_each(|v| *v = v.times(back));
+            through = through.times(back);
+        }
+    }
+    Block { a, b, c: vec![c] }
+}
+
+fn real_sections(z: Vec<f64>, mut z_pairs: Vec<C>, p: Vec<f64>, p_pairs: Vec<C>) -> Vec<Section> {
+    let real = |v: Vec<f64>| v.into_iter().map(|v| C::new(v, 0.0)).collect::<Vec<_>>();
+    let (mut z, mut p) = (real(z), real(p));
+    let both = |r: C| vec![r, r.conj()];
+    let mut sections: Vec<Section> = p_pairs.iter().map(|r| (both(*r), nearest(&mut z_pairs, *r).map_or(Vec::new(), both))).collect();
+    // The complex zeros that are left take two real poles.
+    for r in z_pairs {
+        let poles = (0..2).filter_map(|_| nearest(&mut p, r)).collect();
+        sections.push((poles, both(r)));
+    }
+    sections.extend(p.into_iter().map(|p| (vec![p], nearest(&mut z, p).into_iter().collect())));
+    // The real zeros that are left go to the complex poles without zeros.
+    for (p, own) in sections.iter_mut().filter(|(p, own)| p.len() == 2 && own.is_empty()) {
+        own.extend((0..2).filter_map(|_| nearest(&mut z, p[0])));
+    }
+    sections
+}
+
+/// Takes the root that is nearest to `to` out of a list.
+fn nearest(roots: &mut Vec<C>, to: C) -> Option<C> {
+    let distance = |r: &C| r.sub(to).abs();
+    let at = (0..roots.len()).min_by(|&i, &j| distance(&roots[i]).total_cmp(&distance(&roots[j])))?;
+    Some(roots.remove(at))
+}
