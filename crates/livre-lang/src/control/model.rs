@@ -125,10 +125,11 @@ impl Tf {
         self.den.iter().all(|d| !is_zero(&d[0]))
     }
 
-    /// The number of poles, channel by channel. An improper channel with a numerator of degree n
-    /// counts the n + 1 states of its descriptor realization.
+    /// The number of states, which channels with the same denominator share. An improper channel
+    /// with a numerator of degree n counts the n + 1 states of its descriptor realization.
     pub fn order(&self) -> usize {
-        self.den.iter().map(|d| if is_zero(&d[0]) { d.len() } else { d.len() - 1 }).sum()
+        let states = |k: usize| if is_zero(&self.den[k][0]) { self.den[k].len() } else { self.den[k].len() - 1 };
+        shared_states((self.ny, self.nu), states, |k, l| self.den[k] == self.den[l]).states
     }
 
     pub fn is_real(&self) -> bool {
@@ -166,7 +167,8 @@ impl Zpk {
 
     /// Counted like the order of a `Tf`.
     pub fn order(&self) -> usize {
-        self.z.iter().zip(&self.p).map(|(z, p)| if z.len() > p.len() { z.len() + 1 } else { p.len() }).sum()
+        let states = |k: usize| if self.z[k].len() > self.p[k].len() { self.z[k].len() + 1 } else { self.p[k].len() };
+        shared_states((self.ny, self.nu), states, |k, l| self.p[k] == self.p[l]).states
     }
 
     pub fn is_real(&self) -> bool {
@@ -207,6 +209,36 @@ impl Ss {
     fn matrices(&self) -> [&Matrix; 4] {
         [&self.a, &self.b, &self.c, &self.d]
     }
+}
+
+/// The channels that share states in a state-space realization.
+pub(crate) struct Sharing {
+    /// The channels of a group are in one row (the same output), and otherwise in one column.
+    pub by_rows: bool,
+    pub states: usize,
+    pub groups: Vec<Vec<usize>>,
+}
+
+/// Channels with the same poles share their states (`states` of each channel) along a column or,
+/// when that takes fewer states, along a row.
+pub(crate) fn shared_states((ny, nu): (usize, usize), states: impl Fn(usize) -> usize, same: impl Fn(usize, usize) -> bool) -> Sharing {
+    let grouped = |lines: usize, length: usize, channel: &dyn Fn(usize, usize) -> usize| {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for line in 0..lines {
+            let first = groups.len();
+            for k in (0..length).map(|e| channel(line, e)).filter(|&k| states(k) > 0) {
+                match groups[first..].iter().position(|g| same(g[0], k)) {
+                    Some(at) => groups[first + at].push(k),
+                    None => groups.push(vec![k]),
+                }
+            }
+        }
+        (groups.iter().map(|g| states(g[0])).sum::<usize>(), groups)
+    };
+    let (columns, rows) = (grouped(nu, ny, &|j, i| i + j * ny), grouped(ny, nu, &|i, j| i + j * ny));
+    let by_rows = rows.0 < columns.0;
+    let (states, groups) = if by_rows { rows } else { columns };
+    Sharing { by_rows, states, groups }
 }
 
 /// The factors with real coefficients of a polynomial.

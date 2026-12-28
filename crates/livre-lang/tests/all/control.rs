@@ -202,6 +202,8 @@ fn tf_size_and_order() {
     holds("M = tf({1 [1 0];[-1 2] 3; 1 1},[1 0.3]);\nassert(isequal(size(M),[3 2]) && size(M,1) == 3 && size(M,2) == 2 && size(M,3) == 1 && ndims(M) == 2)\n[ny,nu] = size(M);\nassert(ny == 3 && nu == 2)\nassert(isequal(zeros(size(M)),zeros(3,2)))\n");
     // The example of the reference page: [1, 1/(s*(s+1)); 1/(s+2), 1/(s*(s+1)*(s+2))].
     holds("h = tf({1 1;1 1},{1 [1 1 0];[1 2] [1 3 2 0]});\nassert(order(h) == 6 && order(tf(1,[1 2 3])) == 2 && order(tf(4)) == 0)\n");
+    // Channels with the same poles share states along the rows or the columns: 2 for this tf in MATLAB R2026b.
+    holds("M = tf({1 2 3;4 5 6},[1 1]);\nassert(order(M) == 2 && order(zpk(M)) == 2 && order(M.') == 2 && order(ss(M)) == 2)\n");
 }
 
 #[test]

@@ -9,7 +9,7 @@
 use super::analysis::{factored_at, factored_dc_gain};
 use super::class::{matrix_of, ss_value};
 use super::convert::{expand, ss_of};
-use super::model::{is_zero, real_factors, Model, Poly, Ss, Tf, Variable, Zpk, ONE, ZERO};
+use super::model::{is_zero, real_factors, shared_states, Model, Poly, Sharing, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use crate::builtins_matfun::{eig_pencil, eig_values};
 use crate::cplx::C;
 use crate::error::{rt, LangError};
@@ -514,8 +514,8 @@ pub(crate) fn from_zpk(m: &Zpk) -> R<Ss> {
     })
 }
 
-/// The model with the gains `d` and the states of each channel (`order`). Channels with the same
-/// poles share them along a column or, when that takes fewer states, along a row.
+/// The model with the gains `d` and the states of each channel (`order`), which channels with the
+/// same poles share (see `shared_states`).
 fn realized(
     (ny, nu): (usize, usize),
     ts: f64,
@@ -524,23 +524,7 @@ fn realized(
     same: impl Fn(usize, usize) -> bool,
     block: impl Fn(&[usize]) -> Block,
 ) -> R<Ss> {
-    let grouped = |lines: usize, length: usize, channel: &dyn Fn(usize, usize) -> usize| {
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for line in 0..lines {
-            let first = groups.len();
-            for k in (0..length).map(|e| channel(line, e)).filter(|&k| order(k) > 0) {
-                match groups[first..].iter().position(|g| same(g[0], k)) {
-                    Some(at) => groups[first + at].push(k),
-                    None => groups.push(vec![k]),
-                }
-            }
-        }
-        let states: usize = groups.iter().map(|g| order(g[0])).sum();
-        (states, groups)
-    };
-    let (columns, rows) = (grouped(nu, ny, &|j, i| i + j * ny), grouped(ny, nu, &|i, j| i + j * ny));
-    let by_rows = rows.0 < columns.0;
-    let (n, groups) = if by_rows { rows } else { columns };
+    let Sharing { by_rows, states: n, groups } = shared_states((ny, nu), order, same);
     let (mut a, mut b, mut c) = (vec![ZERO; n * n], vec![ZERO; n * nu], vec![ZERO; ny * n]);
     let mut at = 0;
     for ks in &groups {
