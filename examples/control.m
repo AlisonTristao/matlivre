@@ -79,11 +79,13 @@ before = stepinfo(G)
 after = stepinfo(T, 'SettlingTimeThreshold', 0.05)
 
 %% Step response
+figure
 step(G, T, 'r--', 5)
 legend('motor', 'motor with PI')
 grid on
 
 %% Impulse response
+figure
 impulse(T, 2)
 grid on
 
@@ -92,9 +94,11 @@ t = 0:0.01:8;
 u = double(mod(t, 4) < 2);
 y = lsim(T, u, t);
 largest_speed = max(y)
+figure
 lsim(T, u, t)
 
 %% Frequency response
+figure
 bode(G, T, 'r--')
 legend('motor', 'motor with PI')
 grid on
@@ -103,15 +107,18 @@ motor_bandwidth = bandwidth(G)
 controlled_bandwidth = bandwidth(T)
 
 %% Nyquist diagram of the open loop
+figure
 nyquist(C*G)
 
 %% Stability margins
 [Gm, Pm, Wcg, Wcp] = margin(C*G)
+figure
 margin(C*G)
 
 %% A discrete-time model
 D = tf([0.06 0.05], [1 -1.56 0.67], 0.05)
 damp(D)
+figure
 step(D)
 
 %% Several inputs and outputs
@@ -119,7 +126,30 @@ M = tf({1 2; 3 4}, {[1 1] [1 0.5 4]; [1 2] [1 3]})
 size(M)
 gains = dcgain(M)
 transposed = size(M.')
+figure
 step(M, 10)
+
+%% Channels of a model
+% M(i,j) is the model from input j to output i.
+from_second_input = M(:, 2)
+last_channel = M(end, end)
+order_of_first = order(M(1, 1))
+figure
+step(M(1, 2), 10)
+
+%% Models side by side and one above the other
+two_inputs = [G tf(1, [1 5])]
+two_outputs = [G; 1]
+size([two_inputs; M])
+independent = append(G, tf(1, [1 5]))
+same_as_append = isequal(blkdiag(G, 2).num, append(G, 2).num)
+
+%% Changing channels
+% A model can be built channel by channel. The channels not given are zero.
+N = tf(1, [1 1]);
+N(2, 2) = tf(3, [1 3])
+N(1, 2) = 0.5;
+N(2, :) = []
 
 %% Zeros, poles and gain
 Gz = zpk(G)
@@ -141,6 +171,7 @@ current_in_mA = ss2ss(Gs, diag([1 1000]))
 Ts = feedback(C*Gs, 1)
 states_of_loop = order(Ts)
 [y, t, x] = step(Gs, 3);
+figure
 plot(t, x)
 legend('speed (rad/s)', 'current (A)')
 xlabel('Time (seconds)')
@@ -148,6 +179,7 @@ grid on
 
 %% Response to an initial state
 % The motor turns at 10 rad/s when the voltage is cut.
+figure
 initial(Gs, [10; 0], 1)
 grid on
 

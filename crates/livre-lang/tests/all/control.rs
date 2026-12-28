@@ -1093,3 +1093,192 @@ fn ss_arithmetic_and_responses_refuse_wrong_input() {
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
     }
 }
+
+// ---- channels --------------------------------------------------------------------------------
+
+/// A model with two outputs and three inputs in each of the classes, and `same(m,v)`, which checks
+/// the values of a model against the matrix function `v(x)`.
+const CHANNELS: &str = "M = tf({1 [1 3] 2;[1 0] 5 [2 1]},{[1 1] [1 0.5 4] 1;[1 2] [1 3 2] [1 2]});\nmodels = {M, zpk(M), ss(M)};\nM_ = @(x) evalfr(M,x);\n";
+const SAME_CHANNELS: &str = "function same(m,f)\n  for x = [0.3+0.1i 2i -1.5+0.7i 4-1i]\n    v = f(x);\n    assert(isequal(size(m),size(v)) && norm(evalfr(m,x)-v) <= 1e-12*max(1,norm(v)))\n  end\nend\nfunction v = part(v,i,j)\n  v = v(i,j);\nend\n";
+
+#[test]
+fn channels_are_read_by_output_and_input() {
+    for (subscripts, wanted) in [
+        ("1,1", "1,1"),
+        ("1,2", "1,2"),
+        ("2,3", "2,3"),
+        ("end,1", "2,1"),
+        ("end,end", "2,3"),
+        ("1,end-1", "1,2"),
+        (":,2", "1:2,2"),
+        ("2,:", "2,1:3"),
+        (":,:", "1:2,1:3"),
+        ("[2 1],[3 1]", "[2 1],[3 1]"),
+        ("1,[2 2]", "1,[2 2]"),
+        ("logical([0 1]),logical([1 0 1])", "2,[1 3]"),
+        ("1,2,1", "1,2"),
+    ] {
+        holds(&format!("{CHANNELS}for k = 1:3\n  G = models{{k}};\n  P = G({subscripts});\n  assert(strcmp(class(P),class(G)))\n  same(P,@(x) part(M_(x),{wanted}))\nend\n{SAME_CHANNELS}"));
+    }
+}
+
+#[test]
+fn channels_keep_the_rest_of_the_model() {
+    holds("M = tf({1 2},{[1 -0.5] [1 0.1 0]},0.1,'Variable','z^-1');\nP = M(1,2);\nassert(P.Ts == 0.1 && strcmp(P.Variable,'z^-1') && isequal(M(1,2).Denominator,M.Denominator(2)))\nassert(isequal(size(M),[1 2]) && order(M(1,1)) == 1)\n");
+    // An ss keeps all its states.
+    holds("G = ss([1 2;3 4],[5 6;7 8],[1 0;0 1],[9 10;11 12],0.5);\nP = G(2,1);\nassert(isequal(P.A,G.A) && isequal(P.B,[5;7]) && isequal(P.C,[0 1]) && P.D == 11 && P.Ts == 0.5)\nassert(isequal(subsref(G,substruct('()',{2,1})).B,[5;7]))\n");
+    // One subscript is enough for one channel, and none gives the whole model.
+    holds("G = tf(1,[1 2]);\nassert(isequal(G(1).den,G.den) && isequal(G(1,1).den,G.den) && isequal(G(end).den,G.den) && isequal(G().den,G.den))\n");
+    // Without channels.
+    holds("M = tf({1 2},[1 1]);\nfor m = {M, zpk(M), ss(M)}\n  P = m{1}(1,[]);\n  assert(isequal(size(P),[1 0]) && isempty(P))\nend\n");
+}
+
+#[test]
+fn models_side_by_side_and_one_above_the_other() {
+    let cases = [
+        ("[G G]", "[M_(x) M_(x)]"),
+        ("[G; G]", "[M_(x); M_(x)]"),
+        ("[G(:,1) [3;4] G]", "[part(M_(x),1:2,1) [3;4] M_(x)]"),
+        ("[G(1,:); 1 2 3; G]", "[part(M_(x),1,1:3); 1 2 3; M_(x)]"),
+        ("[G(1,1) G(1,2); G(2,1) G(2,2)]", "part(M_(x),1:2,1:2)"),
+        ("[[] G []]", "M_(x)"),
+        ("[G; []]", "M_(x)"),
+        ("horzcat(G,G,G)", "[M_(x) M_(x) M_(x)]"),
+        ("vertcat(G,G)", "[M_(x); M_(x)]"),
+        ("cat(1,G,G)", "[M_(x); M_(x)]"),
+    ];
+    for (joined, wanted) in cases {
+        holds(&format!("{CHANNELS}for k = 1:3\n  G = models{{k}};\n  P = {joined};\n  assert(strcmp(class(P),class(G)))\n  same(P,@(x) {wanted})\nend\n{SAME_CHANNELS}"));
+    }
+}
+
+#[test]
+fn concatenation_puts_the_matrices_together() {
+    let g = "G = ss(-1,2,3,4); H = ss(-5,6,7,8);\n";
+    holds(&format!("{g}P = [G H];\nassert(isequal(P.A,[-1 0;0 -5]) && isequal(P.B,[2 0;0 6]) && isequal(P.C,[3 7]) && isequal(P.D,[4 8]))\n"));
+    holds(&format!("{g}P = [G; H];\nassert(isequal(P.A,[-1 0;0 -5]) && isequal(P.B,[2;6]) && isequal(P.C,[3 0;0 7]) && isequal(P.D,[4;8]))\n"));
+    holds(&format!("{g}P = [G 1i; 9 H];\nassert(order(P) == 2 && isequal(P.D,[4 1i;9 8]) && isequal(P.B,[2 0;0 6]))\n"));
+    // The coefficients and the roots are taken as they are.
+    holds("P = [tf([1 2],[1 3 4]) 5; tf(1,[1 0]) 6];\nassert(isequal(P.num,{[0 1 2] 5;[0 1] 6}) && isequal(P.den,{[1 3 4] 1;[1 0] 1}))\n");
+    holds("P = [zpk(1,[2 3],4); zpk([],5,6)];\nassert(isequal(P.Z,{1;zeros(0,1)}) && isequal(P.P,{[2;3];5}) && isequal(P.K,[4;6]))\n");
+}
+
+#[test]
+fn concatenation_of_different_classes() {
+    holds("t = tf(1,[1 1]); z = zpk([],-2,1); s = ss(-3,1,1,0);\nassert(isa([t z],'zpk') && isa([z;t],'zpk') && isa([t s],'ss') && isa([s;z],'ss') && isa([t z s],'ss') && isa([t 1],'tf'))\nP = [t z s 7];\nassert(order(P) == 3 && norm(dcgain(P)-[1 1/2 1/3 7]) < 1e-15)\n");
+    // The sample time and the variable are those of the dynamic models.
+    holds("D = tf(1,[1 0.5],0.1);\na = [3 D]; b = [D; tf(1,[1 2],-1)]; c = [1 2 zpk(D)]; d = [ss(1) ss(D)];\nassert(a.Ts == 0.1 && b.Ts == 0.1 && c.Ts == 0.1 && d.Ts == 0.1 && strcmp(a.Variable,'z'))\ne = [D tf(1,[1 2],0.1,'Variable','z^-1')];\nassert(strcmp(e.Variable,'z^-1'))\n");
+    // Cell arrays still take models as elements.
+    holds("t = tf(1,[1 1]);\nc = {t, 2; 3, t};\nassert(iscell(c) && isa(c{2,2},'tf') && isequal(size([c; {t t}]),[3 2]))\n");
+}
+
+#[test]
+fn channels_refuse_wrong_input() {
+    for model in ["M", "zpk(M)", "ss(M)"] {
+        for (src, part) in [
+            ("G(3,1)", "position 1 exceeds"),
+            ("G(1,4)", "position 2 exceeds"),
+            ("G(0,1)", "must be positive integers"),
+            ("G(1)", "two subscripts"),
+            ("G(:)", "two subscripts"),
+            ("G(1,1,2)", "Arrays of models"),
+            ("[G G(1,:)]", "same number of outputs"),
+            ("[G; G(:,1)]", "same number of inputs"),
+            ("[G 1]", "same number of outputs"),
+            ("[G 'ab']", "numeric matrix"),
+            ("[G [tf(1,[1 1],0.1); 1]]", "same sample time"),
+            ("cat(3,G,G)", "Arrays of models"),
+        ] {
+            let out = shown(&format!("M = tf({{1 [1 3] 2;[1 0] 5 [2 1]}},{{[1 1] [1 0.5 4] 1;[1 2] [1 3 2] [1 2]}});\nG = {model};\nP = {src};"));
+            assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{model}, {src}: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn append_and_blkdiag() {
+    for name in ["append", "blkdiag"] {
+        for (args, wanted) in [
+            ("G", "M_(x)"),
+            ("G,G", "blkdiag(M_(x),M_(x))"),
+            ("G,[7 8;9 10;11 12],G(1,2)", "blkdiag(M_(x),[7 8;9 10;11 12],part(M_(x),1,2))"),
+            ("3,G", "blkdiag(3,M_(x))"),
+        ] {
+            holds(&format!("{CHANNELS}for k = 1:3\n  G = models{{k}};\n  P = {name}({args});\n  assert(strcmp(class(P),class(G)))\n  same(P,@(x) {wanted})\nend\n{SAME_CHANNELS}"));
+        }
+    }
+    // By hand, with the states of the first model first.
+    holds("P = append(ss(-1,2,3,4),ss(-5,6,7,8));\nassert(isequal(P.A,[-1 0;0 -5]) && isequal(P.B,[2 0;0 6]) && isequal(P.C,[3 0;0 7]) && isequal(P.D,[4 0;0 8]))\n");
+    holds("P = append(tf(1,[1 2]),5);\nassert(isequal(P.num,{[0 1] 0;0 5}) && isequal(P.den,{[1 2] 1;1 1}))\nP = append(zpk(1,2,3),tf(4));\nassert(isa(P,'zpk') && isequal(P.K,[3 0;0 4]) && isempty(P.P{2,1}))\nassert(isa(append(tf(1,[1 1]),zpk([],-1,1),ss(1)),'ss'))\n");
+    // A model without inputs or outputs still takes its place.
+    holds("G = tf({1 2},[1 1]);\nP = append(G(1,[]),3);\nassert(isequal(size(P),[2 1]) && isequal(dcgain(P),[0;3]))\n");
+    // Text and numeric matrices keep their own functions.
+    holds("assert(strcmp(append('ab','cd'),'abcd') && isequal(blkdiag(1,[2 3]),[1 0 0;0 2 3]))\n");
+}
+
+#[test]
+fn channels_can_be_assigned() {
+    // The same assignment is done on the model and on its values.
+    for (assignment, change) in [
+        ("G(1,2) = H", "v(1,2) = h"),
+        ("G(2,:) = H", "v(2,:) = h"),
+        ("G(:,1) = [H; 2*H]", "v(:,1) = [h; 2*h]"),
+        ("G(2,3) = 5", "v(2,3) = 5"),
+        ("G(:,[3 1]) = [1 2; 3 4]", "v(:,[3 1]) = [1 2; 3 4]"),
+        ("G(end,end) = H", "v(2,3) = h"),
+        ("G(end+1,2) = H", "v(3,2) = h"),
+        ("G(4,5) = H", "v(4,5) = h"),
+        ("G(:,:) = G([2 1],:)", "v = v([2 1],:)"),
+        ("G(1,:) = []", "v(1,:) = []"),
+        ("G(:,[1 3]) = []", "v(:,[1 3]) = []"),
+        ("G(:,end) = []", "v(:,3) = []"),
+        ("G(:,logical([1 0 1])) = []", "v(:,[1 3]) = []"),
+        ("G(1,2) = zpk(H)", "v(1,2) = h"),
+        ("G(1,2) = ss(H)", "v(1,2) = h"),
+    ] {
+        holds(&format!("{CHANNELS}H = tf([1 2],[1 4 5]);\nfor k = 1:2\n  G = models{{k}}; was = G;\n  {assignment};\n  assert(strcmp(class(G),class(was)))\n  for x = [0.3+0.1i 2i -1.5+0.7i 4-1i]\n    v = M_(x); h = evalfr(H,x);\n    {change};\n    assert(isequal(size(G),size(v)) && norm(evalfr(G,x)-v) <= 1e-12*max(1,norm(v)))\n    assert(norm(evalfr(was,x)-M_(x)) <= 1e-12*norm(M_(x)))\n  end\nend\n"));
+    }
+}
+
+#[test]
+fn channels_of_ss_can_be_removed() {
+    holds("G = ss([1 2;3 4],[5 6;7 8],[1 0;0 1],[9 10;11 12]);\nP = G; P(:,1) = [];\nassert(isequal(P.A,G.A) && isequal(P.B,[6;8]) && isequal(P.C,G.C) && isequal(P.D,[10;12]))\nP = G; P(2,:) = [];\nassert(isequal(P.B,G.B) && isequal(P.C,[1 0]) && isequal(P.D,[9 10]) && isequal(size(G),[2 2]))\n");
+    holds("K = ss([1 2;3 4]);\nK(1,:) = [];\nassert(isequal(K.D,[3 4]) && order(K) == 0)\n");
+    holds("M = tf({1 2;3 4},[1 1]);\nfor m = {M, zpk(M), ss(M)}\n  P = m{1}; P(:,:) = [];\n  assert(isequal(size(P),[0 2]))\nend\n");
+}
+
+#[test]
+fn models_built_channel_by_channel() {
+    holds("H(2,1) = tf(1,[1 2]);\nH(1,2) = tf(3,[1 4],'Variable','p');\nassert(isa(H,'tf') && isequal(H.num,{0 [0 3];[0 1] 0}) && isequal(H.den,{1 [1 4];[1 2] 1}) && strcmp(H.Variable,'p'))\n");
+    holds("H = [];\nH(1,2) = zpk(1,2,3);\nassert(isa(H,'zpk') && isequal(H.K,[0 3]) && isequal(H.P,{zeros(0,1) 2}))\n");
+    holds("H(1,1) = tf(1,[1 0.5],0.1);\nH(2,2) = 7;\nassert(H.Ts == 0.1 && isequal(H.num{2,2},7))\nK(1) = ss(-1,1,1,0);\nK(1,1) = tf(2);\nassert(isa(K,'ss') && K.D == 2)\n");
+    // Inside a structure and a cell array, and each copy on its own.
+    holds("s.G = tf({1 2},[1 1]); c = {s.G};\ns.G(1,2) = 5; c{1}(1,1) = 6;\nassert(isequal(dcgain(s.G),[1 5]) && isequal(dcgain(c{1}),[6 2]))\n");
+    // The properties of some of the channels.
+    holds("G = tf({1 2;3 4},[1 1]);\nG(1,2).num = 9;\nG(end,1).den = [1 5];\nassert(isequal(dcgain(G),[1 9;3/5 4]))\nG = zpk({1 2},{3 4},[5 6]);\nG(1,1).K = 7;\nassert(isequal(G.K,[7 6]))\n");
+}
+
+#[test]
+fn changing_channels_refuses_wrong_input() {
+    for (src, part) in [
+        ("G(1) = 5", "two subscripts"),
+        ("H(2) = 5", "Arrays of models"),
+        ("G(1,1,2) = 5", "Arrays of models"),
+        ("G(1,1) = 'a'", "numeric matrix can be assigned"),
+        ("G(1,1) = {1}", "numeric matrix can be assigned"),
+        ("G(1,:) = [1 2 3]", "Unable to perform assignment"),
+        ("G(1,1) = tf(1,[1 1],0.1)", "same sample time"),
+        ("G(1,1).Ts = 0.1", "same sample time"),
+        ("G(1,2) = []", "Only whole outputs"),
+        ("G(3,:) = []", "exceeds"),
+        ("S(1,1) = 5", "ss model is not supported yet"),
+        ("append(G,'a')", "numeric matrix"),
+        ("append(G,{1})", "numeric matrix"),
+        ("append(G,tf(1,[1 1],0.1))", "same sample time"),
+    ] {
+        let out = shown(&format!("G = tf({{1 2;3 4}},[1 1]); H = tf(1,[1 1]); S = ss(G);\n{src};"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
+    // The model is left as it was.
+    holds("G = tf({1 2;3 4},[1 1]);\ntry\n  G(1,1) = tf(1,[1 1],0.1);\ncatch\nend\nassert(isequal(dcgain(G),[1 2;3 4]))\n");
+}

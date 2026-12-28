@@ -1522,6 +1522,11 @@ impl Interpreter {
         /// Walks by reference; only object properties (behind a RefCell) are copied.
         fn walk(v: &Value, path: &[Resolved]) -> (Dims, bool) {
             let Some((p, rest)) = path.split_first() else {
+                if let Value::Object(o) = v {
+                    if crate::control::class::is_model(o) {
+                        return (crate::control::channels::size(o), false);
+                    }
+                }
                 return (v.dims(), matches!(v, Value::Table(_)) || crate::containers::is_keyed(v));
             };
             match (p, v) {
@@ -1684,6 +1689,12 @@ If you want to design a new filter with different specifications, use the design
                     return indexing::assign(cur, idx, rhs);
                 }
                 match cur {
+                    // G(i,j).num = v changes a property of those channels.
+                    Some(Value::Object(o)) if crate::control::class::is_model(&o) => {
+                        let part = crate::control::channels::index(&o, idx)?;
+                        let new = self.apply_assign(Some(part), rest, rhs)?;
+                        indexing::assign(Some(Value::Object(o)), idx, new)
+                    }
                     Some(v @ (Value::Object(_) | Value::Cell(_))) => {
                         if nd::index_plan(&[1, 1], idx).map(|(p, _)| p == vec![0]).unwrap_or(false) {
                             self.apply_assign(Some(v), rest, rhs)
@@ -2260,7 +2271,9 @@ If you want to design a new filter with different specifications, use the design
                     let class = o.class.clone();
                     return self.call_method(&f, &class, vec![bv.clone(), Value::Struct(s)], nargout);
                 }
-                let idx = self.eval_index_args(args, &[1, 1])?;
+                // The subscripts of a control model are its outputs and its inputs.
+                let dims = if crate::control::class::is_model(o) { crate::control::channels::size(o) } else { vec![1, 1] };
+                let idx = self.eval_index_args(args, &dims)?;
                 Ok(vec![indexing::index(&bv, &idx)?])
             }
             _ => {

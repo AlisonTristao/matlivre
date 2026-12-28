@@ -68,7 +68,7 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
 }
 
 /// A model, or a numeric matrix as a static gain.
-fn operand(v: &Value) -> R<Tf> {
+pub(crate) fn operand(v: &Value) -> R<Tf> {
     match v {
         Value::Object(o) if is_tf(o) => from_object(o),
         Value::Num(k) => gain(k),
@@ -144,7 +144,7 @@ impl Tf {
         (&self.num[k], &self.den[k])
     }
 
-    fn setting(&self) -> (Variable, f64, bool) {
+    pub(crate) fn setting(&self) -> (Variable, f64, bool) {
         (self.variable, self.ts, self.is_static())
     }
 }

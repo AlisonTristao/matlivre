@@ -58,7 +58,7 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
 }
 
 /// A model of any class in state space, or a numeric matrix as a static gain.
-fn operand(v: &Value) -> R<Ss> {
+pub(crate) fn operand(v: &Value) -> R<Ss> {
     let none = Value::empty();
     match v {
         Value::Object(o) if is_model(o) => ss_of(model_from(o)?),
@@ -70,7 +70,7 @@ fn operand(v: &Value) -> R<Ss> {
 // ---- blocks --------------------------------------------------------------------------------
 
 /// The matrix with these blocks, each with the position of its first entry, and zeros elsewhere.
-fn blocks(rows: usize, cols: usize, parts: &[(usize, usize, &Matrix)]) -> Matrix {
+pub(crate) fn blocks(rows: usize, cols: usize, parts: &[(usize, usize, &Matrix)]) -> Matrix {
     let place = |out: &mut [f64], r: usize, c: usize, height: usize, v: &[f64]| {
         for (j, column) in v.chunks_exact(height.max(1)).enumerate() {
             out[r + (c + j) * rows..][..height].copy_from_slice(column);

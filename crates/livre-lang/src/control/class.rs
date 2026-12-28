@@ -26,8 +26,8 @@ const METHODS: &[&str] = &["tfdata", "zpkdata", "disp"];
 const ANCESTORS: &[&str] = &["numlti", "lti", "DynamicSystem", "InputOutputModel"];
 
 fn all_methods() -> impl Iterator<Item = &'static &'static str> {
-    use super::{access, analysis, freqresp, interconnect, statespace, timeresp};
-    [METHODS, access::METHODS, analysis::METHODS, freqresp::METHODS, interconnect::METHODS, statespace::METHODS, timeresp::METHODS].into_iter().flatten()
+    use super::{access, analysis, channels, freqresp, interconnect, statespace, timeresp};
+    [METHODS, access::METHODS, analysis::METHODS, channels::METHODS, freqresp::METHODS, interconnect::METHODS, statespace::METHODS, timeresp::METHODS].into_iter().flatten()
 }
 
 fn tf_class() -> Rc<ClassDef> {
@@ -198,7 +198,7 @@ pub(crate) fn entries(m: &Matrix) -> Vec<C> {
 
 /// `matlivre_lti_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> Ret {
-    use super::{access, analysis, freqresp, interconnect, statespace, timeresp};
+    use super::{access, analysis, channels, freqresp, interconnect, statespace, timeresp};
     let [which, wanted, args @ ..] = a else {
         return rt("Not enough input arguments.");
     };
@@ -206,6 +206,9 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(interconnect::method(&which, args)?)));
+    }
+    if channels::METHODS.contains(&which.as_str()) {
+        return one(Value::Cell(CellArray::row(channels::method(args)?)));
     }
     if timeresp::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(timeresp::method(it, &which, args, wanted)?)));

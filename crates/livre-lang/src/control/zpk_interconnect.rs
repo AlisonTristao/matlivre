@@ -45,7 +45,7 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
 }
 
 /// A model of any class, or a numeric matrix as a static gain.
-fn operand(v: &Value) -> R<Zpk> {
+pub(crate) fn operand(v: &Value) -> R<Zpk> {
     match v {
         Value::Object(o) if is_model(o) => zpk_of(model_from(o)?),
         Value::Num(k) => to_zpk(&gain(k)?),
@@ -149,7 +149,7 @@ impl Zpk {
         (&self.z[n], &self.p[n], self.k[n])
     }
 
-    fn setting(&self) -> (Variable, f64, bool) {
+    pub(crate) fn setting(&self) -> (Variable, f64, bool) {
         (self.variable, self.ts, self.is_static())
     }
 }
