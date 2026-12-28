@@ -219,7 +219,10 @@ impl Ss {
     /// The model with this E, where `[]` stands for the identity matrix.
     pub(crate) fn with_e(mut self, e: &Value) -> R<Ss> {
         let (e, n) = (matrix(e)?, self.order());
-        if !e.is_empty() && (e.rows(), e.cols()) != (n, n) {
+        if e.rows() != e.cols() {
+            return rt_id("Controllib:general:ssProperties4", "The \"E\" matrix must be square.");
+        }
+        if !e.is_empty() && e.rows() != n {
             return rt("The A and E matrices must have the same size.");
         }
         self.e = (!e.is_empty() && e != identity(n)).then_some(e);
@@ -336,8 +339,13 @@ pub(crate) fn check_variable(variable: Variable, ts: f64) -> R<()> {
 pub(crate) fn sample_time(v: &Value) -> R<f64> {
     match v {
         Value::Num(m) if m.kind != Kind::Char && m.is_empty() => Ok(-1.0),
-        Value::Num(m) if m.is_scalar() && !m.is_complex() && m.data[0].is_finite() && (m.data[0] >= 0.0 || m.data[0] == -1.0) => Ok(m.data[0]),
-        Value::Object(_) => rt("Copying the properties of another model is not supported yet."),
-        _ => rt_id("Control:ltiobject:TsProperty2", "The value of the \"Ts\" property must be 0, a positive scalar, or -1 to mean unspecified."),
+        Value::Num(m) if m.is_scalar() && m.kind != Kind::Char && !m.is_complex() && m.data[0].is_finite() && (m.data[0] >= 0.0 || m.data[0] == -1.0) => Ok(m.data[0]),
+        Value::Num(m) if m.kind != Kind::Char && !m.is_complex() => wrong_sample_time(),
+        _ if v.is_text() || matches!(v, Value::Num(_)) => rt_id("Control:ltiobject:TsProperty1", "The value of the \"Ts\" property must be a real number."),
+        _ => wrong_sample_time(),
     }
+}
+
+fn wrong_sample_time<T>() -> R<T> {
+    rt_id("Control:ltiobject:TsProperty2", "The value of the \"Ts\" property must be 0, a positive scalar, or -1 to mean unspecified.")
 }

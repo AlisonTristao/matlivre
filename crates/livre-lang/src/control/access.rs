@@ -6,6 +6,7 @@
 
 use super::class::{cell_of, gains, is_model, model_from, model_value, props, roots_cell};
 use super::construct::{check_matrix, check_roots, check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
+use super::errors;
 use super::metadata;
 use super::model::{Model, Variable};
 use crate::ast::Expr;
@@ -51,26 +52,45 @@ pub(crate) fn property_names(o: &Object) -> Vec<&'static str> {
     names(&o.class.name).collect()
 }
 
-/// The full name of a property of a model, given in any case or abbreviated (`num`, `den`), if the
-/// class has it.
-fn find_property(class: &str, name: &str) -> R<Option<&'static str>> {
+/// What a name given for a property stands for.
+enum Found {
+    Property(&'static str),
+    Ambiguous,
+    Nothing,
+}
+
+/// The full name of a property of a model, given in any case or abbreviated (`num`, `den`).
+fn find_property(class: &str, name: &str) -> Found {
     let all = || names(class);
     let lower = name.to_ascii_lowercase();
     // The documented short forms, which are not abbreviations.
     match lower.as_str() {
-        "u" => return Ok(Some("InputName")),
-        "y" => return Ok(Some("OutputName")),
+        "u" => return Found::Property("InputName"),
+        "y" => return Found::Property("OutputName"),
         _ => {}
     }
     if let Some(p) = all().find(|p| p.to_ascii_lowercase() == lower) {
-        return Ok(Some(p));
+        return Found::Property(p);
     }
     let mut found = all().filter(|p| !lower.is_empty() && p.to_ascii_lowercase().starts_with(&lower));
     match (found.next(), found.next()) {
-        (Some(p), None) => Ok(Some(p)),
-        (Some(_), Some(_)) => rt_id("MATLAB:class:AmbiguousProperty", format!("Ambiguous {class} property: '{name}'.")),
-        _ => Ok(None),
+        (Some(p), None) => Found::Property(p),
+        (Some(_), Some(_)) => Found::Ambiguous,
+        _ => Found::Nothing,
     }
+}
+
+/// The property with this name in the arguments of `get`, `set` or a constructor.
+fn argument_property(class: &str, name: &str) -> R<&'static str> {
+    match find_property(class, name) {
+        Found::Property(full) => Ok(full),
+        Found::Ambiguous => rt_id("Control:utility:pnmatch3", format!("The specified property name \"{name}\" is ambiguous. Specify more characters for the property name.")),
+        Found::Nothing => rt_id("Control:utility:pnmatch4", format!("No property of the class \"{class}\" matches the identifier \"{name}\". Use PROPERTIES to get the list of properties for this class.")),
+    }
+}
+
+fn ambiguous<T>(class: &str, name: &str) -> R<T> {
+    rt_id("MATLAB:class:AmbiguousProperty", format!("Ambiguous {class} property: '{name}'."))
 }
 
 /// The value of a property, given its full name.
@@ -80,17 +100,19 @@ pub fn property_value(o: &Object, name: &str) -> Value {
 
 /// The property that `G.name` reads.
 pub fn property(class: &str, name: &str) -> R<&'static str> {
-    match find_property(class, name)? {
-        Some(full) => Ok(full),
-        None => rt_id("MATLAB:noSuchMethodOrField", format!("Unrecognized method, property, or field '{name}' for class '{class}'.")),
+    match find_property(class, name) {
+        Found::Property(full) => Ok(full),
+        Found::Ambiguous => ambiguous(class, name),
+        Found::Nothing => rt_id("MATLAB:noSuchMethodOrField", format!("Unrecognized method, property, or field '{name}' for class '{class}'.")),
     }
 }
 
 /// The property that `G.name = value` changes.
 pub fn assigned_property(class: &str, name: &str) -> R<&'static str> {
-    match find_property(class, name)? {
-        Some(full) => Ok(full),
-        None => rt_id("MATLAB:noPublicFieldForClass", format!("Unrecognized property '{name}' for class '{class}'.")),
+    match find_property(class, name) {
+        Found::Property(full) => Ok(full),
+        Found::Ambiguous => ambiguous(class, name),
+        Found::Nothing => rt_id("MATLAB:noPublicFieldForClass", format!("Unrecognized property '{name}' for class '{class}'.")),
     }
 }
 
@@ -98,15 +120,17 @@ pub fn assigned_property(class: &str, name: &str) -> R<&'static str> {
 /// and `ss`.
 pub(crate) fn named_values<'a>(class: &str, a: &'a [Value]) -> R<Vec<(&'static str, &'a Value)>> {
     if a.len() % 2 != 0 || a.iter().step_by(2).any(|name| !name.is_text()) {
-        return rt_id("Control:general:OptionHelper1", "Invalid syntax. Use name/value pairs to specify options and property values.");
+        return errors::not_pairs();
     }
-    a.chunks(2).map(|p| {
-        let name = p[0].text()?;
-        match find_property(class, &name)? {
-            Some(full) => Ok((full, &p[1])),
-            None => rt_id("Control:utility:pnmatch4", format!("No property of the class \"{class}\" matches the identifier \"{name}\". Use PROPERTIES to get the list of properties for this class.")),
-        }
-    }).collect()
+    a.chunks(2).map(|p| Ok((argument_property(class, &p[0].text()?)?, &p[1]))).collect()
+}
+
+/// The properties of a model that others may take from it: those that are not data and not at their
+/// defaults.
+pub(crate) fn inherited(from: &Object, class: &str) -> Vec<(&'static str, Value)> {
+    let Some(info) = metadata::of(from) else { return Vec::new() };
+    let is_own = |name: &str| name.starts_with("State") || matches!(name, "DisplayFormat" | "Scaled");
+    names(class).filter(|p| !is_own(p)).filter_map(|p| Some((p, info.get(p)?.clone()))).collect()
 }
 
 /// `G.name = value`, for a full property name.
@@ -197,8 +221,12 @@ fn get(it: &mut Interpreter, o: &Object, rest: &[Value], nargout: usize) -> R<Ve
             }
             Ok(vec![Value::Struct(s)])
         }
-        [name] if name.is_text() => Ok(vec![property_value(o, property(class, &name.text()?)?)]),
-        [_] => rt("The name of a property must be text."),
+        [Value::Cell(c)] if c.data.iter().all(|name| name.is_text()) => {
+            let of = |name: &Value| Ok(property_value(o, argument_property(class, &name.text()?)?));
+            Ok(vec![Value::Cell(CellArray::new(c.rows(), c.cols(), c.data.iter().map(of).collect::<R<_>>()?))])
+        }
+        [name] if name.is_text() => Ok(vec![property_value(o, argument_property(class, &name.text()?)?)]),
+        [_] => rt_id("Control:ltiobject:get1", "The second input argument of the \"get\" command must be a string or a string vector."),
         _ => rt("Too many input arguments."),
     }
 }
@@ -224,7 +252,7 @@ fn listed(v: &Value, f: NumFormat, in_cell: bool) -> String {
 fn set(it: &mut Interpreter, o: &Object, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let variable = std::mem::take(&mut it.arg_names).into_iter().next().flatten();
     if rest.is_empty() {
-        return rt("The properties to set and their values must be given.");
+        return errors::not_pairs();
     }
     let pairs: Vec<_> = named_values(&o.class.name, rest)?.into_iter().map(|(name, v)| (name, v.clone())).collect();
     let new = changed(o, &pairs)?;
@@ -249,7 +277,13 @@ pub(crate) fn changed(o: &Object, pairs: &[(&str, Value)]) -> R<Value> {
         return metadata::changed(o, Some(o), &others);
     }
     match model_value(&with_data(&model_from(o)?, &data)?) {
-        Value::Object(new) => metadata::changed(&new, Some(o), &others),
+        Value::Object(new) => {
+            // An identity matrix counts as no E in every operation, but it is still shown.
+            if let (Some((_, e)), Some(at)) = (data.iter().rev().find(|(name, _)| *name == "E"), new.class.prop_index("E")) {
+                new.props.borrow_mut()[at] = e.clone();
+            }
+            metadata::changed(&new, Some(o), &others)
+        }
         _ => unreachable!("a model is an object"),
     }
 }
@@ -278,6 +312,10 @@ fn with_data(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
     check_variable(variable, ts)?;
     Ok(match m {
         Model::Tf(m) => {
+            // Only the constructor takes one vector for all the channels.
+            if m.num.len() != 1 && ["Numerator", "Denominator"].into_iter().filter_map(given).any(|v| !matches!(v, Value::Cell(_))) {
+                return errors::different_tables();
+            }
             let (num, den) = (new("Numerator", &|| cell_of(m, &m.num)), new("Denominator", &|| cell_of(m, &m.den)));
             Model::Tf(from_coefficients(&num, &den, variable, ts)?)
         }

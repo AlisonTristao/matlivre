@@ -195,7 +195,7 @@ fn tf_refuses_wrong_input() {
         ("tf(1,[1 2],'Ts')", "name/value pairs"),
         ("tf(1,{})", "arrays of compatible sizes"),
         ("tf(1,[1 2],-3)", "\"Ts\" property"),
-        ("tf(1,[1 2],'InputName',{'a','b'})", "one text for each"),
+        ("tf(1,[1 2],'InputName',{'a','b'})", "must specify one name per input channel"),
     ] {
         let out = shown(src);
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -281,7 +281,7 @@ fn ss_get() {
 #[test]
 fn models_describe_themselves() {
     // The example of the reference page: Notes keeps the type of text it is given.
-    holds("a = tf(1,[1 2]); b = a;\na.Notes = \"sys1 has a string.\";\nb.Notes = 'sys2 has a character vector.';\nassert(isstring(a.Notes) && ischar(b.Notes) && strcmp(b.Notes,'sys2 has a character vector.'))\nassert(isstring(tf(1).Notes) && isequal(size(tf(1).Notes),[0 1]))\n");
+    holds("a = tf(1,[1 2]); b = a;\na.Notes = \"sys1 has a string.\";\nb.Notes = 'sys2 has a character vector.';\nassert(isstring(a.Notes) && isequal(b.Notes,{'sys2 has a character vector.'}))\nassert(isstring(tf(1).Notes) && isequal(size(tf(1).Notes),[0 1]))\n");
     holds("G = zpk(1,2,3,'Name','motor','TimeUnit','minutes','UserData',{4});\nassert(strcmp(G.Name,'motor') && strcmp(get(G,'TimeUnit'),'minutes') && isequal(G.UserData,{4}))\nset(G,'Name','','Ts',2);\nassert(isempty(G.Name) && G.Ts == 2 && isequal(G.UserData,{4}))\nG.UserData = [];\nassert(isempty(G.UserData))\n");
     // Changing the data, converting a model and taking one of its channels keep them.
     holds("G = tf({1 2},[1 1],'Name','motor','Notes','x');\nG.num{1} = 5;\nfor H = {G, zpk(G), ss(G), G(1,2)}\n  assert(strcmp(H{1}.Name,'motor') && strcmp(H{1}.Notes,'x'))\nend\n");
@@ -295,8 +295,8 @@ fn models_describe_themselves() {
     for (src, part) in [
         ("G.InputDelay = 2;", "'InputDelay' other than its default are not supported yet"),
         ("tf(1,[1 2],'IODelay',0.5);", "'IODelay' other than its default are not supported yet"),
-        ("G.TimeUnit = 'fortnights';", "one of these: nanoseconds"),
-        ("G.Name = 5;", "must be text"),
+        ("G.TimeUnit = 'fortnights';", "one of the following: 'nanoseconds'"),
+        ("G.Name = 5;", "must be set to a character vector"),
         ("G*tf(1,[1 1],'TimeUnit','hours');", "same unit of time"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
@@ -310,7 +310,7 @@ const NAMED: &str = "function named(G,in,out)\n  assert(isequal(G.InputName,in(:
 #[test]
 fn channels_have_names() {
     // One name for several channels is numbered, and u and y are short forms (reference page of tf).
-    holds(&format!("M = tf(ones(2,2));\nM.InputName = 'controls';\nM.y = {{'a','b'}};\nnamed(M,{{'controls(1)','controls(2)'}},{{'a','b'}})\nassert(isequal(M.u,M.InputName))\nM.InputName{{2}} = 'w';\nM.InputUnit = 'V';\nassert(isequal(M.InputName,{{'controls(1)';'w'}}) && isequal(M.InputUnit,{{'V';'V'}}))\nM.u = '';\nnamed(M,{{'',''}},{{'a','b'}})\n{NAMED}"));
+    holds(&format!("M = tf(ones(2,2));\nM.InputName = 'controls';\nM.y = {{'a','b'}};\nnamed(M,{{'controls(1)','controls(2)'}},{{'a','b'}})\nassert(isequal(M.u,M.InputName))\nM.InputName{{2}} = 'w';\nM.InputUnit = {{'V','m'}};\nassert(isequal(M.InputName,{{'controls(1)';'w'}}) && isequal(M.InputUnit,{{'V';'m'}}))\nM.u = '';\nnamed(M,{{'',''}},{{'a','b'}})\n{NAMED}"));
     holds("M = tf(ones(1,5));\nM.InputGroup.controls = [1 2];\nM.InputGroup.noise = [3 5];\nassert(isequal(M.InputGroup.noise,[3 5]))\nN = M(1,[5 1]);\nassert(isequal(N.InputGroup.noise,1) && isequal(N.InputGroup.controls,2))\n");
     // Other numbers of channels do not have the old names.
     holds(&format!("G = tf(1,[1 1],'InputName','u','OutputName','y');\nG = set(G,'num',{{1 2}},'den',{{[1 1] [1 2]}});\nnamed(G,{{'',''}},{{'y'}})\n{NAMED}"));
@@ -418,7 +418,7 @@ fn states_have_names() {
         ("ss(S)", "'a'"),
         ("ss2ss(S,3)", "''"),
         ("S'", "''"),
-        ("set(S,'A',-eye(2),'B',[1;1],'C',[1 1])", "'';''"),
+        ("set(U,'A',-eye(2),'B',[1;1],'C',[1 1])", "'';''"),
     ] {
         holds(&format!("{models}R = {result};\nassert(isequal(R.StateName,{{{states}}}))\n"));
     }
@@ -462,8 +462,8 @@ fn tf_access_refuses_wrong_input() {
         ("G.foo", "'foo'"),
         ("G.foo = 1;", "Unrecognized property 'foo' for class 'tf'."),
         ("G.n", "Ambiguous tf property: 'n'."),
-        ("G.InputGroup.g = 2;", "channel numbers from 1 to 1"),
-        ("G.OutputUnit = 5;", "must be text"),
+        ("G.InputGroup.g = 2;", "Some input channel index is out of range"),
+        ("G.OutputUnit = 5;", "must be set to a cell array of char vectors"),
         ("G.Variable = 'z';", "\"Variable\" property"),
         ("G.Ts = -3;", "\"Ts\" property"),
         ("G.den = [0 0];", "must be nonzero vectors"),
@@ -1042,8 +1042,8 @@ fn zpk_refuses_wrong_input() {
         ("zpk({1},{[2 Inf]},1)", "without Inf or NaN"),
         ("G.P = NaN;", "without Inf or NaN"),
         ("G.foo", "class 'zpk'"),
-        ("G.DisplayFormat = 'foo';", "one of these: roots, frequency, time constant"),
-        ("G = zpk(1,2,3,0.1,'Variable','z^-1','DisplayFormat','frequency');", "'roots'"),
+        ("G.DisplayFormat = 'Foo';", "'roots', 'time constant' or 'frequency'"),
+        ("G = zpk(1,2,3,0.1,'Variable','z^-1','DisplayFormat','frequency');", "is incompatible with the \"Variable\" property"),
         ("zpkdata(G,2)", "Arrays of models"),
         ("zpkdata(G,'w')", "'v'"),
         ("G+zpk(1,2,3,0.1)", "Sampling times must agree"),
@@ -1347,11 +1347,11 @@ fn ss_refuses_wrong_input() {
         ("ss({1})", "The \"D\" matrix must be a numeric array"),
         ("ss(1,1,1,0,-2)", "\"Ts\" property"),
         ("ss(1,1,1,0,'Variable','s')", "matches the identifier \"Variable\""),
-        ("ss(1,1,1,0,'StateName',{'x','v'})", "one text for each"),
+        ("ss(1,1,1,0,'StateName',{'x','v'})", "must match the number of states"),
         ("ss(tf(1,[1 1]),'min')", "not supported yet"),
         ("G.foo", "class 'ss'"),
         ("G.Variable", "class 'ss'"),
-        ("G.E = [1 2]", "same size"),
+        ("G.E = [1 2]", "must be square"),
         ("ssdata(ss(tf([1 0],1)))", "Improper state-space models"),
         ("ctrb(ss(tf([1 0],1)))", "Improper state-space models"),
         ("G.A = [1 2]", "must be square"),
@@ -1599,7 +1599,7 @@ fn proper_descriptor_models_respond() {
     // The frequency response of a derivative.
     holds("[m,p] = bode(ss(tf([1 0 0],[1 1])),[0.5 2 30]);\nw = [0.5;2;30];\nassert(max(abs(squeeze(m)-w.^2./sqrt(1+w.^2))) < 1e-13 && max(abs(squeeze(p)-(180-atand(w)))) < 1e-12)\n");
     // Properties.
-    holds("G = ss(-1,1,1,0);\nassert(isempty(G.E) && isempty(get(G,'E')))\nG.E = 2;\nassert(G.E == 2 && dcgain(G) == 1 && pole(G) == -0.5)\nG.E = 1;\nassert(isempty(G.E))\n");
+    holds("G = ss(-1,1,1,0);\nassert(isempty(G.E) && isempty(get(G,'E')))\nG.E = 2;\nassert(G.E == 2 && dcgain(G) == 1 && pole(G) == -0.5)\nG.E = 1;\nassert(G.E == 1 && pole(G) == -1)\n");
 }
 
 #[test]
@@ -1886,6 +1886,13 @@ fn response_arguments_recorded() {
 
 // Names, properties and display
 
+/// The warnings of a script.
+fn warnings(src: &str) -> Vec<String> {
+    let mut it = Interpreter::new();
+    it.run_source(src).unwrap();
+    it.take_outputs().into_iter().filter_map(|o| if let OutputKind::Warning(w) = o.kind { Some(w) } else { None }).collect()
+}
+
 #[test]
 fn mat2str_of_empty_matrices() {
     holds("assert(isequal({mat2str(zeros(0,2)),mat2str(zeros(1,0)),mat2str([])},{'zeros(0,2)','zeros(1,0)','[]'}))\n");
@@ -1894,4 +1901,52 @@ fn mat2str_of_empty_matrices() {
 #[test]
 fn fieldnames_of_a_model() {
     holds("G = tf(1,[1 2]);\nn = fieldnames(G);\nassert(numel(n) == 18 && isequal(n([1 2 3 18]),{'Numerator';'Denominator';'Variable';'SamplingGrid'}) && isequal(n,properties(G)))\n");
+}
+
+#[test]
+fn values_of_names_units_and_groups() {
+    let models = "M = tf({1 1;1 1},[1 1]); S = ss(-eye(2),ones(2,1),[1 0],0); G = tf(1,[1 2]); Z = zpk(1,2,3);\n";
+    for (src, value) in [
+        ("M.InputName = 'a'; v = M.InputName;", "{'a(1)';'a(2)'}"),
+        ("M.InputName = {}; v = M.InputName;", "{'';''}"),
+        ("M.InputGroup.g = [2 1]; M.InputGroup.h = 1; M.InputGroup.g = []; v = fieldnames(M.InputGroup);", "{'h'}"),
+        ("M.Notes = [\"a\" \"b\"]; v = M.Notes;", "[\"a\";\"b\"]"),
+        ("M.Notes = 'text'; v = M.Notes;", "{'text'}"),
+        ("G.TimeUnit = 'Minutes'; v = G.TimeUnit;", "'minutes'"),
+        ("G.TimeUnit = 'min'; v = G.TimeUnit;", "'minutes'"),
+        ("S.Scaled = 5; v = S.Scaled;", "true"),
+        ("S.E = eye(2); v = S.E;", "eye(2)"),
+        ("Z.DisplayFormat = 'time'; v = Z.DisplayFormat;", "'time constant'"),
+        ("Z.DisplayFormat = 'foo'; v = Z.DisplayFormat;", "'frequency'"),
+        ("v = get(G,{'num','den'});", "{{[0 1]} {[1 2]}}"),
+    ] {
+        holds(&format!("{models}{src}\nassert(isequal(v,{value}))\n"));
+    }
+    for (src, id) in [
+        ("M.InputName = 5;", "Control:ltiobject:setLTI3"),
+        ("M.InputName = {'a','b','c'};", "Control:ltiobject:ltiProperties05"),
+        ("M.InputUnit = 'V';", "Control:ltiobject:ltiProperties15"),
+        ("M.InputGroup = 5;", "Control:ltiobject:ltiProperties07"),
+        ("M.InputGroup.g = [2;1];", "Control:ltiobject:ltiProperties08"),
+        ("M.InputGroup.g = 3;", "Control:ltiobject:ltiProperties09"),
+        ("M.InputGroup.g = [1 1];", "Control:ltiobject:ltiProperties10"),
+        ("M.Name = 5;", "Control:ltiobject:setLTI2"),
+        ("M.Notes = 5;", "Control:ltiobject:setLTI4"),
+        ("G.TimeUnit = 'm';", "Control:ltiobject:setTimeUnit"),
+        ("G.SamplingGrid = 3;", "Control:general:SamplingGrid5"),
+        ("G.Ts = 'a';", "Control:ltiobject:TsProperty1"),
+        ("M.num = 1;", "Control:ltiobject:tfProperties2"),
+        ("S.StateName = 'a';", "Control:ltiobject:ssProperties3"),
+        ("S.StateName = {'a','b'}; set(S,'A',-1,'B',1,'C',1);", "Control:ltiobject:ssProperties3"),
+        ("S.E = [1 2];", "Controllib:general:ssProperties4"),
+        ("Z.DisplayFormat = 1;", "Control:ltiobject:setZPK1"),
+        ("zpk(1,2,3,0.1,'Variable','z^-1','DisplayFormat','frequency');", "Control:ltiobject:zpkProperties3"),
+        ("get(G,'foo')", "Control:utility:pnmatch4"),
+        ("get(G,'n')", "Control:utility:pnmatch3"),
+        ("get(G,1)", "Control:ltiobject:get1"),
+        ("set(G)", "Control:general:OptionHelper1"),
+    ] {
+        holds(&format!("{models}id = '';\ntry, {src} catch e, id = e.identifier; end\nassert(strcmp(id,'{id}'),id)\n"));
+    }
+    assert_eq!(warnings("M = tf(ones(1,2)); M.InputName = {'a','a'};"), ["Some input or output names are repeated."]);
 }

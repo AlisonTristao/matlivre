@@ -1603,7 +1603,9 @@ impl Interpreter {
                     if crate::control::class::is_model(&o) {
                         let f = crate::control::access::assigned_property(&o.class.name, f)?;
                         let new = self.apply_assign(Some(crate::control::access::property_value(&o, f)), rest, rhs)?;
-                        return crate::control::access::assign_property(&o, f, new);
+                        let changed = crate::control::access::assign_property(&o, f, new);
+                        self.show_model_warnings();
+                        return changed;
                     }
                     if !o.has_prop(f) {
                         return rt(format!("Unrecognized property '{f}' for class '{}'.", o.class.name));
@@ -1939,6 +1941,13 @@ If you want to design a new filter with different specifications, use the design
     }
 
     /// Prints the warnings an operator raised (only the matrix divisions raise any).
+    /// Shows the warnings that an operation with models of the Control System Toolbox left.
+    pub(crate) fn show_model_warnings(&mut self) {
+        for text in crate::control::metadata::take_warnings() {
+            self.emit_warning(text, String::new());
+        }
+    }
+
     fn flush_op_warnings(&mut self, op: BinOp) {
         if matches!(op, BinOp::MatLeftDiv | BinOp::MatDiv | BinOp::MatPow) {
             for w in ops::take_warnings() {

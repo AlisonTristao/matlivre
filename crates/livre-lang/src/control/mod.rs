@@ -48,11 +48,10 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
     if margins::NAMES.contains(&name) {
         return margins::call(it, name, a, nargout);
     }
-    if construct::NAMES.contains(&name) {
-        return construct::call(it, name, a, nargout);
-    }
-    if class::NAMES.contains(&name) {
-        return class::call(it, name, a, nargout);
+    if construct::NAMES.contains(&name) || class::NAMES.contains(&name) {
+        let result = if class::NAMES.contains(&name) { class::call(it, name, a, nargout) } else { construct::call(it, name, a, nargout) };
+        it.show_model_warnings();
+        return result;
     }
     let is_model = |v: &Value| matches!(v, Value::Object(o) if class::is_model(o));
     match a.first() {

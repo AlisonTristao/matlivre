@@ -8,18 +8,34 @@
 
 use super::access::has_property;
 use super::channels::size;
-use super::class::{is_model, is_ss, props};
+use super::class::{is_model, is_ss, is_zpk, model_from, props};
+use super::errors;
 use super::interconnect::shared_channels;
 use crate::class::Object;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::nd::IndexArg;
 use crate::value::*;
+use std::cell::RefCell;
 
 type R<T> = Result<T, LangError>;
 
 const DEFAULT_UNIT: &str = "seconds";
 const DISPLAY_FORMATS: &[&str] = &["roots", "frequency", "time constant"];
 const TIME_UNITS: &[&str] = &["nanoseconds", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks", "months", "years"];
+
+thread_local! {
+    /// The warnings of the last operation, which `take_warnings` gives to the interpreter.
+    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn warn(text: impl Into<String>) {
+    WARNINGS.with(|w| w.borrow_mut().push(text.into()));
+}
+
+/// The warnings about names and units that were not shown yet.
+pub fn take_warnings() -> Vec<String> {
+    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
 
 /// The properties of an object that are not at their defaults, if there are any.
 pub(crate) fn of(o: &Object) -> Option<StructArray> {
@@ -117,7 +133,12 @@ pub(crate) fn changed(new: &Object, old: Option<&Object>, pairs: &[(&str, Value)
     }
     let (size, order) = (size(new), order(new));
     if old.is_some_and(|o| self::order(o) != order) {
-        Side::default().store("State", &mut info);
+        // The states have other names only if they are given too.
+        for name in ["StateName", "StatePath", "StateUnit"] {
+            if info.remove_field(name) && !pairs.iter().any(|(given, _)| *given == name) {
+                return errors::wrong_state_texts(name);
+            }
+        }
     }
     for (name, v) in pairs {
         let v = checked(name, v, &size, order)?;
@@ -130,15 +151,18 @@ pub(crate) fn changed(new: &Object, old: Option<&Object>, pairs: &[(&str, Value)
             info.set(name, v);
         }
     }
-    if info.get("DisplayFormat").is_some() && new.get("Variable").is_some_and(|v| v.text().is_ok_and(|v| v.ends_with("^-1"))) {
-        return rt("Models in z^-1 or q^-1 can only be displayed in the format 'roots'.");
+    if let (Some(format), Some(variable)) = (info.get("DisplayFormat"), new.get("Variable")) {
+        let (format, variable) = (format.text()?, variable.text()?);
+        if variable.ends_with("^-1") {
+            return rt_id("Control:ltiobject:zpkProperties3", format!("The value \"{format}\" for the \"DisplayFormat\" property is incompatible with the \"Variable\" property value of \"{variable}\"."));
+        }
     }
     Ok(attached(new, info))
 }
 
 /// The other properties are listed, with the only value they can have.
 fn can_change(name: &str) -> bool {
-    matches!(name, "Name" | "Notes" | "UserData" | "TimeUnit" | "DisplayFormat") || ["Output", "Input", "State"].iter().any(|side| name.starts_with(side) && !name.ends_with("Delay"))
+    matches!(name, "Name" | "Notes" | "UserData" | "TimeUnit" | "DisplayFormat" | "SamplingGrid" | "Scaled") || ["Output", "Input", "State"].iter().any(|side| name.starts_with(side) && !name.ends_with("Delay"))
 }
 
 /// The value of a property of a model with this size and this number of states, as it is stored.
@@ -146,48 +170,120 @@ fn checked(name: &str, v: &Value, size: &[usize], order: usize) -> R<Value> {
     let count = if name.starts_with("State") { order } else { size[usize::from(name.starts_with("Input"))] };
     match name {
         "Name" if v.is_text() => Ok(Value::chars(&v.text()?)),
-        "Name" => rt("The name of a model must be text."),
-        "Notes" if v.is_text() || matches!(v, Value::Str(_)) => Ok(v.clone()),
-        "Notes" if matches!(v, Value::Cell(c) if c.data.iter().all(|t| t.is_text())) => Ok(v.clone()),
-        "Notes" => rt("The notes of a model must be text or a cell array of text."),
-        "TimeUnit" | "DisplayFormat" => {
-            let choices = if name == "TimeUnit" { TIME_UNITS } else { DISPLAY_FORMATS };
-            match v.is_text().then(|| v.text()).transpose()?.and_then(|t| choices.iter().find(|c| **c == t)) {
-                Some(choice) => Ok(Value::chars(choice)),
-                None => rt(format!("The property '{name}' must be one of these: {}.", choices.join(", "))),
+        "Name" => rt_id("Control:ltiobject:setLTI2", "Property \"Name\" must be set to a character vector, for example, 'abc'."),
+        "Notes" => notes(v),
+        "TimeUnit" => {
+            let given = v.is_text().then(|| v.text()).transpose()?.unwrap_or_default().to_lowercase();
+            let mut found = TIME_UNITS.iter().filter(|unit| !given.is_empty() && unit.starts_with(&given));
+            match (found.next(), found.next()) {
+                (Some(unit), None) => Ok(Value::chars(unit)),
+                _ => rt_id(
+                    "Control:ltiobject:setTimeUnit",
+                    "The \"TimeUnit\" property must be set to one of the following: 'nanoseconds', 'microseconds', 'milliseconds', 'seconds', 'minutes', 'hours', 'days', 'weeks', 'months', or 'years'.",
+                ),
             }
         }
-        "InputName" | "OutputName" | "InputUnit" | "OutputUnit" | "StateName" | "StatePath" | "StateUnit" => one_each(name, v, count),
-        "InputGroup" | "OutputGroup" => match v {
-            Value::Struct(s) if s.elems.len() == 1 && s.elems[0].iter().all(|k| are_channels(k, count)) => Ok(v.clone()),
-            _ => rt(format!("The property '{name}' must be a structure whose fields are vectors of channel numbers from 1 to {count}.")),
+        // Only the first letter counts: 'foo' means 'frequency' in MATLAB too.
+        "DisplayFormat" => match v.is_text().then(|| v.text()).transpose()?.and_then(|t| DISPLAY_FORMATS.iter().find(|f| t.get(..1) == f.get(..1))) {
+            Some(format) => Ok(Value::chars(format)),
+            None => rt_id("Control:ltiobject:setZPK1", "The value of the \"DisplayFormat\" property must be one of the following: 'roots', 'time constant' or 'frequency'."),
         },
+        "Scaled" => match v {
+            Value::Num(m) if m.is_scalar() => Ok(Value::bool(m.data[0] != 0.0)),
+            _ => Ok(v.clone()),
+        },
+        "SamplingGrid" => match v {
+            Value::Struct(_) | Value::Table(_) => Ok(v.clone()),
+            _ => rt_id("Control:general:SamplingGrid5", "Sampling grid must be specified as a structure or table."),
+        },
+        "InputName" | "OutputName" | "InputUnit" | "OutputUnit" | "StateName" | "StatePath" | "StateUnit" => one_each(name, v, count),
+        "InputGroup" | "OutputGroup" => groups(name, v, count),
         _ => Ok(v.clone()),
     }
 }
 
-fn are_channels(v: &Value, count: usize) -> bool {
-    matches!(v, Value::Num(m) if m.kind != Kind::Char && m.data.iter().all(|&k| k >= 1.0 && k <= count as f64 && k.fract() == 0.0))
+/// Text, in a cell array, or strings, always one below the other.
+fn notes(v: &Value) -> R<Value> {
+    match v {
+        Value::Num(m) if m.is_empty() => Ok(default("Notes", &[0, 0], 0)),
+        Value::Str(s) => Ok(Value::Str(StrArray { dims: vec![s.data.len(), 1], data: s.data.clone() })),
+        Value::Cell(c) if c.data.iter().all(|t| t.is_text()) => Ok(Value::Cell(CellArray::new(c.data.len(), 1, c.data.clone()))),
+        v if v.is_text() => Ok(Value::Cell(CellArray::new(1, 1, vec![v.clone()]))),
+        _ => rt_id("Control:ltiobject:setLTI4", "Property \"Notes\" must be set to a string vector, for example, [\"a\";\"b\";\"c\"]."),
+    }
 }
 
-/// One text for each of `count` channels or states. A single name `u` for several of them becomes `u(1)`,
-/// `u(2)`..., and a single unit is that of all.
-fn one_each(property: &str, v: &Value, count: usize) -> R<Value> {
+/// The word for the channels that a property like `InputName` describes.
+fn channel_word(property: &str) -> &'static str {
+    if property.starts_with("Input") { "input" } else { "output" }
+}
+
+/// Groups of channels: a structure with a row of different channel numbers in each field. A field
+/// that is empty is left out.
+fn groups(property: &str, v: &Value, count: usize) -> R<Value> {
+    let which = channel_word(property);
+    let wrong = |id: &str, why: String| rt_id(id, format!("Invalid value for \"{property}\" property. {why}"));
     let given = match v {
+        Value::Struct(s) if s.elems.len() == 1 => s,
+        _ => {
+            return rt_id(
+                "Control:ltiobject:ltiProperties07",
+                format!("The value of the \"{property}\" property must be a structure where the field names are the group names and the field values are the {which} channels belonging to each group."),
+            )
+        }
+    };
+    let mut kept = StructArray::scalar();
+    for (name, at) in given.fields.iter().zip(&given.elems[0]) {
+        match at {
+            Value::Num(m) if m.is_empty() => {}
+            Value::Num(m) if m.kind != Kind::Char && m.is_2d() && m.rows() == 1 => {
+                if m.data.iter().any(|&k| k < 1.0 || k > count as f64 || k.fract() != 0.0) {
+                    return wrong("Control:ltiobject:ltiProperties09", format!("Some {which} channel index is out of range."));
+                }
+                if m.data.iter().enumerate().any(|(i, k)| m.data[..i].contains(k)) {
+                    return wrong("Control:ltiobject:ltiProperties10", format!("The vector of {which} channel indices cannot have repeated entries."));
+                }
+                kept.set(name, at.clone());
+            }
+            _ => return wrong("Control:ltiobject:ltiProperties08", format!("Use a row vector of indices to specify each group of {which} channels.")),
+        }
+    }
+    Ok(Value::Struct(kept))
+}
+
+/// One text for each of `count` channels or states. A single name `u` for several channels becomes
+/// `u(1)`, `u(2)`...
+fn one_each(property: &str, v: &Value, count: usize) -> R<Value> {
+    let mut given = match v {
         Value::Cell(c) if c.data.iter().all(|t| t.is_text()) => c.data.iter().map(|t| t.text()).collect::<R<Vec<_>>>()?,
         Value::Str(s) => s.data.iter().map(|t| t.clone().unwrap_or_default()).collect(),
-        Value::Num(m) if m.is_empty() => vec![String::new(); count],
-        v if v.is_text() && count > 1 => {
-            let text = v.text()?;
-            (1..=count).map(|k| if property.ends_with("Name") { format!("{text}({k})") } else { text.clone() }).collect()
-        }
+        Value::Num(m) if m.is_empty() => Vec::new(),
         v if v.is_text() => vec![v.text()?],
-        _ => return rt(format!("The property '{property}' must be text or a cell array of text.")),
+        _ => return rt_id("Control:ltiobject:setLTI3", format!("Property \"{property}\" must be set to a cell array of char vectors, for example, {{'a';'b';'cd'}}.")),
     };
+    let of_channels = !property.starts_with("State");
+    if given.iter().all(|t| t.is_empty()) && given.len() < 2 {
+        given = vec![String::new(); count];
+    } else if given.len() == 1 && count > 1 && of_channels && property.ends_with("Name") {
+        given = (1..=count).map(|k| format!("{}({k})", given[0])).collect();
+    }
     if given.len() != count {
-        return rt(format!("The property '{property}' needs one text for each of its {count} channels or states."));
+        return match property {
+            "InputName" | "OutputName" => rt_id("Control:ltiobject:ltiProperties05", format!("Property \"{property}\" must specify one name per {} channel.", channel_word(property))),
+            _ if of_channels => rt_id("Control:ltiobject:ltiProperties15", format!("The value of the \"{property}\" property must have one entry per {} channel.", channel_word(property))),
+            _ => errors::wrong_state_texts(property),
+        };
+    }
+    if of_channels && property.ends_with("Name") && repeats(given.iter().map(|t| t.as_str())) {
+        warn("Some input or output names are repeated.");
     }
     Ok(texts(given))
+}
+
+/// Whether a name, and not an empty one, appears twice.
+fn repeats<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    names.filter(|n| !n.is_empty()).any(|n| !seen.insert(n))
 }
 
 // ---- the channels of one side --------------------------------------------------------------
