@@ -1924,6 +1924,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         // properties with no output prints the list, as MATLAB does.
         "properties" if nargout == 0 && matches!(arg(a, 0, name)?, Value::Object(_)) || nargout == 0 && arg(a, 0, name)?.is_text() => {
             let (cls, names): (String, Vec<String>) = match arg(a, 0, name)? {
+                Value::Object(o) if crate::control::class::is_model(o) => (o.class.name.clone(), crate::control::access::property_names(o).into_iter().map(String::from).collect()),
                 Value::Object(o) => (
                     o.class.name.clone(),
                     o.class.props.iter().filter(|p| !p.hidden).map(|p| p.name.clone()).chain(o.dyn_props().unwrap_or_default().fields).collect(),
@@ -1946,6 +1947,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
             none()
         }
         "fieldnames" | "properties" => match arg(a, 0, name)? {
+            Value::Object(o) if crate::control::class::is_model(o) => one(name_col(crate::control::access::property_names(o).into_iter().map(Value::chars).collect())),
             Value::Struct(s) => one(name_col(s.fields.iter().map(|n| Value::chars(n)).collect())),
             Value::Object(o) => one(name_col(
                 o.class.props.iter().filter(|p| !p.hidden).map(|p| p.name.clone()).chain(o.dyn_props().unwrap_or_default().fields).map(|n: String| Value::chars(&n)).collect(),

@@ -46,6 +46,11 @@ pub(crate) fn has_property(class: &str, name: &str) -> bool {
     names(class).any(|p| p == name)
 }
 
+/// The properties that `fieldnames` and `properties` list.
+pub(crate) fn property_names(o: &Object) -> Vec<&'static str> {
+    names(&o.class.name).collect()
+}
+
 /// The full name of a property of a model, given in any case or abbreviated (`num`, `den`), if the
 /// class has it.
 fn find_property(class: &str, name: &str) -> R<Option<&'static str>> {

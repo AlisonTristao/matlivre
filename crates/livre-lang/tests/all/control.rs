@@ -1890,3 +1890,8 @@ fn response_arguments_recorded() {
 fn mat2str_of_empty_matrices() {
     holds("assert(isequal({mat2str(zeros(0,2)),mat2str(zeros(1,0)),mat2str([])},{'zeros(0,2)','zeros(1,0)','[]'}))\n");
 }
+
+#[test]
+fn fieldnames_of_a_model() {
+    holds("G = tf(1,[1 2]);\nn = fieldnames(G);\nassert(numel(n) == 18 && isequal(n([1 2 3 18]),{'Numerator';'Denominator';'Variable';'SamplingGrid'}) && isequal(n,properties(G)))\n");
+}
