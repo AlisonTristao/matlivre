@@ -273,6 +273,17 @@ fn channels<T: Num>(m: &Ss) -> R<Zpk> {
     Ok(out)
 }
 
+/// The states that some of these inputs reach and that reach some of these outputs.
+pub(super) fn used_states(m: &Ss, outputs: &[bool], inputs: &[bool]) -> Vec<usize> {
+    let n = m.order();
+    let linked = |from: usize, to: usize| !is_zero(&at(&m.a, to, from));
+    let first = |s: usize| (0..m.d.cols()).any(|j| inputs[j] && !is_zero(&at(&m.b, s, j)));
+    let last = |s: usize| (0..m.d.rows()).any(|i| outputs[i] && !is_zero(&at(&m.c, i, s)));
+    let driven = reached((0..n).map(first).collect(), linked);
+    let seen = reached((0..n).map(last).collect(), |from, to| linked(to, from));
+    (0..n).filter(|&s| driven[s] && seen[s]).collect()
+}
+
 /// The states that can be reached from the marked ones.
 fn reached(mut marked: Vec<bool>, linked: impl Fn(usize, usize) -> bool) -> Vec<bool> {
     let mut open: Vec<usize> = (0..marked.len()).filter(|&s| marked[s]).collect();

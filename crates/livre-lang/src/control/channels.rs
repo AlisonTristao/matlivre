@@ -5,12 +5,13 @@
 //! Reading and removing work on the properties of the object, and no root or polynomial is
 //! computed. All the models put together are joined at once, instead of two at a time.
 
-use super::class::{is_model, is_ss, is_zpk, model_from, model_value, props, ss_value, to_value, zpk_value};
+use super::class::{entries, is_model, is_ss, is_zpk, model_from, model_value, props, ss_value, to_value, zpk_value};
 use super::construct::gain;
 use super::convert::{ss_of, tf_of, zpk_of};
 use super::interconnect::{self, domain};
 use super::model::{Model, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::{self, blocks};
+use super::statespace::{at, built, used_states};
 use super::zpk_interconnect;
 use crate::class::Object;
 use crate::error::{rt, rt_id, LangError};
@@ -119,13 +120,7 @@ pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
     Ok(model_value(&match model_from(&base)? {
         Model::Tf(m) => Model::Tf(tf_assigned(m, &to, tf_of(new)?)?),
         Model::Zpk(m) => Model::Zpk(zpk_assigned(m, &to, zpk_of(new)?)?),
-        // One channel is replaced as a whole, states included.
-        Model::Ss(m) if to.iter().all(is_first) && size(&base).iter().all(|&n| n <= 1) && new.size() == (1, 1) => {
-            let mut new = ss_of(new)?;
-            new.ts = ss_domain([&m, &new].into_iter())?;
-            Model::Ss(new)
-        }
-        Model::Ss(_) => return rt("Changing the channels of an ss model is not supported yet. Use a tf or a zpk, or put the channels together with brackets."),
+        Model::Ss(m) => Model::Ss(ss_assigned(&m, &to, &ss_of(new)?)?),
     }))
 }
 
@@ -169,6 +164,64 @@ fn zpk_assigned(mut m: Zpk, to: &[IndexArg; 2], new: Zpk) -> R<Zpk> {
     place(&mut m.p, size, to, new.p, from, Vec::new())?;
     (m.ny, m.nu) = place(&mut m.k, size, to, new.k, from, ZERO)?;
     Ok(m)
+}
+
+/// The states of `new` follow those of `m`. The channels of `m` that stay are the sum of two parts:
+/// whole outputs, and the other outputs from the inputs that are not assigned, or the same with
+/// inputs and outputs exchanged. Each part only has the states that its channels use, and the
+/// parts with fewer states are taken.
+fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
+    let (size, from) = ((m.d.rows(), m.d.cols()), (new.d.rows(), new.d.cols()));
+    let ts = ss_domain([m, new].into_iter())?;
+    let mut d = entries(&m.d);
+    let (ny, nu) = place(&mut d, size, to, entries(&new.d), from, ZERO)?;
+    let [outputs, inputs] = [to[0].positions(ny), to[1].positions(nu)];
+    if from != (1, 1) && from != (outputs.len(), inputs.len()) {
+        let text = "Unable to perform assignment because the size of the left side is";
+        return rt(format!("{text} {}-by-{} and the size of the right side is {}-by-{}.", outputs.len(), inputs.len(), from.0, from.1));
+    }
+    // The output or the input of `new` that takes each place. A single one takes all of them.
+    let taker = |at: &[usize], count: usize, own: usize| -> Vec<Option<usize>> {
+        (0..count).map(|k| at.iter().rposition(|&p| p == k).map(|p| if own == 1 { 0 } else { p })).collect()
+    };
+    let (rows, cols) = (taker(&outputs, ny, from.0), taker(&inputs, nu, from.1));
+    let marks = |v: &[Option<usize>], assigned: bool| v.iter().map(|k| k.is_some() == assigned).collect::<Vec<_>>();
+    let [(new_rows, old_rows), (new_cols, old_cols)] = [&rows, &cols].map(|v| (marks(v, true), marks(v, false)));
+    let (all_rows, all_cols) = (vec![true; ny], vec![true; nu]);
+    let splits = if used_states(m, &new_rows, &new_cols).is_empty() {
+        // Those channels were zero.
+        vec![[(all_rows, all_cols), (vec![false; ny], vec![false; nu])]]
+    } else {
+        vec![[(old_rows.clone(), all_cols), (new_rows, old_cols.clone())], [(all_rows, old_cols), (old_rows, new_cols)]]
+    };
+    // Each state with the number of its part.
+    let used = |parts: [(Vec<bool>, Vec<bool>); 2]| {
+        let of = |k: usize| used_states(m, &parts[k].0, &parts[k].1).into_iter().map(move |s| (k, s));
+        let states: Vec<(usize, usize)> = of(0).chain(of(1)).collect();
+        (parts, states)
+    };
+    let (parts, mut states) = splits.into_iter().map(used).min_by_key(|(_, s)| s.len()).expect("there is a split");
+    // Parts without states in common leave them in their order.
+    let mut sorted = states.clone();
+    sorted.sort_by_key(|s| s.1);
+    if sorted.windows(2).all(|w| w[0].1 != w[1].1) {
+        states = sorted;
+    }
+    let (kept, n) = (states.len(), states.len() + new.order());
+    let a = built(n, n, |i, j| match (states.get(i), states.get(j)) {
+        (Some(p), Some(q)) if p.0 == q.0 => at(&m.a, p.1, q.1),
+        (None, None) => at(&new.a, i - kept, j - kept),
+        _ => ZERO,
+    });
+    let b = built(n, nu, |i, j| match states.get(i) {
+        Some(&(part, s)) => if j < size.1 && parts[part].1[j] { at(&m.b, s, j) } else { ZERO },
+        None => cols[j].map_or(ZERO, |c| at(&new.b, i - kept, c)),
+    });
+    let c = built(ny, n, |i, j| match states.get(j) {
+        Some(&(part, s)) => if i < size.0 && parts[part].0[i] { at(&m.c, i, s) } else { ZERO },
+        None => rows[i].map_or(ZERO, |r| at(&new.c, r, j - kept)),
+    });
+    Ok(Ss { a, b, c, d: built(ny, nu, |i, j| d[i + j * ny]), ts })
 }
 
 // ---- putting models together ----------------------------------------------------------------

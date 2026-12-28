@@ -1261,8 +1261,17 @@ fn channels_can_be_assigned() {
         ("G(1,2) = zpk(H)", "v(1,2) = h"),
         ("G(1,2) = ss(H)", "v(1,2) = h"),
     ] {
-        holds(&format!("{CHANNELS}H = tf([1 2],[1 4 5]);\nfor k = 1:2\n  G = models{{k}}; was = G;\n  {assignment};\n  assert(strcmp(class(G),class(was)))\n  for x = [0.3+0.1i 2i -1.5+0.7i 4-1i]\n    v = M_(x); h = evalfr(H,x);\n    {change};\n    assert(isequal(size(G),size(v)) && norm(evalfr(G,x)-v) <= 1e-12*max(1,norm(v)))\n    assert(norm(evalfr(was,x)-M_(x)) <= 1e-12*norm(M_(x)))\n  end\nend\n"));
+        holds(&format!("{CHANNELS}H = tf([1 2],[1 4 5]);\nfor k = 1:3\n  G = models{{k}}; was = G;\n  {assignment};\n  assert(strcmp(class(G),class(was)))\n  for x = [0.3+0.1i 2i -1.5+0.7i 4-1i]\n    v = M_(x); h = evalfr(H,x);\n    {change};\n    assert(isequal(size(G),size(v)) && norm(evalfr(G,x)-v) <= 1e-12*max(1,norm(v)))\n    assert(norm(evalfr(was,x)-M_(x)) <= 1e-12*norm(M_(x)))\n  end\nend\n"));
     }
+}
+
+#[test]
+fn channels_of_ss_can_be_assigned() {
+    // As recorded from MATLAB in the difftest case `channels_assign`.
+    holds("S = ss(-1,1,1,0);\nS(2,2) = ss(-3,1,1,0);\nassert(isequal(S.A,[-1 0;0 -3]) && isequal(S.B,eye(2)) && isequal(S.C,eye(2)) && isequal(S.D,zeros(2)))\nS(1,1) = 5;\nassert(isequal(S.A,-3) && isequal(S.B,[0 1]) && isequal(S.C,[0;1]) && isequal(S.D,[5 0;0 0]))\nS(:,2) = [];\nassert(isequal(S.A,-3) && isequal(S.B,0) && isequal(S.C,[0;1]) && isequal(S.D,[5;0]))\n");
+    // A state is only repeated when the channels that stay need it.
+    holds("G = ss([-1 1;0 -2],eye(2),eye(2),0);\nP = G; P(1,2) = 7;\nassert(isequal(P.A,[-1 0;0 -2]) && isequal(P.D,[0 7;0 0]))\nP = G; P(1,:) = [1 2];\nassert(isequal(P.A,-2) && isequal(P.D,[1 2;0 0]))\nP = G; P(2,1) = ss(-9,1,1,0);\nassert(isequal(P.A,[-1 1 0;0 -2 0;0 0 -9]) && isequal(P.B,[1 0;0 1;1 0]) && isequal(P.C,[1 0 0;0 1 1]))\n");
+    holds(&format!("{}for i = 1:2\n  for j = 1:3\n    P = G; P(i,j) = g;\n    assert(order(P) <= 8)\n    same(P,@(x) set_entry(G_(x),i,j,g_(x)))\n  end\nend\nP = G; P(1:2,[3 1]) = g;\nsame(P,@(x) set_entry(G_(x),1:2,[3 1],g_(x)))\nP = G; P(:,[1 3]) = F(:,2:3);\nsame(P,@(x) set_entry(G_(x),1:2,[1 3],subsref(F_(x),substruct('()',{{':',2:3}}))))\nfunction v = set_entry(v,i,j,w)\n  v(i,j) = w;\nend\n{SAME_FUNCTION}", RANDOM.replace("TS", "0")));
 }
 
 #[test]
@@ -1297,7 +1306,9 @@ fn changing_channels_refuses_wrong_input() {
         ("G(1,1).Ts = 0.1", "same sample time"),
         ("G(1,2) = []", "Only whole outputs"),
         ("G(3,:) = []", "exceeds"),
-        ("S(1,1) = 5", "ss model is not supported yet"),
+        ("S(1,:) = [1 2 3]", "Unable to perform assignment"),
+        ("S(1,:) = [1;2]", "left side is 1-by-2 and the size of the right side is 2-by-1"),
+        ("S(1,1) = tf(1,[1 1],0.1)", "same sample time"),
         ("append(G,'a')", "numeric matrix"),
         ("append(G,{1})", "numeric matrix"),
         ("append(G,tf(1,[1 1],0.1))", "same sample time"),
