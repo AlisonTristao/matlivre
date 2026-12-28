@@ -1191,6 +1191,8 @@ fn channels_refuse_wrong_input() {
             ("[G; G(:,1)]", "same number of inputs"),
             ("[G 1]", "same number of outputs"),
             ("[G 'ab']", "numeric matrix"),
+            ("[G {1}]", "Variables of type \"cell\" cannot be combined"),
+            ("[{1}; G]", "Variables of type \"cell\" cannot be combined"),
             ("[G [tf(1,[1 1],0.1); 1]]", "same sample time"),
             ("cat(3,G,G)", "Arrays of models"),
         ] {

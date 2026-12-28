@@ -315,6 +315,10 @@ pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
         let (d, data) = nd::concat(parts, dim)?;
         return Ok(Value::Str(StrArray::from_dims(d, data)));
     }
+    // A model next to a cell array is an error, not one more cell.
+    if crate::control::channels::any_model(&items) {
+        return crate::control::channels::concat(&items, dim);
+    }
     if items.iter().any(|v| matches!(v, Value::Cell(_))) {
         let parts: Vec<(Dims, Vec<Value>)> = items
             .into_iter()
@@ -345,9 +349,6 @@ pub fn concat(items: Vec<Value>, dim: usize) -> R<Value> {
     }
     if items.iter().all(crate::gfx::is_gfx) {
         return crate::gfx::concat(items, dim);
-    }
-    if crate::control::channels::any_model(&items) {
-        return crate::control::channels::concat(&items, dim);
     }
     if items.iter().any(|v| matches!(v, Value::Object(_) | Value::Func(_))) {
         return rt("Arrays of objects or function handles are not supported in this version; use a cell array.");

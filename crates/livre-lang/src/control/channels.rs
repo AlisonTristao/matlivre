@@ -13,7 +13,7 @@ use super::model::{Model, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::{self, blocks};
 use super::zpk_interconnect;
 use crate::class::Object;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::indexing;
 use crate::nd::{self, IndexArg};
 use crate::value::*;
@@ -189,6 +189,9 @@ pub fn any_model(items: &[Value]) -> bool {
 
 /// `[G1 G2 ...]` (`dim` 1) or `[G1; G2; ...]` (`dim` 0).
 pub fn concat(items: &[Value], dim: usize) -> R<Value> {
+    if items.iter().any(|v| matches!(v, Value::Cell(_))) {
+        return rt_id("Control:general:InvalidOperand", "Invalid operand. Variables of type \"cell\" cannot be combined with other models.");
+    }
     match dim {
         0 => together(items, Layout::Column),
         1 => together(items, Layout::Row),
