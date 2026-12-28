@@ -38,6 +38,8 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "plus" => sum(&arg(0)?, &arg(1)?)?,
         "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
         "mtimes" => product(&arg(0)?, &arg(1)?)?,
+        "times" => channels_product(&arg(0)?, &arg(1)?)?,
+        "conj" => conjugate(arg(0)?),
         "mrdivide" | "mldivide" => {
             let (mut a, mut b) = (arg(0)?, arg(1)?);
             let is_finite = if which == "mrdivide" {
@@ -196,6 +198,19 @@ fn sum(a: &Zpk, b: &Zpk) -> R<Zpk> {
         return errors::different_sizes();
     }
     build(ny, nu, domain(a.setting(), b.setting())?, |i, j| channel_sum(&[a.at(i, j), b.at(i, j)]))
+}
+
+/// `G.*H`, the product channel by channel.
+fn channels_product(a: &Zpk, b: &Zpk) -> R<Zpk> {
+    if (a.ny, a.nu) != (b.ny, b.nu) {
+        return errors::different_sizes();
+    }
+    build(a.ny, a.nu, domain(a.setting(), b.setting())?, |i, j| Ok(channel_product(a.at(i, j), b.at(i, j))))
+}
+
+fn conjugate(mut m: Zpk) -> Zpk {
+    m.z.iter_mut().chain(&mut m.p).flatten().chain(&mut m.k).for_each(|c| *c = c.conj());
+    m
 }
 
 fn product(a: &Zpk, b: &Zpk) -> R<Zpk> {

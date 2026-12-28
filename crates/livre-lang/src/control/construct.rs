@@ -1,6 +1,6 @@
 //! Creating models: `tf`, `zpk` and `ss`.
 
-use super::access::{changed, named_values};
+use super::access::{changed, inherited, named_values};
 use super::class::{channels, entries, is_model, model_from, ss_value, to_value, zpk_value};
 use super::convert::{ss_of, tf_of, to_zpk, zpk_of};
 use super::errors;
@@ -22,8 +22,8 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
     if nargout > 1 {
         return rt("Too many output arguments.");
     }
-    // Converting a model with complex coefficients gives no warning.
-    let is_new = !matches!(a.first(), Some(Value::Object(_)));
+    // A gain, or a conversion, with complex numbers gives no warning.
+    let is_new = a.len() > 1 && !matches!(a.first(), Some(Value::Object(_)));
     let mut others = Vec::new();
     let new = match name {
         "zpk" => {
@@ -58,7 +58,8 @@ fn tf(a: &[Value], others: &mut Others) -> R<Tf> {
     match a {
         [] => gain(&Matrix::empty()),
         [first, rest @ ..] if first.is_text() => variable_model("tf", &first.text()?, rest),
-        [Value::Object(o)] if is_model(o) => tf_of(model_from(o)?),
+        // MATLAB ignores a number after the model.
+        [Value::Object(o)] | [Value::Object(o), Value::Num(Matrix { kind: Kind::Double, .. })] if is_model(o) => tf_of(model_from(o)?),
         [Value::Num(k)] => gain(k),
         [_] => rt("The input of tf must be a numeric matrix, a model or the name of a variable."),
         [num, den, rest @ ..] => {
@@ -77,6 +78,7 @@ fn zpk(a: &[Value], others: &mut Others) -> R<Zpk> {
         [Value::Object(o)] if is_model(o) => zpk_of(model_from(o)?),
         [Value::Num(k)] => to_zpk(&gain(k)?),
         [_] => rt("The input of zpk must be a numeric matrix, a model or the name of a variable."),
+        [Value::Object(o), second] if is_model(o) && !second.is_text() => errors::not_pairs(),
         [_, _] => invalid_syntax("zpk"),
         [_, _, k, ..] if !matches!(k, Value::Num(m) if m.kind != Kind::Char) => invalid_syntax("zpk"),
         [z, p, k, rest @ ..] => {
@@ -122,7 +124,8 @@ pub(crate) fn from_roots(z: &Value, p: &Value, k: &Value, variable: Variable, ts
     let k_size = (!gains.is_scalar()).then(|| (gains.rows(), gains.cols()));
     let mut sizes = [z_size, p_size, k_size].into_iter().flatten();
     let (ny, nu) = sizes.next().unwrap_or((1, 1));
-    if sizes.any(|s| s != (ny, nu)) {
+    // One gain does not stand for no channels.
+    if sizes.any(|s| s != (ny, nu)) || (ny * nu == 0 && gains.is_scalar()) {
         return rt_id("Control:ltiobject:zpkProperties4", "The values of the \"Z\", \"P\" and \"K\" properties must have compatible sizes.");
     }
     let n = ny * nu;
@@ -135,9 +138,18 @@ fn ss(a: &[Value], others: &mut Others) -> R<Ss> {
     match a {
         [] => from_matrices(&none, &none, &none, &none, 0.0),
         [Value::Object(o)] if is_model(o) => ss_of(model_from(o)?),
+        [Value::Object(o), second, ..] if is_model(o) && !second.is_text() => {
+            rt_id("Control:transformation:InvalidConversionSyntax", "Invalid syntax for conversion to \"ss\". Type \"help DynamicSystem/ss\" for valid syntax.")
+        }
         [Value::Object(o), ..] if is_model(o) => rt("The options of the conversion to ss are not supported yet."),
         [d @ Value::Num(_)] if is_finite_matrix(d) => from_matrices(&none, &none, &none, d, 0.0),
         [_] => errors::wrong_matrix("D"),
+        // A gain with properties.
+        [d @ Value::Num(_), rest @ ..] if !d.is_text() && rest[0].is_text() => {
+            let (_, ts) = options("ss", rest, others)?;
+            check_matrix("D", d)?;
+            from_matrices(&none, &none, &none, d, ts)
+        }
         [_, _] | [_, _, _] => invalid_syntax("ss"),
         [first, ..] if first.is_text() => invalid_syntax("ss"),
         [a, b, c, d, rest @ ..] => {
@@ -255,9 +267,8 @@ pub(crate) fn from_coefficients(num: &Value, den: &Value, variable: Variable, ts
     let (dy, du, mut d) = channels(den)?;
     let (cell_n, cell_d) = (matches!(num, Value::Cell(_)), matches!(den, Value::Cell(_)));
     // A row vector next to a cell array stands for every channel.
-    let incompatible = || rt_id("Control:ltiobject:tfProperties2", "The values of the \"Numerator\" and \"Denominator\" properties must be arrays of compatible sizes.");
-    if cell_n != cell_d && (n.is_empty() || d.is_empty()) {
-        return incompatible();
+    if cell_d && !cell_n && d.is_empty() {
+        return errors::different_tables();
     }
     if cell_n && !cell_d {
         d = vec![d.swap_remove(0); n.len()];
@@ -265,7 +276,7 @@ pub(crate) fn from_coefficients(num: &Value, den: &Value, variable: Variable, ts
         n = vec![n.swap_remove(0); d.len()];
         return Tf::new(dy, du, n, d, variable, ts);
     } else if (ny, nu) != (dy, du) {
-        return incompatible();
+        return errors::different_tables();
     }
     Tf::new(ny, nu, n, d, variable, ts)
 }
@@ -299,11 +310,19 @@ fn variable_model(class: &str, text: &str, rest: &[Value]) -> R<Tf> {
 }
 
 /// The variable and the sample time in `[Ts,] 'Name',value,...`. The other properties go to `others`.
+/// A model in the place of the sample time gives its own, and its other properties.
 fn options(class: &str, a: &[Value], others: &mut Others) -> R<(Variable, f64)> {
     let (mut ts, pairs) = match a {
+        [Value::Object(o), rest @ ..] if is_model(o) => {
+            others.extend(inherited(o, class));
+            (model_from(o)?.ts(), rest)
+        }
         [first, rest @ ..] if !first.is_text() => (sample_time(first)?, rest),
         _ => (0.0, a),
     };
+    if pairs.len() < a.len() && pairs.first().is_some_and(|v| !v.is_text()) {
+        return invalid_syntax(class);
+    }
     let mut variable = None;
     for (name, v) in named_values(class, pairs)? {
         match name {

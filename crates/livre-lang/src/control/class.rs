@@ -2,6 +2,7 @@
 //! objects and the models of `model`.
 
 use super::convert::{tf_of, zpk_of};
+use super::errors;
 use super::model::{Model, Poly, Ss, Tf, Variable, Zpk};
 use crate::builtins::{one, Ret};
 use crate::class::{ClassDef, Object};
@@ -21,7 +22,7 @@ const TF_PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
 const ZPK_PROPS: &[&str] = &["Z", "P", "K", "Variable", "Ts"];
 const SS_PROPS: &[&str] = &["A", "B", "C", "D", "E", "Ts"];
 /// The methods implemented here; `all_methods` has those of the other modules too.
-const METHODS: &[&str] = &["tfdata", "zpkdata", "disp"];
+const METHODS: &[&str] = &["tfdata", "zpkdata", "disp", "exp", "sum", "sqrt", "real", "imag", "not", "and", "or", "rdivide", "ldivide", "power"];
 /// The classes `isa` also accepts for a model.
 const ANCESTORS: &[&str] = &["numlti", "lti", "DynamicSystem", "InputOutputModel"];
 
@@ -212,8 +213,12 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
         return rt("Not enough input arguments.");
     };
     let (which, wanted) = (which.text()?, wanted.as_usize()?);
+    if METHODS.contains(&which.as_str()) {
+        no_operation(&which)?;
+    }
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
+        check_operands(&which, args)?;
         let result = interconnect::method(it, &which, args)?;
         return one(Value::Cell(CellArray::row(result.into_iter().map(|v| metadata::combined(&which, args, v)).collect::<R<_>>()?)));
     }
@@ -230,6 +235,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
         return rt("The first argument must be a model.");
     };
     let m = model_from(o)?;
+    let rest = without_array_index(&which, rest)?;
     let outputs = match which.as_str() {
         "tfdata" => tfdata(&tf_of(m)?, rest)?,
         "zpkdata" => zpkdata(&zpk_of(m)?, rest)?,
@@ -245,10 +251,47 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
     one(Value::Cell(CellArray::row(outputs)))
 }
 
+/// The functions of numbers that have no meaning for a model.
+fn no_operation(which: &str) -> R<()> {
+    match which {
+        "tfdata" | "zpkdata" | "disp" => Ok(()),
+        "exp" => rt_id("Control:transformation:exp2", "The input argument of the \"exp\" command must be a transfer function of the form -M*s."),
+        "sum" => rt_id("MATLAB:sum:wrongInput", "Invalid data type. First argument must be numeric or logical."),
+        "sqrt" => rt_id("MATLAB:math:mustBeFloat", "Invalid data type. Argument must be double or single."),
+        _ => errors::not_numeric(),
+    }
+}
+
+/// Refuses the powers and the divisions that no class of models has.
+fn check_operands(which: &str, a: &[Value]) -> R<()> {
+    let size = |v: &Value| if let Value::Object(o) = v { super::channels::size(o) } else { v.dims() };
+    match (which, a) {
+        ("mpower", [base, _]) if !matches!(base, Value::Object(_)) => {
+            rt_id("MATLAB:UndefinedFunction", format!("Undefined function 'iosize' for input arguments of type '{}'.", base.class_name()))
+        }
+        ("mpower", [_, Value::Num(k)]) if k.kind == Kind::Char => errors::wrong_exponent(),
+        ("mrdivide", [_, by @ (Value::Object(_) | Value::Num(_))]) if size(by)[0] != size(by)[1] => {
+            rt_id("Control:combination:divide2", "In \"SYS1/SYS2\", the model SYS2 must have the same number of inputs as outputs.")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The arguments without those that only choose a model of an array, where a single model is an
+/// array of one.
+fn without_array_index<'a>(which: &str, rest: &'a [Value]) -> R<&'a [Value]> {
+    match which {
+        "pole" => as_vectors(rest).map(|_| &rest[..0]),
+        // MATLAB ignores the second argument.
+        "damp" if rest.len() == 1 => Ok(&[]),
+        _ => Ok(rest),
+    }
+}
+
 /// `[num,den,Ts] = tfdata(G)`; with `'v'`, a model of one channel gives row vectors instead of
 /// cell arrays.
 fn tfdata(m: &Tf, options: &[Value]) -> R<Vec<Value>> {
-    if as_vectors("tfdata", options)? && m.num.len() == 1 {
+    if as_vectors(options)? && m.num.len() == 1 {
         return Ok(vec![row_of(&m.num[0]), row_of(&m.den[0]), Value::num(m.ts)]);
     }
     Ok(vec![cell_of(m, &m.num), cell_of(m, &m.den), Value::num(m.ts)])
@@ -257,26 +300,18 @@ fn tfdata(m: &Tf, options: &[Value]) -> R<Vec<Value>> {
 /// `[z,p,k,Ts] = zpkdata(G)`; with `'v'`, a model of one channel gives column vectors instead of
 /// cell arrays.
 fn zpkdata(m: &Zpk, options: &[Value]) -> R<Vec<Value>> {
-    if as_vectors("zpkdata", options)? && m.k.len() == 1 {
+    if as_vectors(options)? && m.k.len() == 1 {
         return Ok(vec![col_value(&m.z[0]), col_value(&m.p[0]), gains(m), Value::num(m.ts)]);
     }
     Ok(vec![roots_cell(m, &m.z), roots_cell(m, &m.p), gains(m), Value::num(m.ts)])
 }
 
-/// Whether the option 'v' is given. Numbers choose a model of an array, and a single model is the
+/// Whether the option 'v' is given. The others choose a model of an array, and a single model is the
 /// first one of an array of one.
-fn as_vectors(name: &str, options: &[Value]) -> R<bool> {
+fn as_vectors(options: &[Value]) -> R<bool> {
     let is_v = |v: &Value| v.is_text() && v.text().is_ok_and(|t| t.eq_ignore_ascii_case("v"));
-    let (vectors, numbers) = match options {
-        [numbers @ .., last] if is_v(last) => (true, numbers),
-        numbers => (false, numbers),
-    };
-    for v in numbers {
-        match v {
-            Value::Num(k) if k.kind != Kind::Char && k.is_scalar() && k.data[0] == 1.0 => {}
-            Value::Num(k) if k.kind != Kind::Char => return rt("Arrays of models are not supported yet, so the number of the model can only be 1."),
-            _ => return rt(format!("The options of {name} are the number of a model of an array and 'v'.")),
-        }
+    if options.iter().any(|v| !is_v(v) && !matches!(v, Value::Num(k) if k.is_scalar() && k.data[0] == 1.0)) {
+        return errors::beyond_array();
     }
-    Ok(vectors)
+    Ok(options.iter().any(is_v))
 }

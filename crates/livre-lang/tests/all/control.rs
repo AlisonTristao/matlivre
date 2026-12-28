@@ -1044,8 +1044,8 @@ fn zpk_refuses_wrong_input() {
         ("G.foo", "class 'zpk'"),
         ("G.DisplayFormat = 'Foo';", "'roots', 'time constant' or 'frequency'"),
         ("G = zpk(1,2,3,0.1,'Variable','z^-1','DisplayFormat','frequency');", "is incompatible with the \"Variable\" property"),
-        ("zpkdata(G,2)", "Arrays of models"),
-        ("zpkdata(G,'w')", "'v'"),
+        ("zpkdata(G,2)", "exceeds the system array dimensions"),
+        ("zpkdata(G,'w')", "exceeds the system array dimensions"),
         ("G+zpk(1,2,3,0.1)", "Sampling times must agree"),
         ("zpk(ones(2))+zpk(ones(3))", "I/O dimensions must agree"),
         ("zpk(ones(2))*zpk(ones(3))", "I/O dimensions must agree"),
@@ -1949,4 +1949,41 @@ fn values_of_names_units_and_groups() {
         holds(&format!("{models}id = '';\ntry, {src} catch e, id = e.identifier; end\nassert(strcmp(id,'{id}'),id)\n"));
     }
     assert_eq!(warnings("M = tf(ones(1,2)); M.InputName = {'a','a'};"), ["Some input or output names are repeated."]);
+}
+
+#[test]
+fn arguments_of_constructors_and_operators() {
+    let models = "G = tf(2,[1 2],0.1,'InputName','u','Name','plant'); S = ss(-1,1,1,0);\n";
+    // A model after the data gives its properties.
+    holds(&format!("{models}H = tf(1,[1 3],G);\nassert(H.Ts == 0.1 && strcmp(H.Name,'plant') && isequal(H.InputName,{{'u'}}) && isequal(H.den,{{[1 3]}}))\n"));
+    holds(&format!("{models}K = ss([1 2;3 4],'InputName',{{'a','b'}});\nassert(isstatic(K) && isequal(K.D,[1 2;3 4]) && isequal(K.InputName,{{'a';'b'}}))\n"));
+    holds("G = tf([1 2],[1 3]);\nassert(isa(G.*G,'tf') && isequal(tfdata(G.*G),{[1 4 4]}) && isequal(tfdata(conj(tf(1i,[1 2]))),{[0 -1i]}))\nassert(isequal(damp([-3 1;0 -4]),[3;4]) && isequal(size(tf({},1)),[0 0]))\n");
+    holds("assert(isequal(zpkdata(zpk(1,2,3),'v',1),1) && isequal(tfdata(tf(tf(1,[1 2]),1),'v'),[0 1]))\n");
+    for (src, id) in [
+        ("tf(1,2,3,4)", "Control:general:InvalidSyntaxForCommand"),
+        ("zpk(G,1)", "Control:general:OptionHelper1"),
+        ("ss(G,1)", "Control:transformation:InvalidConversionSyntax"),
+        ("zpk({},{},1)", "Control:ltiobject:zpkProperties4"),
+        ("tfdata(G,'foo')", "Control:ltiobject:access2"),
+        ("pole(G,1,2,3)", "Control:ltiobject:access2"),
+        ("G./G", "MATLAB:math:mustBeNumericCharOrLogical"),
+        ("~G", "MATLAB:math:mustBeNumericCharOrLogical"),
+        ("G & 1", "MATLAB:math:mustBeNumericCharOrLogical"),
+        ("real(G)", "MATLAB:math:mustBeNumericCharOrLogical"),
+        ("2^G", "MATLAB:UndefinedFunction"),
+        ("sum(G)", "MATLAB:sum:wrongInput"),
+        ("exp(G)", "Control:transformation:exp2"),
+        ("sqrt(G)", "MATLAB:math:mustBeFloat"),
+        ("G/tf(ones(1,2))", "Control:combination:divide2"),
+        ("series(1,2)", "MATLAB:narginchk:notEnoughInputs"),
+        ("feedback(1,2)", "MATLAB:narginchk:notEnoughInputs"),
+        ("feedback(G,1,2)", "Control:combination:feedback9"),
+        ("feedback(G,1,'a')", "Control:combination:feedback9"),
+        ("series(tf(ones(2)),G,[1 2],1)", "Control:combination:VectorsSameLength"),
+        ("parallel(G,G,1,2,1,1)", "Control:general:IndexOutOfRange"),
+    ] {
+        holds(&format!("{models}id = '';\ntry, {src}; catch e, id = e.identifier; end\nassert(strcmp(id,'{id}'),id)\n"));
+    }
+    // One argument gives no warning about complex numbers.
+    assert!(warnings("G = tf(1i); H = zpk(1i);").is_empty());
 }

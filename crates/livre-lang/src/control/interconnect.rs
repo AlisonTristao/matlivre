@@ -20,7 +20,7 @@ use crate::value::*;
 
 /// The methods implemented here.
 pub(crate) const METHODS: &[&str] = &[
-    "plus", "minus", "uplus", "uminus", "mtimes", "mrdivide", "mldivide", "mpower", "inv", "transpose", "ctranspose", "series", "parallel", "feedback",
+    "plus", "minus", "uplus", "uminus", "mtimes", "mrdivide", "mldivide", "mpower", "inv", "transpose", "ctranspose", "times", "conj", "series", "parallel", "feedback",
 ];
 
 type R<T> = Result<T, LangError>;
@@ -34,7 +34,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         None => errors::too_few_inputs(),
     };
     let most = match which {
-        "uplus" | "uminus" | "inv" | "transpose" | "ctranspose" => 1,
+        "uplus" | "uminus" | "inv" | "transpose" | "ctranspose" | "conj" => 1,
         "series" => 4,
         "parallel" => 6,
         "feedback" => 5,
@@ -42,6 +42,9 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
     };
     if a.len() > most {
         return rt("Too many input arguments.");
+    }
+    if which == "times" && matches!(a, [x, y] if [x, y].into_iter().any(is_one_channel)) {
+        return method(it, "mtimes", a);
     }
     if a.iter().any(|v| matches!(v, Value::Object(o) if is_ss(o))) {
         return super::ss_interconnect::method(it, which, a);
@@ -62,6 +65,8 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "plus" => sum(&arg(0)?, &arg(1)?)?,
         "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
         "mtimes" => product(&arg(0)?, &arg(1)?)?,
+        "times" => channels_product(&arg(0)?, &arg(1)?)?,
+        "conj" => conjugate(arg(0)?),
         "mrdivide" | "mldivide" => {
             let (mut a, mut b) = (arg(0)?, arg(1)?);
             let by = if which == "mrdivide" { &mut b } else { &mut a };
@@ -85,6 +90,14 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         _ => return rt(format!("Unrecognized method '{which}' for class 'tf'.")),
     };
     Ok(vec![to_value(&m)])
+}
+
+/// A model of one channel, or a number.
+fn is_one_channel(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => super::channels::size(o) == [1, 1],
+        v => v.dims() == [1, 1],
+    }
 }
 
 /// The warning of `inv` or of a division by a model that is singular at every point.
@@ -192,6 +205,19 @@ fn sum(a: &Tf, b: &Tf) -> R<Tf> {
         return errors::different_sizes();
     }
     build(ny, nu, domain(a.setting(), b.setting())?, |i, j| channel_sum(a.at(i, j), b.at(i, j)))
+}
+
+/// `G.*H`, the product channel by channel.
+fn channels_product(a: &Tf, b: &Tf) -> R<Tf> {
+    if (a.ny, a.nu) != (b.ny, b.nu) {
+        return errors::different_sizes();
+    }
+    build(a.ny, a.nu, domain(a.setting(), b.setting())?, |i, j| channel_product(a.at(i, j), b.at(i, j)))
+}
+
+fn conjugate(mut m: Tf) -> Tf {
+    m.num.iter_mut().chain(&mut m.den).flatten().for_each(|c| *c = c.conj());
+    m
 }
 
 fn product(a: &Tf, b: &Tf) -> R<Tf> {
@@ -327,7 +353,7 @@ pub(crate) fn connected(a: Size, b: Size, channels: &[Value]) -> R<Option<(Vec<u
         [outputs, inputs] => {
             let (o, i) = (positions(outputs, a.0)?, positions(inputs, b.1)?);
             if o.len() != i.len() {
-                return rt("As many outputs of the first model as inputs of the second one must be connected.");
+                return rt_id("Control:combination:VectorsSameLength", "In the \"series(M1,M2,OUTPUTS1,INPUTS2)\" command, OUTPUTS1 and INPUTS2 must be vectors of the same length.");
             }
             Ok(Some((o, i)))
         }
@@ -356,6 +382,11 @@ pub(crate) fn shared_channels(a: Size, b: Size, channels: &[Value]) -> R<Option<
     let [i1, i2, o1, o2] = channels else {
         return if channels.is_empty() { Ok(None) } else { rt("The shared inputs and outputs of both models must be given.") };
     };
+    for (v, count, list) in [(i1, a.1, "IN1"), (i2, b.1, "IN2"), (o1, a.0, "OUT1"), (o2, b.0, "OUT2")] {
+        if matches!(v, Value::Num(m) if outside(m, count)) {
+            return rt_id("Control:general:IndexOutOfRange", format!("In the \"parallel(M1,M2,IN1,IN2,OUT1,OUT2)\" command, some index in {list} is out of range."));
+        }
+    }
     let (i1, i2) = (positions(i1, a.1)?, positions(i2, b.1)?);
     let (o1, o2) = (positions(o1, a.0)?, positions(o2, b.0)?);
     if i1.len() != i2.len() || o1.len() != o2.len() {
@@ -400,8 +431,9 @@ fn feedback(g: &Tf, k: &Tf, rest: &[Value]) -> R<Tf> {
 pub(crate) fn feedback_sign(rest: &[Value]) -> R<f64> {
     match rest {
         [] => Ok(-1.0),
-        [s] if s.is_text() => rt("Connecting by name is not supported yet."),
-        [s] => s.scalar(),
+        [s] if s.is_text() && s.text()? == "name" => rt("Connecting by name is not supported yet."),
+        [Value::Num(s)] if s.is_scalar() && s.kind != Kind::Char && s.data[0].abs() == 1.0 => Ok(s.data[0]),
+        [_] => rt_id("Control:combination:feedback9", "The feedback sign must be set to +1 or -1."),
         _ => rt("Choosing the channels of a feedback loop is not supported yet."),
     }
 }
