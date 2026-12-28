@@ -193,7 +193,7 @@ fn tf_refuses_wrong_input() {
         ("tf(1,[1 2],'Ts')", "name/value pairs"),
         ("tf(1,{})", "arrays of compatible sizes"),
         ("tf(1,[1 2],-3)", "\"Ts\" property"),
-        ("tf(1,[1 2],'InputName','u')", "not supported yet"),
+        ("tf(1,[1 2],'InputName',{'a','b'})", "one text for each"),
     ] {
         let out = shown(src);
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -302,6 +302,79 @@ fn models_describe_themselves() {
     }
 }
 
+/// Compares the names of the inputs and of the outputs of `G`, given as cell arrays.
+const NAMED: &str = "function named(G,in,out)\n  assert(isequal(G.InputName,in(:)) && isequal(G.OutputName,out(:)))\nend\n";
+
+#[test]
+fn channels_have_names() {
+    // One name for several channels is numbered, and u and y are short forms (reference page of tf).
+    holds(&format!("M = tf(ones(2,2));\nM.InputName = 'controls';\nM.y = {{'a','b'}};\nnamed(M,{{'controls(1)','controls(2)'}},{{'a','b'}})\nassert(isequal(M.u,M.InputName))\nM.InputName{{2}} = 'w';\nM.InputUnit = 'V';\nassert(isequal(M.InputName,{{'controls(1)';'w'}}) && isequal(M.InputUnit,{{'V';'V'}}))\nM.u = '';\nnamed(M,{{'',''}},{{'a','b'}})\n{NAMED}"));
+    holds("M = tf(ones(1,5));\nM.InputGroup.controls = [1 2];\nM.InputGroup.noise = [3 5];\nassert(isequal(M.InputGroup.noise,[3 5]))\nN = M(1,[5 1]);\nassert(isequal(N.InputGroup.noise,1) && isequal(N.InputGroup.controls,2))\n");
+    // Other numbers of channels do not have the old names.
+    holds(&format!("G = tf(1,[1 1],'InputName','u','OutputName','y');\nG = set(G,'num',{{1 2}},'den',{{[1 1] [1 2]}});\nnamed(G,{{'',''}},{{'y'}})\n{NAMED}"));
+}
+
+#[test]
+fn get_lists_the_name_of_a_channel() {
+    let list = shown("G = tf(1,[1 1],'InputName','u','OutputName','speed');\nget(G)\n").concat();
+    assert!(list.contains("   InputName: {'u'}\n") && list.contains("  OutputName: {'speed'}\n") && list.contains("   InputUnit: {''}\n"), "{list}");
+}
+
+#[test]
+fn channel_names_follow_the_channels() {
+    let models = "M = tf({1 2;3 4},[1 1],'InputName',{'p','q'},'OutputName',{'r','s'});\nA = tf(1,[1 1],'InputName','ua','OutputName','ya');\nB = tf(1,[1 2],'InputName','ub','OutputName','yb');\nC = tf(1,[1 3]);\n";
+    for (result, inputs, outputs) in [
+        ("M(1,2)", "'q'", "'r'"),
+        ("M(:,[2 1])", "'q','p'", "'r','s'"),
+        ("ss(M)", "'p','q'", "'r','s'"),
+        ("[A B]", "'ua','ub'", "''"),
+        ("[A C]", "'ua',''", "'ya'"),
+        ("[A; A]", "'ua'", "'ya','ya'"),
+        ("append(A,zpk(B),2)", "'ua','ub',''", "'ya','yb',''"),
+        // The first model is on the right of a product.
+        ("A*B", "'ub'", "'ya'"),
+        ("A*ss(B)", "'ub'", "'ya'"),
+        ("series(A,B)", "'ua'", "'yb'"),
+        ("inv(A)", "'ya'", "'ua'"),
+        ("A/B", "'yb'", "'ya'"),
+        ("A\\B", "'ub'", "'ua'"),
+        ("feedback(A,B)", "'ua'", "'ya'"),
+        // Names that conflict are not inherited.
+        ("A+B", "''", "''"),
+        ("A+C", "'ua'", "'ya'"),
+        ("1-A", "'ua'", "'ya'"),
+        ("2*M/4", "'p','q'", "'r','s'"),
+        ("parallel(M,tf(ones(2)),1,2,1,2)", "'q','p',''", "'s','r',''"),
+    ] {
+        holds(&format!("{models}named({result},{{{inputs}}},{{{outputs}}})\n{NAMED}"));
+    }
+    holds(&format!("{models}M(3,1) = B;\nnamed(M,{{'p','q'}},{{'r','s',''}})\nM(:,1) = [];\nnamed(M,{{'q'}},{{'r','s',''}})\n{NAMED}"));
+}
+
+#[test]
+fn display_of_channel_names() {
+    // The example of the reference page of tf.
+    let expected = [
+        "  From input \"Current\" to output...",
+        "                s + 1",
+        "   Torque:  -------------",
+        "            s^2 + 2 s + 2",
+        "",
+        "                      1",
+        "   Angular Velocity:  -",
+        "                      s",
+        "",
+        "Continuous-time transfer function.",
+    ];
+    assert_eq!(body("tf({[1 1];1},{[1 2 2];[1 0]},'InputName','Current','OutputName',{'Torque' 'Angular Velocity'})"), expected);
+    assert_eq!(body("zpk([],-1,1,'InputName','r','OutputName','y')")[..2], ["  From input \"r\" to output \"y\":", "    1"]);
+    // Names take the place of u1, u2... in an ss.
+    assert_eq!(
+        body("ss(-1,[1 2],3,0,'InputName',{'force',''},'OutputName','x')")[4..],
+        ["  B =", "       force     u2", "   x1      1      2", "", "  C =", "      x1", "   x   3", "", "  D =", "      force     u2", "   x      0      0", "", "Continuous-time state-space model."]
+    );
+}
+
 #[test]
 fn tf_set() {
     holds("h = tf(1,[1 2]);\nset(h,'num',[1 2],'den',[1 3 4]);\n[n,d] = tfdata(h,'v');\nassert(isequal(n,[0 1 2]) && isequal(d,[1 3 4]))\n");
@@ -339,7 +412,8 @@ fn tf_access_refuses_wrong_input() {
         ("G.foo", "'foo'"),
         ("G.foo = 1;", "Unrecognized property 'foo' for class 'tf'."),
         ("G.n", "Ambiguous tf property: 'n'."),
-        ("G.InputName = 'u';", "not supported yet"),
+        ("G.InputGroup.g = 2;", "channel numbers from 1 to 1"),
+        ("G.OutputUnit = 5;", "must be text"),
         ("G.Variable = 'z';", "\"Variable\" property"),
         ("G.Ts = -3;", "\"Ts\" property"),
         ("G.den = [0 0];", "must be nonzero vectors"),
@@ -897,7 +971,7 @@ fn zpk_refuses_wrong_input() {
         ("zpk(1,2,'a')", "Type \"help zpk\""),
         ("zpk(magic(3),1,1)", "must be vectors or cell arrays"),
         ("zpk('w')", "cannot be a string"),
-        ("zpk(1,2,3,'InputName','u')", "not supported yet"),
+        ("zpk(1,2,3,'InputDelay',1)", "not supported yet"),
         ("zpk(NaN,1,1)", "without Inf or NaN"),
         ("zpk({1},{[2 Inf]},1)", "without Inf or NaN"),
         ("G.P = NaN;", "without Inf or NaN"),

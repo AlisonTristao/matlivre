@@ -51,6 +51,12 @@ pub(crate) fn has_property(class: &str, name: &str) -> bool {
 fn find_property(class: &str, name: &str) -> R<Option<&'static str>> {
     let all = || names(class);
     let lower = name.to_ascii_lowercase();
+    // The documented short forms, which are not abbreviations.
+    match lower.as_str() {
+        "u" => return Ok(Some("InputName")),
+        "y" => return Ok(Some("OutputName")),
+        _ => {}
+    }
     if let Some(p) = all().find(|p| p.to_ascii_lowercase() == lower) {
         return Ok(Some(p));
     }

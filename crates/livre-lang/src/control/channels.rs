@@ -71,8 +71,7 @@ fn each_table(o: &Object, [outputs, inputs]: &[IndexArg; 2], f: impl Fn(&Value, 
         "C" => f(v, &[outputs.clone(), IndexArg::All]),
         _ => Ok(v.clone()),
     });
-    let new = Value::Object(Object { class: o.class.clone(), props: Rc::new(RefCell::new(changed.collect::<R<_>>()?)) });
-    Ok(metadata::kept(o, new))
+    Ok(Value::Object(Object { class: o.class.clone(), props: Rc::new(RefCell::new(changed.collect::<R<_>>()?)) }))
 }
 
 /// `G(outputs,inputs)`. An ss keeps all its states.
@@ -80,7 +79,8 @@ pub fn index(o: &Object, idx: &[IndexArg]) -> R<Value> {
     if idx.is_empty() {
         return Ok(Value::Object(o.clone()));
     }
-    each_table(o, &subscripts(o, idx)?, indexing::index)
+    let at = subscripts(o, idx)?;
+    Ok(metadata::selected(o, each_table(o, &at, indexing::index)?, &at))
 }
 
 // ---- changing ------------------------------------------------------------------------------
@@ -125,7 +125,7 @@ pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
         Model::Zpk(m) => Model::Zpk(zpk_assigned(m, &to, zpk_of(new)?)?),
         Model::Ss(m) => Model::Ss(ss_assigned(&m, &to, &ss_of(new)?)?),
     });
-    Ok(metadata::kept(&base, new))
+    Ok(metadata::grown(&base, new))
 }
 
 /// The subscript `[]`.
@@ -155,7 +155,8 @@ fn removed(o: &Object, from: &[IndexArg; 2]) -> R<Value> {
     }
     // The table that does not depend on what is removed has a colon in both places.
     let is_whole = |idx: &[IndexArg]| idx.iter().all(|k| matches!(k, IndexArg::All));
-    each_table(o, from, |v, idx| if is_whole(idx) { Ok(v.clone()) } else { indexing::assign(Some(v.clone()), idx, Value::empty()) })
+    let new = each_table(o, from, |v, idx| if is_whole(idx) { Ok(v.clone()) } else { indexing::assign(Some(v.clone()), idx, Value::empty()) })?;
+    Ok(metadata::without(o, new, from))
 }
 
 /// Writes the entries of one table over those of another one, which may grow.
@@ -286,7 +287,7 @@ fn together(items: &[Value], layout: Layout) -> R<Value> {
     } else {
         to_value(&tf_joined(operands(items, interconnect::operand)?, layout)?)
     };
-    metadata::combined(items, new)
+    metadata::together(items, new, [layout != Layout::Row, layout != Layout::Column])
 }
 
 fn operands<T>(items: &[Value], operand: fn(&Value) -> R<T>) -> R<Vec<T>> {

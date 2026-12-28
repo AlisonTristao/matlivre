@@ -210,7 +210,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
         let result = interconnect::method(it, &which, args)?;
-        return one(Value::Cell(CellArray::row(result.into_iter().map(|v| metadata::combined(args, v)).collect::<R<_>>()?)));
+        return one(Value::Cell(CellArray::row(result.into_iter().map(|v| metadata::combined(&which, args, v)).collect::<R<_>>()?)));
     }
     if channels::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(channels::method(args)?)));

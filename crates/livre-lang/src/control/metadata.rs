@@ -9,12 +9,15 @@
 use super::access::has_property;
 use super::channels::size;
 use super::class::{is_model, props};
+use super::interconnect::shared_channels;
 use crate::class::Object;
 use crate::error::{rt, LangError};
+use crate::nd::IndexArg;
 use crate::value::*;
 
 type R<T> = Result<T, LangError>;
 
+const DEFAULT_UNIT: &str = "seconds";
 const TIME_UNITS: &[&str] = &["nanoseconds", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks", "months", "years"];
 
 /// The properties of an object that are not at their defaults, if there are any.
@@ -46,6 +49,14 @@ pub(crate) fn value(o: &Object, name: &str) -> Value {
     set.unwrap_or_else(|| default(name, &size(o), order(o)))
 }
 
+/// The texts in a property like `InputName`, empty where there is none.
+pub(crate) fn names(o: &Object, name: &str) -> Vec<String> {
+    match value(o, name) {
+        Value::Cell(c) => c.data.iter().map(|t| t.text().unwrap_or_default()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The unit of time.
 pub(crate) fn time_unit(o: &Object) -> String {
     value(o, "TimeUnit").text().unwrap_or_default()
@@ -70,7 +81,7 @@ fn default(name: &str, size: &[usize], order: usize) -> Value {
         "InputGroup" | "OutputGroup" | "SamplingGrid" => Value::Struct(StructArray::scalar()),
         "Notes" => Value::Str(StrArray { dims: vec![0, 1], data: Vec::new() }),
         "Name" => Value::chars(""),
-        "TimeUnit" => Value::chars("seconds"),
+        "TimeUnit" => Value::chars(DEFAULT_UNIT),
         "DisplayFormat" => Value::chars("roots"),
         "Scaled" => Value::bool(false),
         // E, Offsets and UserData.
@@ -86,9 +97,17 @@ fn texts(v: Vec<String>) -> Value {
 /// `new`, made from the model `old`, with the properties of that model except those in `pairs`.
 pub(crate) fn changed(new: &Object, old: Option<&Object>, pairs: &[(&str, Value)]) -> R<Value> {
     let mut info = old.and_then(of).unwrap_or_default();
+    // With other numbers of channels, the names of the old ones have no meaning.
+    if let Some(old) = old.filter(|o| size(o) != size(new)) {
+        for (which, (before, now)) in SIDES.into_iter().zip(size(old).into_iter().zip(size(new))) {
+            if before != now {
+                Side::default().store(which, &mut info);
+            }
+        }
+    }
     let (size, order) = (size(new), order(new));
     for (name, v) in pairs {
-        let v = checked(name, v)?;
+        let v = checked(name, v, &size)?;
         let no_delay = name.ends_with("Delay") && matches!(&v, Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && m.data.iter().all(|&d| d == 0.0));
         if no_delay || v == default(name, &size, order) {
             info.remove_field(name);
@@ -103,11 +122,12 @@ pub(crate) fn changed(new: &Object, old: Option<&Object>, pairs: &[(&str, Value)
 
 /// The other properties are listed, with the only value they can have.
 fn can_change(name: &str) -> bool {
-    matches!(name, "Name" | "Notes" | "UserData" | "TimeUnit")
+    matches!(name, "Name" | "Notes" | "UserData" | "TimeUnit") || SIDES.iter().any(|side| name.starts_with(side) && !name.ends_with("Delay"))
 }
 
-/// The value of a property, as it is stored.
-fn checked(name: &str, v: &Value) -> R<Value> {
+/// The value of a property of a model with this size, as it is stored.
+fn checked(name: &str, v: &Value, size: &[usize]) -> R<Value> {
+    let count = size[usize::from(name.starts_with("Input"))];
     match name {
         "Name" if v.is_text() => Ok(Value::chars(&v.text()?)),
         "Name" => rt("The name of a model must be text."),
@@ -118,41 +138,276 @@ fn checked(name: &str, v: &Value) -> R<Value> {
             Some(unit) => Ok(Value::chars(unit)),
             None => rt(format!("The unit of time must be one of these: {}.", TIME_UNITS.join(", "))),
         },
+        "InputName" | "OutputName" | "InputUnit" | "OutputUnit" => one_each(name, v, count),
+        "InputGroup" | "OutputGroup" => match v {
+            Value::Struct(s) if s.elems.len() == 1 && s.elems[0].iter().all(|k| are_channels(k, count)) => Ok(v.clone()),
+            _ => rt(format!("The property '{name}' must be a structure whose fields are vectors of channel numbers from 1 to {count}.")),
+        },
         _ => Ok(v.clone()),
     }
 }
 
-// ---- results of operations -----------------------------------------------------------------
+fn are_channels(v: &Value, count: usize) -> bool {
+    matches!(v, Value::Num(m) if m.kind != Kind::Char && m.data.iter().all(|&k| k >= 1.0 && k <= count as f64 && k.fract() == 0.0))
+}
 
-/// `new`, the result of converting or cutting down the model `from`, with the properties of that
-/// model that its class has too.
-pub(crate) fn kept(from: &Object, new: Value) -> Value {
-    match (of(from), &new) {
-        (Some(mut info), Value::Object(o)) if is_model(o) => {
-            for name in info.fields.clone() {
-                if !has_property(&o.class.name, &name) {
-                    info.remove_field(&name);
+/// One text for each of `count` channels. A single name `u` for several of them becomes `u(1)`,
+/// `u(2)`..., and a single unit is that of all.
+fn one_each(property: &str, v: &Value, count: usize) -> R<Value> {
+    let given = match v {
+        Value::Cell(c) if c.data.iter().all(|t| t.is_text()) => c.data.iter().map(|t| t.text()).collect::<R<Vec<_>>>()?,
+        Value::Str(s) => s.data.iter().map(|t| t.clone().unwrap_or_default()).collect(),
+        Value::Num(m) if m.is_empty() => vec![String::new(); count],
+        v if v.is_text() && count > 1 => {
+            let text = v.text()?;
+            (1..=count).map(|k| if property.ends_with("Name") { format!("{text}({k})") } else { text.clone() }).collect()
+        }
+        v if v.is_text() => vec![v.text()?],
+        _ => return rt(format!("The property '{property}' must be text or a cell array of text.")),
+    };
+    if given.len() != count {
+        return rt(format!("The property '{property}' needs one text for each of the {count} channels."));
+    }
+    Ok(texts(given))
+}
+
+// ---- the channels of one side --------------------------------------------------------------
+
+/// The two sides of a model, in the order of its size.
+const SIDES: [&str; 2] = ["Output", "Input"];
+
+/// What the inputs or the outputs are called.
+#[derive(Clone, Default)]
+struct Side {
+    count: usize,
+    names: Option<Vec<Value>>,
+    units: Option<Vec<Value>>,
+    /// The positions of the channels in each group.
+    groups: Vec<(String, Vec<usize>)>,
+}
+
+impl Side {
+    fn of(info: &StructArray, which: &str, count: usize) -> Side {
+        let list = |p: &str| match info.get(&format!("{which}{p}")) {
+            Some(Value::Cell(c)) => Some(c.data.clone()),
+            _ => None,
+        };
+        let groups = match info.get(&format!("{which}Group")) {
+            Some(Value::Struct(s)) => s.fields.iter().zip(&s.elems[0]).filter_map(|(name, v)| match v {
+                Value::Num(m) => Some((name.clone(), m.data.iter().map(|&k| k as usize - 1).collect())),
+                _ => None,
+            }).collect(),
+            _ => Vec::new(),
+        };
+        Side { count, names: list("Name"), units: list("Unit"), groups }
+    }
+
+    /// Writes them over those of `info`.
+    fn store(self, which: &str, info: &mut StructArray) {
+        let mut groups = StructArray::scalar();
+        for (name, at) in self.groups {
+            groups.set(&name, Value::Num(Matrix::row(at.into_iter().map(|k| k as f64 + 1.0).collect())));
+        }
+        let list = |v: Option<Vec<Value>>| v.filter(|v| v.iter().any(|t| t.dims() != [0, 0])).map(|v| Value::Cell(CellArray::new(v.len(), 1, v)));
+        let groups = (!groups.fields.is_empty()).then_some(Value::Struct(groups));
+        for (p, v) in [("Name", list(self.names)), ("Unit", list(self.units)), ("Group", groups)] {
+            let name = format!("{which}{p}");
+            match v {
+                Some(v) => info.set(&name, v),
+                None => { info.remove_field(&name); }
+            }
+        }
+    }
+
+    /// The channels at these positions, with new ones where there is none.
+    fn picked(&self, at: &[Option<usize>]) -> Side {
+        let list = |v: &Option<Vec<Value>>| v.as_ref().map(|v| at.iter().map(|k| k.map_or_else(|| Value::chars(""), |k| v[k].clone())).collect());
+        let groups = self.groups.iter().map(|(name, members)| {
+            let now = (0..at.len()).filter(|&i| at[i].is_some_and(|k| members.contains(&k))).collect::<Vec<_>>();
+            (name.clone(), now)
+        });
+        Side { count: at.len(), names: list(&self.names), units: list(&self.units), groups: groups.filter(|(_, now)| !now.is_empty()).collect() }
+    }
+
+    /// The channels that two models share. Where one of them has no name the other gives it, and
+    /// names, units or groups that conflict are left out.
+    fn agreed(a: Side, b: Side) -> Side {
+        let is_none = |t: &Value| t.dims() == [0, 0];
+        let list = |a: Option<Vec<Value>>, b: Option<Vec<Value>>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let clash = a.iter().zip(&b).any(|(x, y)| !is_none(x) && !is_none(y) && x != y);
+                (!clash).then(|| a.into_iter().zip(b).map(|(x, y)| if is_none(&x) { y } else { x }).collect())
+            }
+            (a, b) => a.or(b),
+        };
+        let mut groups = a.groups;
+        for (name, at) in b.groups {
+            match groups.iter().position(|(n, _)| *n == name) {
+                None => groups.push((name, at)),
+                Some(k) if groups[k].1 != at => { groups.remove(k); }
+                Some(_) => {}
+            }
+        }
+        Side { count: a.count, names: list(a.names, b.names), units: list(a.units, b.units), groups }
+    }
+
+    /// The channels of all the sides, one after the other.
+    fn joined(sides: &[Side]) -> Side {
+        let mut all = Side { count: sides.iter().map(|s| s.count).sum(), ..Side::default() };
+        let list = |of: fn(&Side) -> &Option<Vec<Value>>| {
+            sides.iter().any(|s| of(s).is_some()).then(|| sides.iter().flat_map(|s| of(s).clone().unwrap_or_else(|| vec![Value::chars(""); s.count])).collect())
+        };
+        (all.names, all.units) = (list(|s| &s.names), list(|s| &s.units));
+        let mut before = 0;
+        for s in sides {
+            for (name, at) in &s.groups {
+                let at = at.iter().map(|k| k + before);
+                match all.groups.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, members)) => members.extend(at),
+                    None => all.groups.push((name.clone(), at.collect())),
                 }
             }
-            attached(o, info)
+            before += s.count;
         }
-        _ => new,
+        all
     }
 }
 
-/// `new`, the result of combining several models, with their unit of time. Nothing else is taken
-/// from them: a result has no name or notes of its own.
-pub(crate) fn combined(models: &[Value], new: Value) -> R<Value> {
+/// The outputs and the inputs of a model, or of a matrix, whose channels have no names.
+fn sides(v: &Value) -> [Side; 2] {
+    let (size, info) = match v {
+        Value::Object(o) if is_model(o) => (size(o), of(o).unwrap_or_default()),
+        v => (v.dims(), StructArray::scalar()),
+    };
+    [0, 1].map(|k| Side::of(&info, SIDES[k], size[k]))
+}
+
+// ---- results of operations -----------------------------------------------------------------
+
+/// `new`, the result of converting the model `from`, with the properties of that model that its
+/// class has too.
+pub(crate) fn kept(from: &Object, new: Value) -> Value {
+    with_channels(from, new, |_, _| None)
+}
+
+/// `new`, the channels of the model `from` at these subscripts.
+pub(crate) fn selected(from: &Object, new: Value, at: &[IndexArg; 2]) -> Value {
+    with_channels(from, new, |k, _| match &at[k] {
+        IndexArg::All => None,
+        IndexArg::List { ix, .. } => Some(ix.iter().copied().map(Some).collect()),
+    })
+}
+
+/// `new`, the model `from` without the channels at these subscripts.
+pub(crate) fn without(from: &Object, new: Value, at: &[IndexArg; 2]) -> Value {
+    with_channels(from, new, |k, count| match &at[k] {
+        IndexArg::All => None,
+        IndexArg::List { ix, .. } => Some((0..count).filter(|i| !ix.contains(i)).map(Some).collect()),
+    })
+}
+
+/// `new`, the model `from` with some channels replaced, and perhaps new ones after the old ones.
+pub(crate) fn grown(from: &Object, new: Value) -> Value {
+    let Value::Object(o) = &new else { return new };
+    let now = size(o);
+    with_channels(from, new, |k, count| (now[k] != count).then(|| (0..now[k]).map(|i| (i < count).then_some(i)).collect()))
+}
+
+/// `new` with the properties of `from`. For each side and its number of channels, `at` gives the
+/// old position of each channel, or `None` when they are the same.
+fn with_channels(from: &Object, new: Value, at: impl Fn(usize, usize) -> Option<Vec<Option<usize>>>) -> Value {
+    let (Some(mut info), Value::Object(o)) = (of(from), &new) else { return new };
+    for name in info.fields.clone() {
+        if !has_property(&o.class.name, &name) {
+            info.remove_field(&name);
+        }
+    }
+    for (k, count) in size(from).into_iter().enumerate() {
+        if let Some(at) = at(k, count) {
+            Side::of(&info, SIDES[k], count).picked(&at).store(SIDES[k], &mut info);
+        }
+    }
+    attached(o, info)
+}
+
+/// `new`, the result of the operation `which` of `interconnect` on these arguments, with the names,
+/// units and groups that its inputs and outputs have there. Its name and notes are not taken from them.
+pub(crate) fn combined(which: &str, a: &[Value], new: Value) -> R<Value> {
+    if !any_in(a) {
+        return Ok(new);
+    }
+    let two = a.get(1).filter(|_| which != "mpower");
+    let [y1, u1] = sides(&a[0]);
+    let [y2, u2] = two.map(sides).unwrap_or_default();
+    let ends = match which {
+        "uplus" | "uminus" | "feedback" => [y1, u1],
+        "inv" => [u1, y1],
+        "mpower" if a[1].scalar()? < 0.0 => [u1, y1],
+        "mpower" => [y1, u1],
+        "series" => [y2, u1],
+        "mtimes" => product([y1, u1], [y2, u2], &a[..2]),
+        "mrdivide" => product([y1, u1], [u2, y2], &a[..2]),
+        "mldivide" => product([u1, y1], [y2, u2], &a[..2]),
+        "parallel" if a.len() > 2 => match shared_channels((y1.count, u1.count), (y2.count, u2.count), &a[2..])? {
+            Some([rows1, cols1, rows2, cols2]) => [Side::agreed(y1.picked(&rows1), y2.picked(&rows2)), Side::agreed(u1.picked(&cols1), u2.picked(&cols2))],
+            None => return Ok(new),
+        },
+        // One channel is added to all of the other model, whose names stay.
+        "plus" | "minus" | "parallel" => match ((y1.count, u1.count), (y2.count, u2.count)) {
+            (one, two) if one == two => [Side::agreed(y1, y2), Side::agreed(u1, u2)],
+            ((1, 1), _) => [y2, u2],
+            _ => [y1, u1],
+        },
+        // The names of a transpose are left out.
+        _ => <[Side; 2]>::default(),
+    };
+    finished(&a[..a.len().min(2)], new, ends)
+}
+
+/// The outputs of the first factor and the inputs of the second one. A number, or one channel next
+/// to several, scales the other factor and leaves its names.
+fn product([y1, u1]: [Side; 2], [y2, u2]: [Side; 2], factors: &[Value]) -> [Side; 2] {
+    let is_one = |y: &Side, u: &Side| (y.count, u.count) == (1, 1);
+    let is_number = |v: &Value| matches!(v, Value::Num(m) if m.is_scalar());
+    let (one1, one2) = (is_one(&y1, &u1), is_one(&y2, &u2));
+    if is_number(&factors[0]) || (one1 && !one2) {
+        [y2, u2]
+    } else if is_number(&factors[1]) || (one2 && !one1) {
+        [y1, u1]
+    } else {
+        [y1, u2]
+    }
+}
+
+/// `new`, these models put together, sharing their outputs or their inputs unless they are joined.
+pub(crate) fn together(models: &[Value], new: Value, joined: [bool; 2]) -> R<Value> {
     if !any_in(models) {
         return Ok(new);
     }
+    let all: Vec<_> = models.iter().map(sides).filter(|[y, u]| (y.count, u.count) != (0, 0)).collect();
+    let ends = [0, 1].map(|k| {
+        let mut sides = all.iter().map(|s| s[k].clone());
+        if joined[k] { Side::joined(&sides.collect::<Vec<_>>()) } else { sides.next().map_or_else(Side::default, |first| sides.fold(first, Side::agreed)) }
+    });
+    finished(models, new, ends)
+}
+
+/// `new` with these outputs and inputs, and the unit of time of the models it was made from.
+fn finished(models: &[Value], new: Value, ends: [Side; 2]) -> R<Value> {
     let mut units = models.iter().filter_map(|v| if let Value::Object(o) = v { is_model(o).then(|| time_unit(o)) } else { None });
     let unit = units.next().unwrap_or_default();
     if units.any(|u| u != unit) {
         return rt("The models must have the same unit of time (TimeUnit).");
     }
-    match &new {
-        Value::Object(o) => changed(o, None, &[("TimeUnit", Value::chars(&unit))]),
-        _ => Ok(new),
+    let Value::Object(o) = &new else { return Ok(new) };
+    let mut info = StructArray::scalar();
+    for ((which, count), side) in SIDES.into_iter().zip(size(o)).zip(ends) {
+        if side.count == count {
+            side.store(which, &mut info);
+        }
     }
+    if unit != DEFAULT_UNIT {
+        info.set("TimeUnit", Value::chars(&unit));
+    }
+    Ok(attached(o, info))
 }

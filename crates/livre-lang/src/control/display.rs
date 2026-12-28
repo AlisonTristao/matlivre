@@ -38,12 +38,24 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
     }
     let mut out: Vec<String> = Vec::new();
     if let Model::Ss(m) = m {
-        matrices(m, &mut out);
+        matrices(m, o, &mut out);
     }
+    let (inputs, outputs) = (metadata::names(o, "InputName"), metadata::names(o, "OutputName"));
+    let is_named = |names: &[String]| names.iter().any(|n| !n.is_empty());
+    let has_heads = ny * nu > 1 || is_named(&inputs) || is_named(&outputs);
     for j in 0..if matches!(m, Model::Ss(_)) { 0 } else { nu } {
-        if ny * nu > 1 {
-            let from = if nu > 1 { format!("input {}", j + 1) } else { "input".into() };
-            out.push(format!("  From {from} to {}", if ny > 1 { "output..." } else { "output:" }));
+        if has_heads {
+            let from = match inputs[j].as_str() {
+                "" if nu > 1 => format!("input {}", j + 1),
+                "" => "input".into(),
+                name => format!("input \"{name}\""),
+            };
+            let to = match outputs[0].as_str() {
+                _ if ny > 1 => "output...".into(),
+                "" => "output:".into(),
+                name => format!("output \"{name}\":"),
+            };
+            out.push(format!("  From {from} to {to}"));
         }
         for i in 0..ny {
             let k = i + j * ny;
@@ -57,11 +69,16 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
                 Model::Zpk(m) => factored(&m.z[k], &m.p[k], m.k[k], m.variable),
                 Model::Ss(_) => unreachable!("written above"),
             };
-            // The number of the output goes next to the fraction bar.
-            let label = if ny > 1 { format!("   {}:  ", i + 1) } else { "  ".into() };
-            let (lines, bar) = fraction(&n, &d, BROKEN_WIDTH.saturating_sub(label.len()));
+            // The name or the number of the output goes next to the fraction bar.
+            let label = match outputs[i].as_str() {
+                _ if ny == 1 => "  ".into(),
+                "" => format!("   {}:  ", i + 1),
+                name => format!("   {name}:  "),
+            };
+            let margin = label.chars().count();
+            let (lines, bar) = fraction(&n, &d, BROKEN_WIDTH.saturating_sub(margin));
             for (n, line) in lines.iter().enumerate() {
-                let start = if n == bar { label.clone() } else { " ".repeat(label.len()) };
+                let start = if n == bar { label.clone() } else { " ".repeat(margin) };
                 out.push(start + line);
             }
             out.push(" ".into());
@@ -86,28 +103,33 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
 }
 
 /// The matrices, with a name for each state, input and output; only D when there are no states.
-fn matrices(m: &Ss, out: &mut Vec<String>) {
-    let all = [("A", &m.a, 'x', 'x'), ("B", &m.b, 'x', 'u'), ("C", &m.c, 'y', 'x'), ("D", &m.d, 'y', 'u')];
-    let e = m.e.as_ref().map(|e| ("E", e, 'x', 'x'));
-    for (name, m, row, col) in all[if m.order() == 0 { 3 } else { 0 }..].iter().chain(&e) {
+fn matrices(m: &Ss, o: &Object, out: &mut Vec<String>) {
+    // Those without a name have a letter and their number.
+    let named = |property: &str, letter: char, count: usize| {
+        let names = metadata::names(o, property);
+        (0..count).map(|i| names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("{letter}{}", i + 1))).collect::<Vec<_>>()
+    };
+    let states: Vec<String> = (1..=m.order()).map(|i| format!("x{i}")).collect();
+    let (inputs, outputs) = (named("InputName", 'u', m.d.cols()), named("OutputName", 'y', m.d.rows()));
+    let all = [("A", &m.a, &states, &states), ("B", &m.b, &states, &inputs), ("C", &m.c, &outputs, &states), ("D", &m.d, &outputs, &inputs)];
+    let e = m.e.as_ref().map(|e| ("E", e, &states, &states));
+    for (name, m, rows, cols) in all[if m.order() == 0 { 3 } else { 0 }..].iter().chain(&e) {
         out.push(format!("  {name} = "));
-        named_matrix(m, *row, *col, out);
+        named_matrix(m, rows, cols, out);
     }
 }
 
-/// The rows of a matrix with names (`x1`, `x2`...) for its rows and columns. All columns have the
-/// width of the widest, and those that do not fit in a line follow below.
-fn named_matrix(m: &Matrix, row: char, col: char, out: &mut Vec<String>) {
+/// The rows of a matrix with the names of its rows and columns. All columns have the width of the
+/// widest, and those that do not fit in a line follow below.
+fn named_matrix(m: &Matrix, names: &[String], heads: &[String], out: &mut Vec<String>) {
     let (rows, cols) = (m.rows(), m.cols());
     let cells: Vec<String> = (0..rows * cols).map(|k| match C::new(m.data[k], m.im_at(k)) {
         c if c.im == 0.0 => fmt_g(c.re, 4),
         c => complex_text(c, |v| fmt_g(v, 4)),
     }).collect();
-    let labels = |letter: char, n: usize| (1..=n).map(|i| format!("{letter}{i}")).collect::<Vec<_>>();
-    let (names, heads) = (labels(row, rows), labels(col, cols));
-    let width = cells.iter().chain(&heads).map(|t| t.len()).max().unwrap_or(0);
-    let margin = names.iter().map(|t| t.len()).max().unwrap_or(0);
-    let fit = ((LINE_WIDTH - 3 - margin) / (width + 2)).max(1);
+    let width = cells.iter().chain(heads).map(|t| t.chars().count()).max().unwrap_or(0);
+    let margin = names.iter().map(|t| t.chars().count()).max().unwrap_or(0);
+    let fit = (LINE_WIDTH.saturating_sub(3 + margin) / (width + 2)).max(1);
     let line = |name: &str, cells: &mut dyn Iterator<Item = &String>| {
         cells.fold(format!("   {name:margin$}"), |line, t| line + &format!("  {t:>width$}"))
     };
