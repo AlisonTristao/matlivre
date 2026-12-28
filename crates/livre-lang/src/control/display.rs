@@ -71,7 +71,12 @@ pub(crate) fn body(m: &Model) -> String {
     } else if ts > 0.0 {
         out.push(format!("Sample time: {} seconds", fmt_g(ts, 5)));
     }
-    out.push(match (m.is_static(), ts == 0.0) {
+    // The roots next to a gain of 0 are not shown and do not count.
+    let is_static = match m {
+        Model::Zpk(m) => (0..ny * nu).all(|k| is_zero(&m.k[k]) || (m.z[k].is_empty() && m.p[k].is_empty())),
+        m => m.is_static(),
+    };
+    out.push(match (is_static, ts == 0.0) {
         (true, _) => "Static gain.".into(),
         (false, true) => format!("Continuous-time {kind}."),
         (false, false) => format!("Discrete-time {kind}."),
@@ -252,12 +257,21 @@ fn factors(roots: &[C], variable: Variable) -> Vec<String> {
             repeated(&mut out, &f.pairs, |r| short_text(&[1.0, -2.0 * r.re, r.re * r.re + r.im * r.im], " ", variable));
         }
         None => repeated(&mut out, &others, |r| {
-            let (negative, size) = coefficient(*r, 4);
+            let (negative, size) = root_text(*r);
             let sign = if negative { '+' } else { '-' };
             if variable.is_inverse() { format!("(1{sign}{size}{})", variable.text()) } else { format!("({}{sign}{size})", variable.letter()) }
         }),
     }
     out
+}
+
+/// Like `coefficient`, but an imaginary number also has its sign outside: `i`, `2i`.
+fn root_text(r: C) -> (bool, String) {
+    if r.re != 0.0 || r.im == 0.0 {
+        return coefficient(r, 4);
+    }
+    let size = if r.im.abs() == 1.0 { String::new() } else { number(r.im.abs(), 4) };
+    (r.im < 0.0, size + "i")
 }
 
 /// The text of each different root, with the number of times it appears as an exponent.

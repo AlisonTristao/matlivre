@@ -40,7 +40,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "mrdivide" | "mldivide" => {
             let (mut a, mut b) = (arg(0)?, arg(1)?);
             let is_finite = if which == "mrdivide" {
-                b = inverse(b)?;
+                b = reversed(inverse(b)?);
                 b.is_finite()
             } else {
                 a = inverse(a)?;
@@ -270,7 +270,14 @@ fn adjoint(m: &Zpk) -> Zpk {
             more.extend(vec![ZERO; count as usize]);
         }
     }
-    t
+    reversed(t)
+}
+
+/// The same model with each list of roots backwards. MATLAB R2026b lists the roots of a divisor and
+/// those of `G'` in this order.
+fn reversed(mut m: Zpk) -> Zpk {
+    m.z.iter_mut().chain(&mut m.p).for_each(|roots| roots.reverse());
+    m
 }
 
 /// Replaces the roots r by 1/conj(r), and gives the factor that is left:

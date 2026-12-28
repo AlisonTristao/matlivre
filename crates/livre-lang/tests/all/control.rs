@@ -708,6 +708,22 @@ fn zpk_display_of_factors() {
     assert_eq!(first_lines("zpk([],[1+2i -3],1)")[2], "(s-(1+2i)) (s+3)");
 }
 
+// These texts are those of the cases `zpk_display` and `zpk_properties`, recorded in MATLAB R2026b.
+#[test]
+fn zpk_display_of_complex_roots_and_zero_gains() {
+    assert_eq!(body("zpk(1i,[-1 -2i],1)")[..3], ["     (s-i)", "  ------------", "  (s+1) (s+2i)"]);
+    assert_eq!(body("zpk([1 2],3,0)"), ["  0", "", "Static gain."]);
+    assert_eq!(body("zpk"), ["  Empty zero-pole-gain model."]);
+}
+
+#[test]
+fn zpk_order_of_the_roots() {
+    let lines = |expression: &str| shown(&format!("Z = zpk(-3,[-1 -2],4);\nG = {expression}"))[0].lines().skip(2).take(3).map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    assert_eq!(lines("Z/Z"), ["(s+3) (s+2) (s+1)", "-----------------", "(s+1) (s+2) (s+3)"]);
+    assert_eq!(lines("-Z'"), ["4 (s-3)", "-----------", "(s-2) (s-1)"]);
+    assert_eq!(lines("inv(Z)"), ["0.25 (s+1) (s+2)", "----------------", "(s+3)"]);
+}
+
 #[test]
 fn zpkdata_reference_example() {
     let h = "H = zpk({[0];[-0.5]},{[0.3];[0.1+i 0.1-i]},[1;2],-1);\n";
@@ -845,7 +861,7 @@ fn zpk_arithmetic_keeps_the_factors() {
     // The zeros of the loop are the zeros of G and the poles of K, and a factor of both terms is exact.
     holds("T = feedback(zpk(-1,-2,3),zpk(-2,-5,1));\nassert(isequal(T.Z,{[-1;-5]}) && any(T.P{1} == -2))\nT = feedback(zpk(1,[2 3],4),0);\nassert(isequal(T.P,{[2;3]}))\n");
     // G(-s) and G(1/z) by hand: (z-0.5)/z becomes (1/z-0.5) z = -0.5 (z-2).
-    holds("T = zpk(-1,[-2 -3],4)';\nassert(isequal(T.Z,{1}) && isequal(T.P,{[2;3]}) && T.K == -4)\nT = zpk(0.5,0,1,1)';\nassert(isequal(T.Z,{2}) && isempty(T.P{1}) && T.K == -0.5)\n");
+    holds("T = zpk(-1,[-2 -3],4)';\nassert(isequal(T.Z,{1}) && isequal(T.P,{[3;2]}) && T.K == -4)\nT = zpk(0.5,0,1,1)';\nassert(isequal(T.Z,{2}) && isempty(T.P{1}) && T.K == -0.5)\n");
 }
 
 #[test]
