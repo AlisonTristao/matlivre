@@ -2119,3 +2119,12 @@ fn display_of_complex_factors() {
     let text = body("zpk(0.5,[0.2 0.9 1],3,0.1,'DisplayFormat','frequency')");
     assert_eq!(text[2..], ["  (1+w/8) (1+w) w", "", "with w = (z-1)/Ts", "", "Sample time: 0.1 seconds", "Discrete-time zero/pole/gain model."]);
 }
+
+#[test]
+fn multiple_roots_of_a_tf_are_equal() {
+    assert_eq!(body("zpk(tf(1,[1 3 3 1]))")[2], "  (s+1)^3");
+    assert_eq!(body("zpk(tf(1,[1 4 6 4 1]))")[2], "  (s+1)^4");
+    // Worked out by hand: a double pair, and roots that are only close.
+    assert_eq!(body("zpk(tf(1,poly([-1+2i -1-2i -1+2i -1-2i])))")[2], "  (s^2 + 2s + 5)^2");
+    holds("p = sort(zpkdata(zpk(tf(poly([-1 -1.001]),1)),'v'));\nassert(norm(p-[-1.001;-1]) < 1e-11)\n");
+}

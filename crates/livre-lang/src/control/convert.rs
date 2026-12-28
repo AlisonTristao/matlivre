@@ -83,6 +83,79 @@ pub(crate) fn to_zpk(m: &Tf) -> R<Zpk> {
     Ok(Zpk { ny: m.ny, nu: m.nu, z, p, k, variable: m.variable, ts: m.ts })
 }
 
+/// The computed roots of `p`, where those around a multiple root are replaced by it. Rounding moves
+/// a root of multiplicity m by about eps^(1/m), but not the mean of its m copies.
+fn merged(mut roots: Vec<C>, p: &Poly) -> Vec<C> {
+    // Rounding does not explain a larger change of a coefficient, relative to its largest term.
+    const TOLERANCE: f64 = 16.0 * f64::EPSILON;
+    // How far a multiple root may move, in units of eps^(1/m).
+    const SPREAD: f64 = 10.0;
+    let n = roots.len();
+    let lead = leading(p);
+    let sizes: Vec<C> = roots.iter().map(|r| C::new(-r.abs(), 0.0)).collect();
+    let largest = product_of(&sizes);
+    let skipped = p.len() - n - 1;
+    let fits = |roots: &[C]| {
+        let q = product_of(roots);
+        (0..=n).all(|k| q[k].mul(lead).sub(p[skipped + k]).abs() <= TOLERANCE * (n as f64) * largest[k].abs() * lead.abs())
+    };
+    let is_real = p.iter().all(|c| c.im == 0.0);
+    let mut done = vec![false; n];
+    for i in 0..n {
+        if done[i] || roots[i].abs() == 0.0 {
+            continue;
+        }
+        // The others, the nearest first.
+        let distance = |k: usize| roots[k].sub(roots[i]).abs();
+        let mut near: Vec<usize> = (0..n).filter(|&k| !done[k]).collect();
+        near.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        for m in (2..=near.len()).rev() {
+            let group = &near[..m];
+            let limit = SPREAD * f64::EPSILON.powf(1.0 / m as f64) * roots[i].abs();
+            if distance(group[m - 1]) > limit {
+                continue;
+            }
+            let sum = group.iter().fold(ZERO, |sum, &k| C::new(sum.re + roots[k].re, sum.im + roots[k].im));
+            let mut mean = C::new(sum.re / m as f64, sum.im / m as f64);
+            // Around a real root come conjugate pairs.
+            if is_real && mean.im.abs() <= limit {
+                mean.im = 0.0;
+            }
+            let mut trial = roots.clone();
+            let mut taken = group.to_vec();
+            taken.iter().for_each(|&k| trial[k] = mean);
+            if is_real && mean.im != 0.0 {
+                // The conjugates of the group are around the conjugate of its mean.
+                let other = near[m..].iter().copied().filter(|&k| roots[k].sub(mean.conj()).abs() <= limit).take(m).collect::<Vec<_>>();
+                if other.len() < m {
+                    continue;
+                }
+                other.iter().for_each(|&k| trial[k] = mean.conj());
+                taken.extend(other);
+            }
+            if fits(&trial) {
+                taken.iter().for_each(|&k| done[k] = true);
+                roots = trial;
+                break;
+            }
+        }
+        done[i] = true;
+    }
+    roots
+}
+
+/// The coefficients of the polynomial with these roots and leading coefficient 1.
+fn product_of(roots: &[C]) -> Poly {
+    let mut p = vec![ONE];
+    for r in roots {
+        p.push(ZERO);
+        for k in (1..p.len()).rev() {
+            p[k] = p[k].sub(p[k - 1].mul(*r));
+        }
+    }
+    p
+}
+
 /// The roots of every polynomial. Finding them is the costly part, so channels with the same
 /// polynomial share the work.
 fn distinct_roots(polys: &[Poly]) -> R<Vec<Vec<C>>> {
@@ -90,7 +163,7 @@ fn distinct_roots(polys: &[Poly]) -> R<Vec<Vec<C>>> {
     for (i, p) in polys.iter().enumerate() {
         let roots = match polys[..i].iter().position(|q| q == p) {
             Some(same) => all[same].clone(),
-            None => roots_matlab(p)?,
+            None => merged(roots_matlab(p)?, p),
         };
         all.push(roots);
     }
