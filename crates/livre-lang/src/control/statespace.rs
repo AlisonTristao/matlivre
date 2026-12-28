@@ -316,12 +316,22 @@ fn zeros_and_gain<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>, mut d: T) -> R<(Vec<C
         if norm(&c[..n]) <= if gain.is_some() { size_a } else { 0.0 } {
             return Ok((Vec::new(), ZERO));
         }
-        let (v, g) = reflector(&c[..n]);
-        if let Some((v, f)) = v {
-            a.chunks_exact_mut(ld).take(n).for_each(|col| reflect(&mut col[..n], &v, f));
-            reflect(&mut b[..n], &v, f);
-            reflect_rows(&mut a, ld, n, &v, f);
-        }
+        let mut seen = (0..n).filter(|&k| c[k] != T::ZERO);
+        let g = if let (Some(k), None) = (seen.next(), seen.next()) {
+            // The output is one of the states, which only has to change places: no rounding.
+            a.chunks_exact_mut(ld).take(n).for_each(|col| col.swap(k, n - 1));
+            (0..n).for_each(|i| a.swap(i + k * ld, i + (n - 1) * ld));
+            b.swap(k, n - 1);
+            c[k]
+        } else {
+            let (v, g) = reflector(&c[..n]);
+            if let Some((v, f)) = v {
+                a.chunks_exact_mut(ld).take(n).for_each(|col| reflect(&mut col[..n], &v, f));
+                reflect(&mut b[..n], &v, f);
+                reflect_rows(&mut a, ld, n, &v, f);
+            }
+            g
+        };
         gain = Some(gain.map_or(g, |k| k.mul(g)));
         n -= 1;
         c = (0..n).map(|j| a[n + j * ld]).collect();
@@ -550,13 +560,14 @@ fn realized(
     Ok(Ss { a: full(n, n, &a), b: full(n, nu, &b), c: full(ny, n, &c), d: full(ny, nu, d), ts })
 }
 
-/// Splits the gain of a block between b and C, by a power of two.
+/// Splits the gain of a block between b and C: b takes the smallest power of two that leaves no
+/// entry of C larger than the one of b.
 fn shared_gain(mut m: Block) -> Block {
     let largest = |v: &mut dyn Iterator<Item = &C>| v.fold(0.0, |s: f64, x| s.max(x.abs()));
     let ratio = largest(&mut m.c.iter().flatten()) / largest(&mut m.b.iter());
     if ratio > 0.0 && ratio.is_finite() {
-        // An odd power of two is halfway: away from 1, also with a rounding error in the ratio.
-        let g = 2f64.powi((ratio.log2() * 0.5 * (1.0 + 1e-12)).round() as i32);
+        // A rounding error in the ratio does not count as larger.
+        let g = 2f64.powi((ratio.log2() * 0.5 - 1e-12).ceil() as i32);
         m.b.iter_mut().for_each(|v| *v = v.times(g));
         m.c.iter_mut().flatten().for_each(|v| *v = v.times(1.0 / g));
     }
@@ -586,7 +597,8 @@ fn companion<'a>(den: &[C], nums: impl Iterator<Item = &'a Poly>) -> Block {
 type Section = (Vec<C>, Vec<C>);
 
 /// Sections of one or two poles in series, each with the zeros that are nearest to its poles. A
-/// real model has real sections.
+/// real model has real sections. The first section is the one at the output, so A is triangular
+/// but for the blocks of the complex pairs.
 fn chain(z: &[C], p: &[C], gain: C) -> Block {
     let sections = match (real_factors(z), real_factors(p)) {
         (Some(z), Some(p)) => real_sections(z.real, z.pairs, p.real, p.pairs),
@@ -597,61 +609,50 @@ fn chain(z: &[C], p: &[C], gain: C) -> Block {
     };
     let n = p.len();
     let (mut a, mut b, mut c) = (vec![ZERO; n * n], vec![ZERO; n], vec![ZERO; n]);
-    // `c` and `through` go from the input to the output of the sections so far. The states of the
-    // last section come first, so that A is triangular but for the blocks of the complex pairs.
-    let (mut through, mut first) = (gain, n);
+    // How the output of the next section drives the states so far (`b`) and the output (`through`).
+    let (mut through, mut first) = (gain, 0);
     for (p, z) in &sections {
-        let (size, end) = (p.len(), first);
-        first -= size;
-        // Powers of two about as large as the poles keep the states of all sections alike.
-        let largest = p.iter().fold(0.0, |s: f64, p| s.max(p.abs()));
-        let unit = if largest > 0.0 { 2f64.powi(largest.log2().round() as i32) } else { 1.0 };
-        let free = size - z.len();
-        let lead = C::new(unit.powi(free as i32), 0.0);
-        let numerator = |x: C| z.iter().fold(lead, |v, z| v.mul(x.sub(*z)));
-        let direct = if free == 0 { ONE } else { ZERO };
-        // The output of the section is `own` times its states, plus `direct` times its input,
-        // which only drives the last state.
-        let own = match p.as_slice() {
-            [p] => vec![numerator(*p)],
-            [p, q] => {
-                let slope = match free {
-                    0 => p.sub(z[0]).add(q.sub(z[1])),
-                    1 => lead,
-                    _ => ZERO,
-                };
-                if p.im == 0.0 {
-                    (a[first + first * n], a[first + (first + 1) * n], a[first + 1 + (first + 1) * n]) = (*q, C::new(unit, 0.0), *p);
-                    vec![numerator(*q).times(1.0 / unit), slope]
-                } else {
-                    let (re, im) = (C::new(p.re, 0.0), p.im);
-                    (a[first + first * n], a[first + 1 + (first + 1) * n]) = (re, re);
-                    (a[first + (first + 1) * n], a[first + 1 + first * n]) = (C::new(im, 0.0), C::new(-im, 0.0));
-                    let rest = numerator(re).sub(direct.times(im * im));
-                    vec![rest.times(1.0 / im), slope]
-                }
-            }
-            _ => unreachable!("a section has one or two poles"),
-        };
-        if size == 1 {
-            a[first + first * n] = p[0];
+        let end = first + p.len();
+        let direct = if z.len() == p.len() { ONE } else { ZERO };
+        let own = section(p, z, |i, j, v| a[first + i + (first + j) * n] = v);
+        // Its input and its output share the size of the section.
+        let size = norm(&own);
+        let input = if size > 0.0 { size.sqrt() } else { 1.0 };
+        for (k, v) in (first..end).zip(own) {
+            let v = v.times(1.0 / input);
+            (0..first).for_each(|i| a[i + k * n] = b[i].mul(v));
+            c[k] = through.mul(v);
         }
-        // The input of this section is the output of the previous ones.
-        for k in end..n {
-            a[end - 1 + k * n] = c[k];
-            c[k] = c[k].mul(direct);
-        }
-        b[end - 1] = through;
-        own.iter().enumerate().for_each(|(k, v)| c[first + k] = *v);
+        b[..first].iter_mut().for_each(|v| *v = v.mul(direct));
+        b[end - 1] = C::new(input, 0.0);
         through = through.mul(direct);
-        // What the powers of two add is taken back at the input of the whole chain.
-        if free > 0 {
-            let back = 1.0 / lead.re;
-            b.iter_mut().for_each(|v| *v = v.times(back));
-            through = through.times(back);
-        }
+        first = end;
     }
     Block { a, b, c: vec![c] }
+}
+
+/// The row c of a section with these poles and zeros, whose input only drives the last state. The
+/// entries of its A that are not zero go to `set(i, j, value)`. The output is c times the states,
+/// plus the input when there are as many zeros as poles.
+fn section(p: &[C], z: &[C], mut set: impl FnMut(usize, usize, C)) -> Vec<C> {
+    let numerator = |x: C| z.iter().fold(ONE, |v, z| v.mul(x.sub(*z)));
+    let [p, q] = p else {
+        set(0, 0, p[0]);
+        return vec![if z.is_empty() { ONE } else { p[0].sub(z[0]) }];
+    };
+    let slope = match z {
+        [] => ZERO,
+        [_] => ONE,
+        z => p.sub(z[0]).add(q.sub(z[1])),
+    };
+    if p.im == 0.0 {
+        (set(0, 0, *q), set(0, 1, ONE), set(1, 1, *p));
+        return vec![numerator(*q), slope];
+    }
+    let (re, im) = (C::new(p.re, 0.0), p.im);
+    (set(0, 0, re), set(0, 1, C::new(im, 0.0)), set(1, 0, C::new(-im, 0.0)), set(1, 1, re));
+    let rest = if z.len() == 2 { numerator(re).sub(C::new(im * im, 0.0)) } else { numerator(re) };
+    vec![rest.times(1.0 / im), slope]
 }
 
 fn real_sections(z: Vec<f64>, mut z_pairs: Vec<C>, p: Vec<f64>, p_pairs: Vec<C>) -> Vec<Section> {

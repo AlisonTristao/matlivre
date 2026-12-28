@@ -856,6 +856,22 @@ fn ss_from_tf_reference_examples() {
     holds("[num,den] = tfdata(ss(0,1,1,0));\nassert(isequal(num,{[0 1]}) && isequal(den,{[1 0]}))\nassert(isequal(ssdata(ss(tf(ss(0,1,1,0)))),0))\n");
 }
 
+/// The matrices recorded from MATLAB in the difftest case `ss_conversions`.
+#[test]
+fn ss_from_tf_and_zpk_as_recorded() {
+    for (model, a, b, c, d) in [
+        ("tf([1 2],[1 3 4 5])", "[-3 -2 -1.25;2 0 0;0 2 0]", "[1;0;0]", "[0 0.5 0.5]", "0"),
+        ("tf([1 0.5],[1 -1.2 0.5],0.1)", "[1.2 -0.5;1 0]", "[1;0]", "[1 0.5]", "0"),
+        ("tf([2 3 4],[1 5 6])", "[-5 -3;2 0]", "[4;0]", "[-1.75 -1]", "2"),
+        ("zpk(-3,[-1 -2],4)", "[-1 sqrt(2);0 -2]", "[0;4]", "[sqrt(2) 1]", "0"),
+        ("zpk([],[-1+2i -1-2i -3],5)", "[-1 2 0;-2 -1 sqrt(0.5);0 0 -3]", "[0;0;2]", "[2.5*sqrt(0.5) 0 0]", "0"),
+        ("tf({1;[1 2]},{[1 1];[1 3 2]})", "[-1 0 0;0 -3 -2;0 1 0]", "[1;2;0]", "[1 0 0;0 0.5 1]", "[0;0]"),
+        ("tf({1 [1 2]},{[1 1] [1 3 2]})", "[-1 0 0;0 -3 -2;0 1 0]", "[1 0;0 2;0 0]", "[1 0.5 1]", "[0 0]"),
+    ] {
+        holds(&format!("G = ss({model});\nassert(norm(G.A-{a}) < 1e-15 && norm(G.B-{b}) < 1e-15 && norm(G.C-{c}) < 1e-15 && isequal(G.D,{d}))\n"));
+    }
+}
+
 #[test]
 fn ss_conversions_keep_the_function() {
     // Real and complex zeros and poles, repeated, at the origin, large and small.
