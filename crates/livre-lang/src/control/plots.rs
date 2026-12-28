@@ -1,7 +1,7 @@
 //! The plots that the response functions draw when they are called without outputs.
 
 use super::analysis::is_stable;
-use super::freqresp::{nyquist_frequency, Locus};
+use super::freqresp::{nyquist_frequency, Locus, FAR};
 use super::margins::Margins;
 use super::timeresp::{Entry, Input, Response};
 use crate::builtins_funfun::fmt;
@@ -227,7 +227,8 @@ pub(crate) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], w
             let mut limit: Option<f64> = None;
             for (e, l) in entries.iter().zip(loci) {
                 let c = &l.channels[k];
-                let mut half: Vec<(f64, C)> = l.w.iter().copied().zip(l.h[k].iter().copied()).filter(|(w, _)| *w > 0.0).collect();
+                let inside = |w: f64| w > 0.0 && !(whole && w >= FAR);
+                let mut half: Vec<(f64, C)> = l.w.iter().copied().zip(l.h[k].iter().copied()).filter(|p| inside(p.0)).collect();
                 if whole {
                     half.insert(0, (0.0, c.at(0.0)?));
                     if e.model.ts() == 0.0 {

@@ -27,6 +27,9 @@ type R<T> = Result<T, LangError>;
 /// Samples in a factor of ten of the frequency.
 const PER_DECADE: f64 = 60.0;
 
+/// The frequency in rad/s that stands for an infinite one, as in MATLAB.
+pub(crate) const FAR: f64 = 1e20;
+
 /// The frequencies asked for.
 pub(crate) enum Sweep {
     Auto,
@@ -60,7 +63,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         [w] => sweep(w)?,
         _ => return rt("Only one frequency argument can follow the models."),
     };
-    let loci = loci(&entries, &sweep, which == "bode" && nargout != 1)?;
+    let loci = loci(&entries, &sweep, which == "bode" && nargout != 1, which == "nyquist")?;
     if nargout == 0 {
         match which {
             "bode" => plots::bode(it, &entries, &loci, None)?,
@@ -98,8 +101,9 @@ pub(crate) fn sweep(v: &Value) -> R<Sweep> {
 }
 
 /// The responses of the models, over the same range of frequencies when it is automatic. `phase`
-/// asks for their phase, which takes about as long as the values.
-pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool) -> R<Vec<Locus<'a>>> {
+/// asks for their phase, which takes about as long as the values, and `ends` for the ends of the
+/// contour when the frequencies are automatic.
+pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool, ends: bool) -> R<Vec<Locus<'a>>> {
     let mut channels = Vec::new();
     for e in entries {
         channels.push(Channel::all(e)?);
@@ -114,17 +118,36 @@ pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool) -> R<Ve
     };
     let locus = |(channels, e): (Vec<Channel<'a>>, &Entry)| {
         let ts = e.model.ts();
-        let w = match (sweep, range) {
+        let mut w = match (sweep, range) {
             (Sweep::Points(w), _) => w.clone(),
             (_, Some(range)) => grid(&channels, ts, range),
             _ => Vec::new(),
         };
+        if ends && matches!(sweep, Sweep::Auto) {
+            add_ends(&channels, ts, &mut w)?;
+        }
         let points: Vec<(f64, C)> = w.iter().map(|&w| (w, point(w, ts))).collect();
         let h = values(&channels, &points)?;
         let phase = channels.iter().zip(&h).filter(|_| phase).map(|(c, h)| points.iter().zip(h).map(|(&(w, x), &h)| c.phase(w, x, h)).collect()).collect();
         Ok(Locus { channels, w, h, phase })
     };
     channels.into_iter().zip(entries).map(locus).collect()
+}
+
+/// Zero, unless the response is infinite there, and the frequency that stands for infinity. A
+/// discrete-time response already ends at the Nyquist frequency, and a gain is a single point.
+fn add_ends(channels: &[Channel], ts: f64, w: &mut Vec<f64>) -> R<()> {
+    if channels.iter().all(|c| c.zeros.is_empty() && c.poles.is_empty()) {
+        return Ok(());
+    }
+    let start = channels.iter().map(|c| c.at(0.0)).collect::<R<Vec<C>>>()?;
+    if start.iter().all(|h| h.abs().is_finite()) {
+        w.insert(0, 0.0);
+    }
+    if ts == 0.0 {
+        w.push(FAR);
+    }
+    Ok(())
 }
 
 /// The values of the channels of one model at the given points.
@@ -184,11 +207,16 @@ impl<'a> Channel<'a> {
 
     /// The value at a point of the complex plane, which may be infinite.
     pub fn value(&self, x: C) -> R<C> {
-        Ok(match &self.source {
-            Source::Ratio(num, den) => ratio_at(num, den, x),
-            Source::Factors => factored_at(&self.zeros, &self.poles, self.k, x),
-            Source::States(s, k) => s.at(x)?[*k],
-        })
+        let at = |x: C| {
+            Ok(match &self.source {
+                Source::Ratio(num, den) => ratio_at(num, den, x),
+                Source::Factors => factored_at(&self.zeros, &self.poles, self.k, x),
+                Source::States(s, k) => s.at(x)?[*k],
+            })
+        };
+        let v: C = at(x)?;
+        // The powers of a very high frequency can overflow.
+        if v.abs().is_nan() && x.abs() >= FAR { at(C::new(f64::INFINITY, 0.0)) } else { Ok(v) }
     }
 
     pub fn at(&self, w: f64) -> R<C> {

@@ -52,7 +52,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             }
             if nargout == 0 {
                 let entries = [entry];
-                let loci = loci(&entries, &sweep, true)?;
+                let loci = loci(&entries, &sweep, true, false)?;
                 plots::bode(it, &entries, &loci, Some(&found))?;
                 return Ok(Some(Vec::new()));
             }

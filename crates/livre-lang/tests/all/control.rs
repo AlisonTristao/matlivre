@@ -520,6 +520,16 @@ fn nyquist_against_formulas() {
 }
 
 #[test]
+fn nyquist_goes_from_zero_to_infinity() {
+    // Ends recorded from MATLAB R2026b.
+    holds("R = {tf(1,[1 1]) [0 1e20];tf([1 5],[1 2 10]) [0 1e20];tf([0.06 0.05],[1 -1.56 0.67],0.05) [0 20*pi];tf(1,[1 2 1 0]) [0.01 1e20];ss([-1 2;0 -3],[0;1],[1 0],0) [0 1e20];tf(3) [0.1 10]};\nfor r = R'\n  [re,im,w] = nyquist(r{1});\n  assert(max(abs([w(1) w(end)]-r{2})) <= 1e-12*r{2}(2) && all(isfinite(re)) && all(isfinite(im)))\nend\n");
+    // Powers that overflow at the last frequency.
+    holds("[re,im] = nyquist(tf([1 zeros(1,20)],poly(-ones(1,20))));\nassert(abs(re(end)-1) < 1e-15 && abs(im(end)) < 1e-15)\n[re,im] = nyquist(zpk([],-ones(1,20),1));\nassert(re(1) == 1 && re(end) == 0 && im(end) == 0)\n");
+    // The ends do not stretch the plot.
+    holds("nyquist(tf(1,[1 1]));\nassert(diff(xlim) < 10)\nnyquist(tf([1 2 0],[1 1]));\nassert(diff(xlim) < 1e4)\nnyquist(tf(1,[1 1 0]));\nassert(isequal(xlim,[-2 2]))\n");
+}
+
+#[test]
 fn bandwidth_reference_examples() {
     holds("assert(abs(bandwidth(tf(1,[1 1]))-0.9976) < 5e-5)\n% The state-space example as a transfer function.\nassert(abs(bandwidth(tf([1 3 3],[1 2 1]),-3.5)-0.8348) < 5e-5)\ndoc = [1.2712 1.9991 2.5298 2.9678 3.3493];\nfor m = 1:5\n  assert(abs(bandwidth(tf(m,[1 1 m]))-doc(m)) < 5e-5)\nend\n");
     holds("% (s+2)/(s+1): |H|^2 = 4 r where r = 10^-0.3, so w^2 = 4 (1-r)/(4 r-1).\nr = 10^-0.3;\nassert(abs(bandwidth(tf([1 2],[1 1]))-sqrt(4*(1-r)/(4*r-1))) < 1e-12)\nassert(bandwidth(tf([2 1],[1 1])) == Inf && isnan(bandwidth(tf(1,[1 0]))))\n% First order with a pole at 1e6.\nassert(abs(bandwidth(tf(1,[1e-6 1]))/1e6-0.99763) < 1e-5)\n");
