@@ -11,6 +11,7 @@ use super::model::{is_zero, Poly, Tf, Variable, ONE, ZERO};
 use crate::builtins_polyfun::conv_c;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
+use crate::interp::Interpreter;
 use crate::value::*;
 
 /// The methods implemented here.
@@ -23,7 +24,7 @@ type R<T> = Result<T, LangError>;
 /// The numbers of outputs and inputs.
 type Size = (usize, usize);
 
-pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Value>> {
     let arg = |i: usize| match a.get(i) {
         Some(v) => operand(v),
         None => rt("Not enough input arguments."),
@@ -39,7 +40,7 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
         return rt("Too many input arguments.");
     }
     if a.iter().any(|v| matches!(v, Value::Object(o) if is_ss(o))) {
-        return super::ss_interconnect::method(which, a);
+        return super::ss_interconnect::method(it, which, a);
     }
     if a.iter().any(|v| matches!(v, Value::Object(o) if is_zpk(o))) {
         return super::zpk_interconnect::method(which, a);

@@ -206,7 +206,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
     let (which, wanted) = (which.text()?, wanted.as_usize()?);
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
-        return one(Value::Cell(CellArray::row(interconnect::method(&which, args)?)));
+        return one(Value::Cell(CellArray::row(interconnect::method(it, &which, args)?)));
     }
     if channels::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(channels::method(args)?)));

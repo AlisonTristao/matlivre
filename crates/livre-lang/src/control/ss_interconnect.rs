@@ -8,22 +8,29 @@
 use super::class::{is_model, model_from, ss_value};
 use super::construct::from_matrices;
 use super::convert::ss_of;
-use super::descriptor::joined_e;
+use super::descriptor::{explicit, joined_e};
 use super::interconnect::{connected, domain, feedback_sign, shared_channels};
 use super::model::{Ss, Variable, ZERO};
 use super::statespace::{at, built, is_finite};
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
+use crate::interp::Interpreter;
 use crate::ops::{matmul_any, solve_any, take_warnings};
 use crate::value::*;
 use std::borrow::Cow;
 
 type R<T> = Result<T, LangError>;
 
+/// What MATLAB says of the inverse of a model that has none.
+pub(super) const SINGULAR: (&str, &str) = ("Inverse model is not finite because the specified model is rank deficient.", "Control:transformation:inv2");
+
+/// What it says of a feedback loop whose signals do not follow from the states.
+pub(super) const ALGEBRAIC: (&str, &str) = ("The closed-loop model may be improper because of singular algebraic loops.", "Control:combination:SingularAlgebraicLoop");
+
 /// More states than this are taken for a mistake in the exponent of a power.
 const MOST_STATES: usize = 10_000;
 
 /// `which` is one of the methods of `interconnect`, which has checked the number of arguments.
-pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Value>> {
     let arg = |i: usize| match a.get(i) {
         Some(v) => operand(v),
         None => rt("Not enough input arguments."),
@@ -31,7 +38,18 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
     let m = match which {
         "uplus" => arg(0)?,
         "uminus" => negated(arg(0)?),
-        "inv" => inverse(&arg(0)?)?,
+        "inv" => {
+            let m = arg(0)?;
+            let (ny, nu) = size(&m);
+            // MATLAB leaves the states and the equations of the model as they are.
+            let inverted = if m.order() == 0 || ny != nu { inverse(&m)? } else { exchanged(&m) };
+            // With D invertible the inverse has values, which is quicker to find.
+            let regular = (m.e.is_none() && solved(&m.d, &identity(ny))?.is_some()) || is_regular(&inverted);
+            if !regular {
+                it.emit_warning(SINGULAR.0.into(), SINGULAR.1.into());
+            }
+            inverted
+        }
         "transpose" => transposed(&arg(0)?),
         "ctranspose" => adjoint(&arg(0)?)?,
         "plus" => sum(&arg(0)?, &arg(1)?)?,
@@ -50,7 +68,10 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
             let (g, k) = (arg(0)?, arg(1)?);
             match feedback(&g, &k, sign)? {
                 Some(m) => m,
-                None => return rt("The feedback loop is algebraic: 1 plus the loop gain cannot be inverted at infinite frequency."),
+                None => {
+                    it.emit_warning(ALGEBRAIC.0.into(), ALGEBRAIC.1.into());
+                    algebraic_loop(&g, &k, sign)?
+                }
             }
         }
         _ => return rt(format!("Unrecognized method '{which}' for class 'ss'.")),
@@ -206,19 +227,46 @@ fn repeated(m: &Ss, k: usize) -> Ss {
     Ss { a: diagonal(&m.a), b: diagonal(&m.b), c: diagonal(&m.c), d: diagonal(&m.d), e: m.e.as_ref().map(diagonal), ts: m.ts }
 }
 
-/// The model with u and y exchanged: u = D^-1 (y - C x).
+/// The model with u and y exchanged: u = D^-1 (y - C x), or as in `exchanged` when D cannot be
+/// inverted. The inverse of a singular matrix is infinite.
 fn inverse(m: &Ss) -> R<Ss> {
     let (n, (ny, nu)) = (m.order(), size(m));
     if ny != nu {
-        return rt("Only a model with as many inputs as outputs can be inverted.");
+        return rt_id("Control:transformation:inv5", "The \"inv\" command requires a model with as many inputs as outputs.");
     }
     let right = blocks(ny, n + ny, &[(0, 0, &mapped(&m.c, |v| -v)), (0, n, &identity(ny))]);
     let Some(u) = solved(&m.d, &right)? else {
-        return rt("The inverse of a model whose D matrix is not invertible is not supported yet.");
+        let infinite = || Ss { d: mapped(&m.d, |_| f64::INFINITY), ..m.clone() };
+        return Ok(if n == 0 { infinite() } else { exchanged(m) });
     };
     let bu = matmul_any(&m.b, &u)?;
     let a = added(&m.a, &columns(&bu, 0, n));
     Ok(Ss { a, b: columns(&bu, n, n + ny), c: columns(&u, 0, n), d: columns(&u, n, n + ny), e: m.e.clone(), ts: m.ts })
+}
+
+/// Whether a model has finite values at some points.
+fn is_regular(m: &Ss) -> bool {
+    is_finite(&m.d) && (m.e.is_none() || explicit(m).is_ok())
+}
+
+/// The model with u and y exchanged, where the old input is a state more for each y = C x + D u,
+/// now an algebraic equation.
+fn exchanged(m: &Ss) -> Ss {
+    let (n, (_, nu)) = (m.order(), size(m));
+    let (all, one) = (n + nu, identity(nu));
+    Ss {
+        a: blocks(all, all, &[(0, 0, &m.a), (0, n, &m.b), (n, 0, &m.c), (n, n, &m.d)]),
+        b: blocks(all, nu, &[(n, 0, &mapped(&one, |v| -v))]),
+        c: blocks(nu, all, &[(0, n, &one)]),
+        d: Matrix::zeros(nu, nu),
+        e: Some(with_algebraic(m.e.as_ref(), n, nu)),
+        ts: m.ts,
+    }
+}
+
+/// The E of n states and `more` algebraic equations.
+fn with_algebraic(e: Option<&Matrix>, n: usize, more: usize) -> Matrix {
+    blocks(n + more, n + more, &[(0, 0, e.unwrap_or(&identity(n)))])
 }
 
 /// The product of k equal models, whose blocks are the few products B D^j C.
@@ -283,7 +331,18 @@ fn adjoint(m: &Ss) -> R<Ss> {
         let (cf, own) = (matmul_any(&c, &columns(&f, 0, n))?, matmul_any(&c, &columns(&f, n, n + ny))?);
         return Ok(Ss { a: columns(&f, 0, n), b: columns(&f, n, n + ny), c: cf, d: added(&d, &own), e: None, ts: m.ts });
     }
-    rt("The conjugate transpose of a discrete-time model with a pole at zero is not supported yet.")
+    // A pole at z = 0 becomes a derivative. With z x[k] = x[k+1]: A' x[k+1] = E' x[k] - C' u[k],
+    // and the outputs are the states B' x[k+1].
+    let nu = m.d.cols();
+    let all = n + nu;
+    Ok(Ss {
+        a: blocks(all, all, &[(0, 0, &e), (n, n, &identity(nu))]),
+        b: blocks(all, ny, &[(0, 0, &mapped(&b, |v| -v))]),
+        c: blocks(nu, all, &[(0, n, &identity(nu))]),
+        d,
+        e: Some(blocks(all, all, &[(0, 0, &a), (n, 0, &c)])),
+        ts: m.ts,
+    })
 }
 
 // ---- connections ---------------------------------------------------------------------------
@@ -340,4 +399,26 @@ pub(crate) fn feedback(g: &Ss, k: &Ss, sign: f64) -> R<Option<Ss>> {
     let x = added(&driven, &blocks(n, n + nu, &[(0, 0, &g.a), (n1, n1, &k.a)]));
     let e = joined_e(&[g, k]);
     Ok(Some(Ss { a: columns(&x, 0, n), b: columns(&x, n, n + nu), c: columns(&y, 0, n), d: columns(&y, n, n + nu), e, ts }))
+}
+
+/// The same loop with u1 as more states, when `feedback` gives `None`. Its equation is
+/// 0 = u + s D2 C1 x1 + s C2 x2 - (I - s D2 D1) u1.
+fn algebraic_loop(g: &Ss, k: &Ss, sign: f64) -> R<Ss> {
+    let (ny, nu) = size(g);
+    let (n1, n) = (g.order(), g.order() + k.order());
+    let all = n + nu;
+    let signed = |m: &Matrix| mapped(m, |v| if sign > 0.0 { v } else { -v });
+    let one = identity(nu);
+    let own = added(&signed(&matmul_any(&k.d, &g.d)?), &mapped(&one, |v| -v));
+    let (forward, back) = (matmul_any(&k.b, &g.c)?, signed(&matmul_any(&k.d, &g.c)?));
+    let through = matmul_any(&k.b, &g.d)?;
+    let a = [(0, 0, &g.a), (0, n, &g.b), (n1, 0, &forward), (n1, n1, &k.a), (n1, n, &through), (n, 0, &back), (n, n1, &signed(&k.c)), (n, n, &own)];
+    Ok(Ss {
+        a: blocks(all, all, &a),
+        b: blocks(all, nu, &[(n, 0, &one)]),
+        c: blocks(ny, all, &[(0, 0, &g.c), (0, n, &g.d)]),
+        d: Matrix::zeros(ny, nu),
+        e: Some(with_algebraic(joined_e(&[g, k]).as_ref(), n, nu)),
+        ts: sample_time(g, k)?,
+    })
 }
