@@ -1,7 +1,8 @@
 //! Control System Toolbox. Each area has its own module. Functions are in a `NAMES` list with a
 //! `call` dispatcher, and `call` here routes a name to its module. Methods of the model classes are in
-//! a `METHODS` list with a `method` dispatcher, which `class::call` runs. `model`, `display` and
-//! `plots` only serve the others, and `channels` also serves the subscripts and brackets of the language.
+//! a `METHODS` list with a `method` dispatcher, which `class::call` runs. `model`, `display`,
+//! `metadata` and `plots` only serve the others, and `channels` also serves the subscripts and
+//! brackets of the language.
 //!
 //! The definitions follow the function reference at mathworks.com/help/control (R2023b).
 
@@ -16,6 +17,7 @@ pub mod display;
 pub mod freqresp;
 pub mod interconnect;
 pub mod margins;
+pub mod metadata;
 pub mod model;
 pub mod plots;
 pub mod realization;

@@ -1,8 +1,9 @@
 //! Creating models: `tf`, `zpk` and `ss`.
 
-use super::access::named_values;
+use super::access::{changed, named_values};
 use super::class::{channels, entries, is_model, model_from, ss_value, to_value, zpk_value};
 use super::convert::{ss_of, tf_of, to_zpk, zpk_of};
+use super::metadata;
 use super::model::{Ss, Tf, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::identity;
 use crate::builtins::{one, Ret};
@@ -21,28 +22,37 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
     }
     // Converting a model with complex coefficients gives no warning.
     let is_new = !matches!(a.first(), Some(Value::Object(_)));
-    one(match name {
+    let mut others = Vec::new();
+    let new = match name {
         "zpk" => {
-            let m = zpk(a)?;
+            let m = zpk(a, &mut others)?;
             if is_new && !m.is_real() {
                 it.raise_warning("This zpk model has a complex gain or some complex zeros or poles that do not come in conjugate pairs.".into(), "Control:ltiobject:ZPKComplex".into())?;
             }
             zpk_value(&m)
         }
-        "ss" => ss_value(&ss(a)?),
+        "ss" => ss_value(&ss(a, &mut others)?),
         _ => {
-            let m = tf(a)?;
+            let m = tf(a, &mut others)?;
             if is_new && !m.is_real() {
                 it.raise_warning("The numerator or denominator of this transfer function has complex-valued coefficients.".into(), "Control:ltiobject:TFComplex".into())?;
             }
             to_value(&m)
         }
+    };
+    one(match (a.first(), &new) {
+        (Some(Value::Object(from)), _) => metadata::kept(from, new),
+        (_, Value::Object(o)) if !others.is_empty() => changed(o, &others)?,
+        _ => new,
     })
 }
 
+/// The options that are not data of the model.
+type Others = Vec<(&'static str, Value)>;
+
 /// `tf(num,den)`, `tf(num,den,Ts)`, `tf(gain)`, `tf(sys)`, `tf('s')`, `tf('z',Ts)` and `tf`. The
-/// options 'Ts' and 'Variable' may follow the coefficients.
-fn tf(a: &[Value]) -> R<Tf> {
+/// options 'Ts', 'Variable' and the other properties may follow the coefficients.
+fn tf(a: &[Value], others: &mut Others) -> R<Tf> {
     match a {
         [] => gain(&Matrix::empty()),
         [first, rest @ ..] if first.is_text() => variable_model("tf", &first.text()?, rest),
@@ -50,7 +60,7 @@ fn tf(a: &[Value]) -> R<Tf> {
         [Value::Num(k)] => gain(k),
         [_] => rt("The input of tf must be a numeric matrix, a model or the name of a variable."),
         [num, den, rest @ ..] => {
-            let (variable, ts) = options("tf", rest)?;
+            let (variable, ts) = options("tf", rest, others)?;
             from_coefficients(num, den, variable, ts)
         }
     }
@@ -58,7 +68,7 @@ fn tf(a: &[Value]) -> R<Tf> {
 
 /// `zpk(z,p,k)`, `zpk(z,p,k,Ts)`, `zpk(gain)`, `zpk(sys)`, `zpk('s')`, `zpk('z',Ts)` and `zpk`,
 /// with the options of `tf`.
-fn zpk(a: &[Value]) -> R<Zpk> {
+fn zpk(a: &[Value], others: &mut Others) -> R<Zpk> {
     match a {
         [] => to_zpk(&gain(&Matrix::empty())?),
         [first, rest @ ..] if first.is_text() => to_zpk(&variable_model("zpk", &first.text()?, rest)?),
@@ -68,7 +78,7 @@ fn zpk(a: &[Value]) -> R<Zpk> {
         [_, _] => invalid_syntax("zpk"),
         [_, _, k, ..] if !matches!(k, Value::Num(m) if m.kind != Kind::Char) => invalid_syntax("zpk"),
         [z, p, k, rest @ ..] => {
-            let (variable, ts) = options("zpk", rest)?;
+            let (variable, ts) = options("zpk", rest, others)?;
             check_roots(z)?;
             check_roots(p)?;
             from_roots(z, p, k, variable, ts)
@@ -117,8 +127,8 @@ pub(crate) fn from_roots(z: &Value, p: &Value, k: &Value, variable: Variable, ts
     Ok(Zpk { ny, nu, z: for_each(z, n), p: for_each(p, n), k: for_each(entries(gains), n), variable, ts })
 }
 
-/// `ss(A,B,C,D)`, `ss(A,B,C,D,Ts)`, `ss(D)`, `ss(sys)` and `ss`, with the option 'Ts'.
-fn ss(a: &[Value]) -> R<Ss> {
+/// `ss(A,B,C,D)`, `ss(A,B,C,D,Ts)`, `ss(D)`, `ss(sys)` and `ss`, with the options 'Ts' and the other properties.
+fn ss(a: &[Value], others: &mut Others) -> R<Ss> {
     let none = Value::empty();
     match a {
         [] => from_matrices(&none, &none, &none, &none, 0.0),
@@ -128,7 +138,7 @@ fn ss(a: &[Value]) -> R<Ss> {
         [_] => rt("The input of ss must be a numeric matrix or a model."),
         [_, _] | [_, _, _] => rt("The A, B, C and D matrices of an ss model must all be given."),
         [a, b, c, d, rest @ ..] => {
-            let (_, ts) = options("ss", rest)?;
+            let (_, ts) = options("ss", rest, others)?;
             from_matrices(a, b, c, d, ts)
         }
     }
@@ -264,8 +274,8 @@ fn variable_model(class: &str, text: &str, rest: &[Value]) -> R<Tf> {
     Tf::new(1, 1, vec![num], vec![vec![ONE]], variable, ts)
 }
 
-/// The variable and the sample time in `[Ts,] 'Name',value,...`.
-fn options(class: &str, a: &[Value]) -> R<(Variable, f64)> {
+/// The variable and the sample time in `[Ts,] 'Name',value,...`. The other properties go to `others`.
+fn options(class: &str, a: &[Value], others: &mut Others) -> R<(Variable, f64)> {
     let (mut ts, pairs) = match a {
         [first, rest @ ..] if !first.is_text() => (sample_time(first)?, rest),
         _ => (0.0, a),
@@ -275,7 +285,7 @@ fn options(class: &str, a: &[Value]) -> R<(Variable, f64)> {
         match name {
             "Ts" => ts = sample_time(v)?,
             "Variable" => variable = Some(variable_named(v)?),
-            _ => return rt(format!("The option '{name}' of {class} is not supported yet.")),
+            _ => others.push((name, v.clone())),
         }
     }
     let variable = variable.unwrap_or(Variable::default_for(ts));

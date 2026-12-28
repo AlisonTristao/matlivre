@@ -10,6 +10,7 @@ use super::construct::gain;
 use super::convert::{ss_of, tf_of, zpk_of};
 use super::descriptor::joined_e;
 use super::interconnect::{self, domain};
+use super::metadata;
 use super::model::{Model, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::{self, blocks};
 use super::statespace::{at, built, used_states};
@@ -70,7 +71,8 @@ fn each_table(o: &Object, [outputs, inputs]: &[IndexArg; 2], f: impl Fn(&Value, 
         "C" => f(v, &[outputs.clone(), IndexArg::All]),
         _ => Ok(v.clone()),
     });
-    Ok(Value::Object(Object { class: o.class.clone(), props: Rc::new(RefCell::new(changed.collect::<R<_>>()?)) }))
+    let new = Value::Object(Object { class: o.class.clone(), props: Rc::new(RefCell::new(changed.collect::<R<_>>()?)) });
+    Ok(metadata::kept(o, new))
 }
 
 /// `G(outputs,inputs)`. An ss keeps all its states.
@@ -118,11 +120,12 @@ pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
         Value::Num(k) if k.kind != Kind::Char => Model::Tf(gain(k)?),
         _ => return rt("Only a model or a numeric matrix can be assigned to the channels of a model."),
     };
-    Ok(model_value(&match model_from(&base)? {
+    let new = model_value(&match model_from(&base)? {
         Model::Tf(m) => Model::Tf(tf_assigned(m, &to, tf_of(new)?)?),
         Model::Zpk(m) => Model::Zpk(zpk_assigned(m, &to, zpk_of(new)?)?),
         Model::Ss(m) => Model::Ss(ss_assigned(&m, &to, &ss_of(new)?)?),
-    }))
+    });
+    Ok(metadata::kept(&base, new))
 }
 
 /// The subscript `[]`.
@@ -276,13 +279,14 @@ pub fn concat(items: &[Value], dim: usize) -> R<Value> {
 /// models is, and otherwise a zpk if one of them is.
 fn together(items: &[Value], layout: Layout) -> R<Value> {
     let any = |is: fn(&Object) -> bool| items.iter().any(|v| matches!(v, Value::Object(o) if is(o)));
-    if any(is_ss) {
-        return Ok(ss_value(&ss_joined(&operands(items, ss_interconnect::operand)?, layout)?));
-    }
-    if any(is_zpk) {
-        return Ok(zpk_value(&zpk_joined(operands(items, zpk_interconnect::operand)?, layout)?));
-    }
-    Ok(to_value(&tf_joined(operands(items, interconnect::operand)?, layout)?))
+    let new = if any(is_ss) {
+        ss_value(&ss_joined(&operands(items, ss_interconnect::operand)?, layout)?)
+    } else if any(is_zpk) {
+        zpk_value(&zpk_joined(operands(items, zpk_interconnect::operand)?, layout)?)
+    } else {
+        to_value(&tf_joined(operands(items, interconnect::operand)?, layout)?)
+    };
+    metadata::combined(items, new)
 }
 
 fn operands<T>(items: &[Value], operand: fn(&Value) -> R<T>) -> R<Vec<T>> {

@@ -250,7 +250,7 @@ fn set_path(base: Value, path: &[Value], value: Value) -> R<Value> {
                 Value::Struct(s) => s,
                 Value::Object(o) if class::is_model(&o) => {
                     let f = access::assigned_property(&o.class.name, &n)?;
-                    let new = set_path(o.get(f).unwrap_or_else(Value::empty), rest, value)?;
+                    let new = set_path(access::property_value(&o, f), rest, value)?;
                     return access::assign_property(&o, f, new);
                 }
                 Value::Num(m) if m.is_empty() => StructArray::scalar(),

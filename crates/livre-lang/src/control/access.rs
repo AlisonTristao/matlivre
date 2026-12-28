@@ -6,12 +6,14 @@
 
 use super::class::{cell_of, gains, is_model, model_from, model_value, props, roots_cell};
 use super::construct::{check_roots, check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
+use super::metadata;
 use super::model::{Model, Variable};
 use crate::ast::Expr;
 use crate::class::Object;
 use crate::display::{summary, NumFormat};
 use crate::error::{rt, rt_id, LangError};
 use crate::interp::{Interpreter, OutputKind};
+use crate::nd::size_text;
 use crate::value::*;
 
 type R<T> = Result<T, LangError>;
@@ -22,36 +24,47 @@ pub(crate) const METHODS: &[&str] = &["get", "set", "size", "ndims", "order", "i
 /// The properties of the data of a tf, of a zpk and of an ss.
 const TF_DATA: &[&str] = &["Numerator", "Denominator"];
 const ZPK_DATA: &[&str] = &["Z", "P", "K", "DisplayFormat"];
-const SS_DATA: &[&str] = &["A", "B", "C", "D", "E", "Scaled", "StateName", "StatePath", "StateUnit", "InternalDelay"];
-/// The other properties MATLAB gives a model, except that an ss has neither of the first two. All of them are listed, supported or not, so that an
-/// abbreviation is ambiguous here when it is there.
+const SS_DATA: &[&str] = &["A", "B", "C", "D", "E", "Offsets", "Scaled", "StateName", "StatePath", "StateUnit", "InternalDelay"];
+/// The other properties, except that an ss has neither of the first two. `metadata` has the values
+/// of those that are not data.
 const SHARED_PROPS: &[&str] = &[
     "Variable", "IODelay", "InputDelay", "OutputDelay", "InputName", "InputUnit", "InputGroup", "OutputName", "OutputUnit",
     "OutputGroup", "Notes", "UserData", "Name", "Ts", "TimeUnit", "SamplingGrid",
 ];
 
-/// The full name of a property of a model, given in any case or abbreviated (`num`, `den`), if the
-/// class has it.
-fn find_property(class: &str, name: &str) -> R<Option<&'static str>> {
+/// The properties of a class, in the order `get` lists them.
+fn names(class: &str) -> impl Iterator<Item = &'static str> {
     let (data, shared) = match class {
         "zpk" => (ZPK_DATA, SHARED_PROPS),
         "ss" => (SS_DATA, &SHARED_PROPS[2..]),
         _ => (TF_DATA, SHARED_PROPS),
     };
-    let all = || data.iter().chain(shared);
+    data.iter().chain(shared).copied()
+}
+
+pub(crate) fn has_property(class: &str, name: &str) -> bool {
+    names(class).any(|p| p == name)
+}
+
+/// The full name of a property of a model, given in any case or abbreviated (`num`, `den`), if the
+/// class has it.
+fn find_property(class: &str, name: &str) -> R<Option<&'static str>> {
+    let all = || names(class);
     let lower = name.to_ascii_lowercase();
-    let full = match all().find(|p| p.to_ascii_lowercase() == lower) {
-        Some(p) => p,
-        None => {
-            let mut found = all().filter(|p| !lower.is_empty() && p.to_ascii_lowercase().starts_with(&lower));
-            match (found.next(), found.next()) {
-                (Some(p), None) => p,
-                (Some(_), Some(_)) => return rt_id("MATLAB:class:AmbiguousProperty", format!("Ambiguous {class} property: '{name}'.")),
-                _ => return Ok(None),
-            }
-        }
-    };
-    if props(class).contains(full) { Ok(Some(full)) } else { rt(format!("The property '{full}' of {class} is not supported yet.")) }
+    if let Some(p) = all().find(|p| p.to_ascii_lowercase() == lower) {
+        return Ok(Some(p));
+    }
+    let mut found = all().filter(|p| !lower.is_empty() && p.to_ascii_lowercase().starts_with(&lower));
+    match (found.next(), found.next()) {
+        (Some(p), None) => Ok(Some(p)),
+        (Some(_), Some(_)) => rt_id("MATLAB:class:AmbiguousProperty", format!("Ambiguous {class} property: '{name}'.")),
+        _ => Ok(None),
+    }
+}
+
+/// The value of a property, given its full name.
+pub fn property_value(o: &Object, name: &str) -> Value {
+    if props(&o.class.name).contains(&name) { o.get(name).unwrap_or_else(Value::empty) } else { metadata::value(o, name) }
 }
 
 /// The property that `G.name` reads.
@@ -87,7 +100,7 @@ pub(crate) fn named_values<'a>(class: &str, a: &'a [Value]) -> R<Vec<(&'static s
 
 /// `G.name = value`, for a full property name.
 pub fn assign_property(o: &Object, name: &str, value: Value) -> R<Value> {
-    Ok(model_value(&changed(&model_from(o)?, &[(name, value)])?))
+    changed(o, &[(name, value)])
 }
 
 /// Whether `set(G,...)` is about to change the variable `G`, whose name it then needs.
@@ -95,10 +108,11 @@ pub fn set_names_variable(it: &Interpreter, name: &str, args: &[Expr]) -> bool {
     name == "set" && matches!(args.first(), Some(Expr::Ident(v)) if matches!(it.get_var(v), Some(Value::Object(o)) if is_model(o)))
 }
 
-pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+/// `which` for the model `m` that the object `o` holds.
+pub(crate) fn method(it: &mut Interpreter, which: &str, o: &Object, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     match which {
-        "get" => return get(it, m, rest, nargout),
-        "set" => return set(it, m, rest, nargout),
+        "get" => return get(it, o, rest, nargout),
+        "set" => return set(it, o, rest, nargout),
         "size" => return size(it, m, rest, nargout),
         _ => {}
     }
@@ -115,7 +129,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
         "isct" => m.ts() == 0.0,
         "isdt" => m.ts() != 0.0 || m.is_static(),
         "isempty" => ny * nu == 0,
-        "isproper" => return Ok(vec![Value::bool(m.is_proper()), model_value(m)]),
+        "isproper" => return Ok(vec![Value::bool(m.is_proper()), Value::Object(o.clone())]),
         "issiso" => (ny, nu) == (1, 1),
         "isstatic" => m.is_static(),
         "isreal" => m.is_real(),
@@ -154,26 +168,25 @@ fn size(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Ve
 
 /// `get(G)` lists the properties, `s = get(G)` gives them as a structure and `get(G,name)` one of
 /// them.
-fn get(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
-    let Value::Object(o) = model_value(m) else { unreachable!("a model is an object") };
-    let values: Vec<(&str, Value)> = props(&o.class.name).iter().map(|p| (*p, o.get(p).unwrap_or_else(Value::empty))).collect();
+fn get(it: &mut Interpreter, o: &Object, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+    let class = o.class.name.as_str();
+    let values = || names(class).map(|p| (p, property_value(o, p)));
     match rest {
         [] if nargout == 0 => {
-            let lines: String = values.iter().map(|(n, v)| format!("{n:>16}: {}\n", listed(v, it.format, false))).collect();
+            // Four columns before the longest name.
+            let width = names(class).map(|n| n.len()).max().unwrap_or(0) + 4;
+            let lines: String = values().map(|(n, v)| format!("{n:>width$}: {}\n", listed(&v, it.format, false))).collect();
             it.emit(OutputKind::Text(lines + "\n"));
             Ok(Vec::new())
         }
         [] => {
             let mut s = StructArray::scalar();
-            for (n, v) in values {
+            for (n, v) in values() {
                 s.set(n, v);
             }
             Ok(vec![Value::Struct(s)])
         }
-        [name] if name.is_text() => {
-            let name = property(&o.class.name, &name.text()?)?;
-            Ok(values.into_iter().filter(|(n, _)| *n == name).map(|(_, v)| v).collect())
-        }
+        [name] if name.is_text() => Ok(vec![property_value(o, property(class, &name.text()?)?)]),
         [_] => rt("The name of a property must be text."),
         _ => rt("Too many input arguments."),
     }
@@ -184,7 +197,11 @@ fn listed(v: &Value, f: NumFormat, in_cell: bool) -> String {
     let text = match v {
         Value::Cell(c) if c.data.len() == 1 => return format!("{{{}}}", listed(&c.data[0], f, true)),
         Value::Cell(_) => format!("{{{}}}", summary(v, f)),
-        Value::Num(m) if in_cell && m.is_scalar() => format!("[{}]", summary(v, f)),
+        Value::Struct(_) => format!("[{}]", summary(v, f)),
+        Value::Str(s) if s.data.len() != 1 => format!("[{}]", summary(v, f)),
+        // Only 0-by-0 is written [].
+        Value::Num(m) if m.is_empty() && m.dims != [0, 0] && m.kind != Kind::Char => format!("[{} {}]", size_text(&m.dims), v.class_name()),
+        Value::Num(m) if in_cell && m.is_scalar() && m.kind != Kind::Char => format!("[{}]", summary(v, f)),
         Value::Num(m) if m.numel() > 1 && m.kind != Kind::Char && !summary(v, f).starts_with('[') => format!("[{}]", summary(v, f)),
         _ => summary(v, f),
     };
@@ -193,18 +210,13 @@ fn listed(v: &Value, f: NumFormat, in_cell: bool) -> String {
 
 /// `H = set(G,name,value,...)` gives the changed model; without an output, the variable itself is
 /// changed.
-fn set(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
+fn set(it: &mut Interpreter, o: &Object, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let variable = std::mem::take(&mut it.arg_names).into_iter().next().flatten();
     if rest.is_empty() {
         return rt("The properties to set and their values must be given.");
     }
-    let class = match m {
-        Model::Tf(_) => "tf",
-        Model::Zpk(_) => "zpk",
-        Model::Ss(_) => "ss",
-    };
-    let pairs: Vec<_> = named_values(class, rest)?.into_iter().map(|(name, v)| (name, v.clone())).collect();
-    let new = model_value(&changed(m, &pairs)?);
+    let pairs: Vec<_> = named_values(&o.class.name, rest)?.into_iter().map(|(name, v)| (name, v.clone())).collect();
+    let new = changed(o, &pairs)?;
     if nargout > 0 {
         return Ok(vec![new]);
     }
@@ -219,9 +231,21 @@ fn set(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec
     Ok(Vec::new())
 }
 
-/// The model with some properties replaced. They are taken together, because the sample time and
+/// The object with some properties replaced.
+pub(crate) fn changed(o: &Object, pairs: &[(&str, Value)]) -> R<Value> {
+    let (data, others): (Vec<_>, Vec<_>) = pairs.iter().cloned().partition(|(name, _)| props(&o.class.name).contains(name));
+    if data.is_empty() {
+        return metadata::changed(o, Some(o), &others);
+    }
+    match model_value(&with_data(&model_from(o)?, &data)?) {
+        Value::Object(new) => metadata::changed(&new, Some(o), &others),
+        _ => unreachable!("a model is an object"),
+    }
+}
+
+/// The model with some of its data replaced. They are taken together, because the sample time and
 /// the variable decide how the coefficients of a tf are read.
-fn changed(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
+fn with_data(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
     let given = |p: &str| pairs.iter().rev().find(|(n, _)| *n == p).map(|(_, v)| v);
     let ts = given("Ts").map_or(Ok(m.ts()), sample_time)?;
     let new = |p: &str, old: &dyn Fn() -> Value| given(p).cloned().unwrap_or_else(old);

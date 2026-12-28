@@ -2,6 +2,7 @@
 //! (`zpk`), or the matrices (`ss`), then the sample time and the kind of model.
 
 use super::class::{is_model, model_from};
+use super::metadata;
 use super::model::{is_zero, leading, real_factors, Model, Ss, Variable, ZERO};
 use crate::class::Object;
 use crate::cplx::C;
@@ -20,12 +21,12 @@ pub fn object_text(name: &str, o: &Object, command_window: bool) -> Option<Strin
     if !is_model(o) {
         return None;
     }
-    let text = format!("{name} =\n \n{}", body(&model_from(o).ok()?));
+    let text = format!("{name} =\n \n{}", body(o, &model_from(o).ok()?));
     Some(if command_window { format!("\n{text}\n") } else { text })
 }
 
-/// What `disp` shows: everything below the name.
-pub(crate) fn body(m: &Model) -> String {
+/// What `disp` shows of the model `m` in the object `o`: everything below the name.
+pub(crate) fn body(o: &Object, m: &Model) -> String {
     let ((ny, nu), ts) = (m.size(), m.ts());
     let kind = match m {
         Model::Tf(_) => "transfer function",
@@ -69,7 +70,7 @@ pub(crate) fn body(m: &Model) -> String {
     if ts < 0.0 {
         out.push("Sample time: unspecified".into());
     } else if ts > 0.0 {
-        out.push(format!("Sample time: {} seconds", fmt_g(ts, 5)));
+        out.push(format!("Sample time: {} {}", fmt_g(ts, 5), metadata::time_unit(o)));
     }
     // The roots next to a gain of 0 are not shown and do not count.
     let is_static = match m {

@@ -51,7 +51,7 @@ fn ss_class() -> Rc<ClassDef> {
     DEF.with(|d| d.clone())
 }
 
-/// The properties of a class that are supported.
+/// The properties of a class that an object always holds. The others are in `metadata`.
 pub(crate) fn props(class: &str) -> &'static [&'static str] {
     match class {
         "zpk" => ZPK_PROPS,
@@ -202,14 +202,15 @@ pub(crate) fn entries(m: &Matrix) -> Vec<C> {
 
 /// `matlivre_lti_method(method, nargout, obj, args...)`: the class methods take their outputs from a cell.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> Ret {
-    use super::{access, analysis, channels, freqresp, interconnect, statespace, timeresp};
+    use super::{access, analysis, channels, freqresp, interconnect, metadata, statespace, timeresp};
     let [which, wanted, args @ ..] = a else {
         return rt("Not enough input arguments.");
     };
     let (which, wanted) = (which.text()?, wanted.as_usize()?);
     // In these the model is not always the first argument, or not the only one.
     if interconnect::METHODS.contains(&which.as_str()) {
-        return one(Value::Cell(CellArray::row(interconnect::method(it, &which, args)?)));
+        let result = interconnect::method(it, &which, args)?;
+        return one(Value::Cell(CellArray::row(result.into_iter().map(|v| metadata::combined(args, v)).collect::<R<_>>()?)));
     }
     if channels::METHODS.contains(&which.as_str()) {
         return one(Value::Cell(CellArray::row(channels::method(args)?)));
@@ -228,12 +229,12 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
         "tfdata" => tfdata(&tf_of(m)?, rest)?,
         "zpkdata" => zpkdata(&zpk_of(m)?, rest)?,
         "disp" => {
-            it.emit(OutputKind::Text(super::display::body(&m) + "\n"));
+            it.emit(OutputKind::Text(super::display::body(o, &m) + "\n"));
             Vec::new()
         }
-        other if statespace::METHODS.contains(&other) => statespace::method(other, m, rest)?,
+        other if statespace::METHODS.contains(&other) => statespace::method(other, m, rest)?.into_iter().map(|v| metadata::kept(o, v)).collect(),
         other if analysis::METHODS.contains(&other) => analysis::method(it, other, &m, rest, wanted)?,
-        other => access::method(it, other, &m, rest, wanted)?,
+        other => access::method(it, other, o, &m, rest, wanted)?,
     };
     one(Value::Cell(CellArray::row(outputs)))
 }

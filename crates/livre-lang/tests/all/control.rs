@@ -223,7 +223,29 @@ fn tf_properties_by_dot() {
 
 #[test]
 fn tf_get() {
-    assert_eq!(shown("h = tf(1,[1 2],0.1);\nget(h)"), ["       Numerator: {[0 1]}\n     Denominator: {[1 2]}\n        Variable: 'z'\n              Ts: 0.1000\n\n"]);
+    // The list of the case `tf_properties`, recorded in MATLAB R2026b.
+    let expected = [
+        "       Numerator: {[1 4]}",
+        "     Denominator: {[1 5]}",
+        "        Variable: 's'",
+        "         IODelay: 0",
+        "      InputDelay: 0",
+        "     OutputDelay: 0",
+        "       InputName: {''}",
+        "       InputUnit: {''}",
+        "      InputGroup: [1x1 struct]",
+        "      OutputName: {''}",
+        "      OutputUnit: {''}",
+        "     OutputGroup: [1x1 struct]",
+        "           Notes: [0x1 string]",
+        "        UserData: []",
+        "            Name: ''",
+        "              Ts: 0",
+        "        TimeUnit: 'seconds'",
+        "    SamplingGrid: [1x1 struct]",
+        "\n",
+    ];
+    assert_eq!(shown("get(tf([1 4],[1 5]))"), [expected.join("\n")]);
     holds("h = tf(1,[1 2],0.1);\ns = get(h);\nassert(isstruct(s) && s.Ts == 0.1 && isequal(get(h,'num'),{[0 1]}))\n");
 }
 
@@ -232,6 +254,52 @@ fn setfield_changes_a_model() {
     holds("G = tf(1,[1 1]);\nH = setfield(G,'num',2);\nassert(isequal(H.num,{[0 2]}) && isequal(G.num,{[0 1]}))\n");
     let errors = shown("G = tf(1,[1 1]);\nsetfield(G,'foo',1)\n");
     assert!(errors[0].contains("Unrecognized property 'foo' for class 'tf'."), "{errors:?}");
+}
+
+#[test]
+fn ss_get() {
+    // The first lines of the list of the case `ss_conversions`, recorded in MATLAB R2026b.
+    let expected = [
+        "                A: -1",
+        "                B: 2",
+        "                C: 3",
+        "                D: 4",
+        "                E: []",
+        "          Offsets: []",
+        "           Scaled: 0",
+        "        StateName: {''}",
+        "        StatePath: {''}",
+        "        StateUnit: {''}",
+        "    InternalDelay: [0x1 double]",
+        "       InputDelay: 0",
+    ];
+    assert_eq!(shown("get(ss(-1,2,3,4))")[0].lines().take(12).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn models_describe_themselves() {
+    // The example of the reference page: Notes keeps the type of text it is given.
+    holds("a = tf(1,[1 2]); b = a;\na.Notes = \"sys1 has a string.\";\nb.Notes = 'sys2 has a character vector.';\nassert(isstring(a.Notes) && ischar(b.Notes) && strcmp(b.Notes,'sys2 has a character vector.'))\nassert(isstring(tf(1).Notes) && isequal(size(tf(1).Notes),[0 1]))\n");
+    holds("G = zpk(1,2,3,'Name','motor','TimeUnit','minutes','UserData',{4});\nassert(strcmp(G.Name,'motor') && strcmp(get(G,'TimeUnit'),'minutes') && isequal(G.UserData,{4}))\nset(G,'Name','','Ts',2);\nassert(isempty(G.Name) && G.Ts == 2 && isequal(G.UserData,{4}))\nG.UserData = [];\nassert(isempty(G.UserData))\n");
+    // Changing the data, converting a model and taking one of its channels keep them.
+    holds("G = tf({1 2},[1 1],'Name','motor','Notes','x');\nG.num{1} = 5;\nfor H = {G, zpk(G), ss(G), G(1,2)}\n  assert(strcmp(H{1}.Name,'motor') && strcmp(H{1}.Notes,'x'))\nend\n");
+    // Operations between models only keep the unit of time.
+    holds("G = tf(1,[1 1],'Name','motor','TimeUnit','hours');\nfor H = {G*G, G+1, inv(G), feedback(G,1), [G G], append(G,2)}\n  assert(isempty(H{1}.Name) && strcmp(H{1}.TimeUnit,'hours'))\nend\n");
+    assert!(body("tf(1,[1 1],0.1,'TimeUnit','minutes')").contains(&"Sample time: 0.1 minutes".to_string()));
+    // The defaults have the size of the model.
+    holds("M = tf(ones(2,3));\nassert(isequal(M.IODelay,zeros(2,3)) && isequal(M.InputDelay,zeros(3,1)) && isequal(M.OutputName,{'';''}) && isequal(ss(-eye(2),[1;1],[1 1],0).StateName,{'';''}))\n");
+    // A delay of zero changes nothing.
+    holds("G = tf(1,[1 1],'InputDelay',0);\nG.IODelay = 0;\nassert(isequal(G,tf(1,[1 1])))\n");
+    for (src, part) in [
+        ("G.InputDelay = 2;", "'InputDelay' other than its default are not supported yet"),
+        ("tf(1,[1 2],'IODelay',0.5);", "'IODelay' other than its default are not supported yet"),
+        ("G.TimeUnit = 'fortnights';", "one of these: nanoseconds"),
+        ("G.Name = 5;", "must be text"),
+        ("G*tf(1,[1 1],'TimeUnit','hours');", "same unit of time"),
+    ] {
+        let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
 }
 
 #[test]
@@ -271,7 +339,7 @@ fn tf_access_refuses_wrong_input() {
         ("G.foo", "'foo'"),
         ("G.foo = 1;", "Unrecognized property 'foo' for class 'tf'."),
         ("G.n", "Ambiguous tf property: 'n'."),
-        ("G.InputName", "not supported yet"),
+        ("G.InputName = 'u';", "not supported yet"),
         ("G.Variable = 'z';", "\"Variable\" property"),
         ("G.Ts = -3;", "\"Ts\" property"),
         ("G.den = [0 0];", "must be nonzero vectors"),
@@ -793,7 +861,8 @@ fn zpk_class_and_properties() {
     holds("H = zpk(1,-2,3);\nset(H,'Ts',0.1);\nassert(H.Ts == 0.1 && strcmp(H.Variable,'z') && isequal(H.P,{-2}))\nH.Variable = 'z^-1';\nassert(isequal(H.Z,{1}))\n");
     // One vector or one gain for every channel.
     holds("H = zpk({1 2},-3,4);\nassert(isequal(H.P,{-3 -3}) && isequal(H.K,[4 4]))\nH = zpk([],-3,[1 2]);\nassert(isequal(size(H),[1 2]) && isequal(H.P,{-3 -3}))\n");
-    assert_eq!(shown("H = zpk(5,[7+1i 7-1i -3],1);\nget(H)"), ["               Z: {[5]}\n               P: {[3x1 double]}\n               K: 1\n        Variable: 's'\n              Ts: 0\n\n"]);
+    let list = &shown("get(zpk(5,[7+1i 7-1i -3],1))")[0];
+    assert!(list.starts_with("                Z: {[5]}\n                P: {[3x1 double]}\n                K: 1\n    DisplayFormat: 'roots'\n         Variable: 's'\n          IODelay: 0\n"), "{list}");
 }
 
 #[test]
@@ -833,7 +902,7 @@ fn zpk_refuses_wrong_input() {
         ("zpk({1},{[2 Inf]},1)", "without Inf or NaN"),
         ("G.P = NaN;", "without Inf or NaN"),
         ("G.foo", "class 'zpk'"),
-        ("G.DisplayFormat", "not supported yet"),
+        ("G.DisplayFormat = 'frequency';", "not supported yet"),
         ("zpkdata(G,2)", "Arrays of models"),
         ("zpkdata(G,'w')", "'v'"),
         ("G+zpk(1,2,3,0.1)", "same sample time"),
