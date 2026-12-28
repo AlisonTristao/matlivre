@@ -6,17 +6,20 @@
 use super::class::{is_model, model_from, zpk_value};
 use super::construct::gain;
 use super::convert::{expand, to_zpk, zpk_of};
-use super::interconnect::{connected, domain, shared_channels};
+use super::interconnect::{connected, domain, product_size, shared_channels, warn_if_infinite};
 use super::model::{is_zero, leading, real_factors, Variable, Zpk, ONE, ZERO};
+use super::ss_interconnect::{inverse_factors, ALGEBRAIC};
+use super::statespace::from_zpk;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
+use crate::interp::Interpreter;
 use crate::signal::poly::roots_matlab;
 use crate::value::*;
 
 type R<T> = Result<T, LangError>;
 
 /// `which`, for arguments whose number is already checked.
-pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
+pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Value>> {
     let arg = |i: usize| match a.get(i) {
         Some(v) => operand(v),
         None => rt("Not enough input arguments."),
@@ -24,21 +27,41 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
     let m = match which {
         "uplus" => arg(0)?,
         "uminus" => negated(arg(0)?),
-        "inv" => inverse(arg(0)?)?,
+        "inv" => {
+            let m = inverse(arg(0)?)?;
+            warn_if_infinite(it, which, m.is_finite());
+            m
+        }
         "transpose" => transposed(&arg(0)?),
         "ctranspose" => adjoint(&arg(0)?),
         "plus" => sum(&arg(0)?, &arg(1)?)?,
         "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
         "mtimes" => product(&arg(0)?, &arg(1)?)?,
-        "mrdivide" => product(&arg(0)?, &inverse(arg(1)?)?)?,
-        "mldivide" => product(&inverse(arg(0)?)?, &arg(1)?)?,
+        "mrdivide" | "mldivide" => {
+            let (mut a, mut b) = (arg(0)?, arg(1)?);
+            let is_finite = if which == "mrdivide" {
+                b = inverse(b)?;
+                b.is_finite()
+            } else {
+                a = inverse(a)?;
+                a.is_finite()
+            };
+            warn_if_infinite(it, which, is_finite);
+            if is_finite { product(&a, &b)? } else { infinite(product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?) }
+        }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(arg(0)?, k.data[0])?,
             _ => return rt("The exponent of a model must be an integer."),
         },
         "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
         "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
-        "feedback" => feedback(&arg(0)?, &arg(1)?, &a[2..])?,
+        "feedback" => {
+            let m = feedback(&arg(0)?, &arg(1)?, &a[2..])?;
+            if !m.is_finite() {
+                it.emit_warning(ALGEBRAIC.0.into(), ALGEBRAIC.1.into());
+            }
+            m
+        }
         _ => return rt(format!("Unrecognized method '{which}' for class 'zpk'.")),
     };
     Ok(vec![zpk_value(&m)])
@@ -184,16 +207,22 @@ fn product(a: &Zpk, b: &Zpk) -> R<Zpk> {
     })
 }
 
+/// As for a tf, but the factors of one channel only change places.
 fn inverse(mut m: Zpk) -> R<Zpk> {
-    if !m.is_siso() {
-        return rt("Inverting a model with several inputs or outputs is not supported yet.");
+    if m.is_siso() && !is_zero(&m.k[0]) {
+        std::mem::swap(&mut m.z, &mut m.p);
+        m.k[0] = ONE.div(m.k[0]);
+        return Ok(m);
     }
-    if is_zero(&m.k[0]) {
-        return rt("A model equal to zero cannot be inverted.");
-    }
-    std::mem::swap(&mut m.z, &mut m.p);
-    m.k[0] = ONE.div(m.k[0]);
-    Ok(m)
+    Ok(match inverse_factors(&from_zpk(&m)?)? {
+        Some(f) => Zpk { variable: m.variable, ..f },
+        None => infinite((m.ny, m.nu), (m.variable, m.ts)),
+    })
+}
+
+fn infinite((ny, nu): (usize, usize), (variable, ts): (Variable, f64)) -> Zpk {
+    let n = ny * nu;
+    Zpk { ny, nu, z: vec![Vec::new(); n], p: vec![Vec::new(); n], k: vec![C::new(f64::INFINITY, 0.0); n], variable, ts }
 }
 
 fn power(m: Zpk, k: f64) -> R<Zpk> {
@@ -292,7 +321,8 @@ fn feedback(g: &Zpk, k: &Zpk, rest: &[Value]) -> R<Zpk> {
     let looped = if sign > 0.0 { ZERO.sub(open) } else { open };
     let (poles, lead) = added(vec![([p1, p2].concat(), ONE), ([z1, z2].concat(), looped)])?;
     if is_zero(&lead) {
-        return rt("The feedback loop is algebraic: 1 plus the loop gain is zero.");
+        // 1 plus the loop gain is zero at every point.
+        return Ok(infinite((1, 1), (variable, ts)));
     }
     Ok(Zpk { ny: 1, nu: 1, z: vec![[z1, p2].concat()], p: vec![poles], k: vec![k1.div(lead)], variable, ts })
 }

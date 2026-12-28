@@ -9,9 +9,9 @@ use super::class::{is_model, model_from, ss_value};
 use super::construct::from_matrices;
 use super::convert::ss_of;
 use super::descriptor::{explicit, joined_e};
-use super::interconnect::{connected, domain, feedback_sign, shared_channels};
-use super::model::{Ss, Variable, ZERO};
-use super::statespace::{at, built, is_finite};
+use super::interconnect::{connected, domain, feedback_sign, shared_channels, warn_if_infinite};
+use super::model::{Ss, Variable, Zpk, ZERO};
+use super::statespace::{at, built, is_finite, to_zpk};
 use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
 use crate::ops::{matmul_any, solve_any, take_warnings};
@@ -22,6 +22,8 @@ type R<T> = Result<T, LangError>;
 
 /// What MATLAB says of the inverse of a model that has none.
 pub(super) const SINGULAR: (&str, &str) = ("Inverse model is not finite because the specified model is rank deficient.", "Control:transformation:inv2");
+
+pub(super) const NOT_SQUARE: &str = "The \"inv\" command requires a model with as many inputs as outputs.";
 
 /// What it says of a feedback loop whose signals do not follow from the states.
 pub(super) const ALGEBRAIC: (&str, &str) = ("The closed-loop model may be improper because of singular algebraic loops.", "Control:combination:SingularAlgebraicLoop");
@@ -45,9 +47,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
             let inverted = if m.order() == 0 || ny != nu { inverse(&m)? } else { exchanged(&m) };
             // With D invertible the inverse has values, which is quicker to find.
             let regular = (m.e.is_none() && solved(&m.d, &identity(ny))?.is_some()) || is_regular(&inverted);
-            if !regular {
-                it.emit_warning(SINGULAR.0.into(), SINGULAR.1.into());
-            }
+            warn_if_infinite(it, which, regular);
             inverted
         }
         "transpose" => transposed(&arg(0)?),
@@ -55,8 +55,17 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "plus" => sum(&arg(0)?, &arg(1)?)?,
         "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
         "mtimes" => product(&arg(0)?, &arg(1)?)?,
-        "mrdivide" => product(&arg(0)?, &inverse(&arg(1)?)?)?,
-        "mldivide" => product(&inverse(&arg(0)?)?, &arg(1)?)?,
+        "mrdivide" | "mldivide" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            let by = inverse(if which == "mrdivide" { &b } else { &a })?;
+            warn_if_infinite(it, which, is_regular(&by));
+            let mut m = if which == "mrdivide" { product(&a, &by)? } else { product(&by, &b)? };
+            if !is_finite(&by.d) {
+                // Not the NaN of an infinite entry times zero.
+                m.d = mapped(&m.d, |_| f64::INFINITY);
+            }
+            m
+        }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
             _ => return rt("The exponent of a model must be an integer."),
@@ -232,7 +241,7 @@ fn repeated(m: &Ss, k: usize) -> Ss {
 fn inverse(m: &Ss) -> R<Ss> {
     let (n, (ny, nu)) = (m.order(), size(m));
     if ny != nu {
-        return rt_id("Control:transformation:inv5", "The \"inv\" command requires a model with as many inputs as outputs.");
+        return rt_id("Control:transformation:inv5", NOT_SQUARE);
     }
     let right = blocks(ny, n + ny, &[(0, 0, &mapped(&m.c, |v| -v)), (0, n, &identity(ny))]);
     let Some(u) = solved(&m.d, &right)? else {
@@ -242,6 +251,13 @@ fn inverse(m: &Ss) -> R<Ss> {
     let bu = matmul_any(&m.b, &u)?;
     let a = added(&m.a, &columns(&bu, 0, n));
     Ok(Ss { a, b: columns(&bu, n, n + ny), c: columns(&u, 0, n), d: columns(&u, n, n + ny), e: m.e.clone(), ts: m.ts })
+}
+
+/// The zeros, poles and gains of the inverse of a square model, `None` when it is singular at every
+/// point.
+pub(super) fn inverse_factors(m: &Ss) -> R<Option<Zpk>> {
+    let inverted = inverse(m)?;
+    Ok(if is_regular(&inverted) { Some(to_zpk(&inverted)?) } else { None })
 }
 
 /// Whether a model has finite values at some points.

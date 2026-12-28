@@ -7,10 +7,13 @@
 
 use super::class::{from_object, is_ss, is_tf, is_zpk, to_value};
 use super::construct::gain;
-use super::model::{is_zero, Poly, Tf, Variable, ONE, ZERO};
+use super::convert::to_tf;
+use super::model::{is_zero, Poly, Tf, Variable, Zpk, ONE, ZERO};
+use super::ss_interconnect::{inverse_factors, SINGULAR};
+use super::statespace::from_tf;
 use crate::builtins_polyfun::conv_c;
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
 use crate::value::*;
 
@@ -43,19 +46,29 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         return super::ss_interconnect::method(it, which, a);
     }
     if a.iter().any(|v| matches!(v, Value::Object(o) if is_zpk(o))) {
-        return super::zpk_interconnect::method(which, a);
+        return super::zpk_interconnect::method(it, which, a);
     }
     let m = match which {
         "uplus" => arg(0)?,
         "uminus" => negated(arg(0)?),
-        "inv" => inverse(&arg(0)?)?,
+        "inv" => {
+            let m = inverse(&arg(0)?)?;
+            warn_if_infinite(it, which, m.is_finite());
+            m
+        }
         "transpose" => transposed(&arg(0)?),
         "ctranspose" => adjoint(&arg(0)?)?,
         "plus" => sum(&arg(0)?, &arg(1)?)?,
         "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
         "mtimes" => product(&arg(0)?, &arg(1)?)?,
-        "mrdivide" => product(&arg(0)?, &inverse(&arg(1)?)?)?,
-        "mldivide" => product(&inverse(&arg(0)?)?, &arg(1)?)?,
+        "mrdivide" | "mldivide" => {
+            let (mut a, mut b) = (arg(0)?, arg(1)?);
+            let by = if which == "mrdivide" { &mut b } else { &mut a };
+            *by = inverse(by)?;
+            let is_finite = by.is_finite();
+            warn_if_infinite(it, which, is_finite);
+            if is_finite { product(&a, &b)? } else { infinite(product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?)? }
+        }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
             _ => return rt("The exponent of a model must be an integer."),
@@ -66,6 +79,17 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         _ => return rt(format!("Unrecognized method '{which}' for class 'tf'.")),
     };
     Ok(vec![to_value(&m)])
+}
+
+/// The warning of `inv` or of a division by a model that is singular at every point.
+pub(crate) fn warn_if_infinite(it: &mut Interpreter, which: &str, is_finite: bool) {
+    let (text, id) = match which {
+        _ if is_finite => return,
+        "mrdivide" => ("The model M1/M2 is infinite because M2 is rank deficient to working precision.", ""),
+        "mldivide" => ("The model M1\\M2 is infinite because M1 is rank deficient to working precision.", ""),
+        _ => SINGULAR,
+    };
+    it.emit_warning(text.into(), id.into());
 }
 
 /// A model, or a numeric matrix as a static gain.
@@ -181,14 +205,29 @@ fn product(a: &Tf, b: &Tf) -> R<Tf> {
     })
 }
 
+/// The inverse. With several inputs and outputs it is found in state space, where no polynomials
+/// are multiplied. A model that is singular at every point has an infinite inverse.
 fn inverse(m: &Tf) -> R<Tf> {
-    if !m.is_siso() {
-        return rt("Inverting a model with several inputs or outputs is not supported yet.");
+    if m.is_siso() && !is_null(&m.num[0]) {
+        return Tf::new(1, 1, m.den.clone(), m.num.clone(), m.variable, m.ts);
     }
-    if is_null(&m.num[0]) {
-        return rt("A model equal to zero cannot be inverted.");
+    match inverse_factors(&from_tf(m)?)? {
+        Some(f) => to_tf(&Zpk { variable: m.variable, ..f }),
+        None => infinite((m.ny, m.nu), (m.variable, m.ts)),
     }
-    Tf::new(1, 1, m.den.clone(), m.num.clone(), m.variable, m.ts)
+}
+
+fn infinite((ny, nu): Size, (variable, ts): (Variable, f64)) -> R<Tf> {
+    Tf::new(ny, nu, vec![vec![C::new(f64::INFINITY, 0.0)]; ny * nu], vec![vec![ONE]; ny * nu], variable, ts)
+}
+
+/// The size of a product, where a model of one channel multiplies every entry.
+pub(crate) fn product_size(a: Size, b: Size) -> R<Size> {
+    match (a, b) {
+        ((1, 1), size) | (size, (1, 1)) => Ok(size),
+        ((ny, shared), (inner, nu)) if shared == inner => Ok((ny, nu)),
+        _ => rt("The number of inputs of the first model must be the number of outputs of the second one."),
+    }
 }
 
 fn power(m: &Tf, k: f64) -> R<Tf> {
@@ -335,7 +374,7 @@ fn feedback(g: &Tf, k: &Tf, rest: &[Value]) -> R<Tf> {
     }
     let den = added(&conv_c(d1, d2), &looped);
     if is_null(&den) {
-        return rt("The feedback loop is algebraic: 1 plus the loop gain is zero.");
+        return rt_id("Control:combination:feedback8", "Feedback interconnection has infinite gain at all frequencies due to singular algebraic loops.");
     }
     let mut closed = Tf { ny: 1, nu: 1, num: vec![conv_c(n1, d2)], den: vec![den], variable, ts };
     positive_leading(&mut closed);

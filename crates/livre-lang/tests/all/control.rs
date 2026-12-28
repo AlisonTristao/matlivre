@@ -290,12 +290,11 @@ fn tf_arithmetic_refuses_wrong_input() {
         ("G*tf(1,[1 2],0.1);", "sample time"),
         ("G+tf(ones(2))+tf(ones(3));", "numbers of outputs"),
         ("tf(ones(2))*tf(ones(3));", "number of outputs"),
-        ("1/tf(0);", "zero"),
-        ("inv(tf(ones(2)));", "not supported yet"),
+        ("inv(tf(ones(2,3)));", "as many inputs as outputs"),
         ("G^0.5;", "integer"),
         ("G*'a';", "numeric matrix"),
         ("G*{1};", "numeric matrix"),
-        ("feedback(tf(-1),1);", "algebraic"),
+        ("feedback(tf(-1),1);", "singular algebraic loops"),
         ("feedback(tf(ones(2)),1);", "not supported yet"),
         ("series(G,G,2,1);", "from 1 to 1"),
     ] {
@@ -695,10 +694,8 @@ fn zpk_refuses_wrong_input() {
         ("zpk(ones(2))+zpk(ones(3))", "same numbers"),
         ("zpk(ones(2))*zpk(ones(3))", "number of inputs"),
         ("G^0.5", "integer"),
-        ("inv(zpk(1,2,0))", "equal to zero"),
-        ("inv(zpk(ones(2)))", "not supported yet"),
+        ("inv(zpk(ones(2,3)))", "as many inputs as outputs"),
         ("feedback(G,zpk(ones(2)))", "not supported yet"),
-        ("feedback(zpk(-1),1)", "algebraic"),
         ("series(G,G,1)", "outputs of the first"),
         ("G+'a'", "numeric matrix"),
         ("step(zpk([1 2],3,1))", "more zeros than poles"),
@@ -989,6 +986,23 @@ fn ss_arithmetic_puts_the_matrices_together() {
     holds("F = feedback(ss(-1,1,1,0),2);\nassert(isequal([F.A F.B F.C F.D],[-3 1 1 0]))\nF = feedback(ss(-1,1,1,0),2,+1);\nassert(F.A == 1)\nF = feedback(ss(-1,1,1,0),ss(-2,1,1,0));\nassert(isequal(F.A,[-1 -1;1 -2]) && isequal(F.B,[1;0]) && isequal(F.C,[1 0]))\n");
     // A gain adds no states, and no zero is shown as -0.
     holds("G = 2*ss(-1,1,1,0)+3;\nassert(order(G) == 1 && G.C == 2 && G.D == 3)\nG = -ss(-1,1,[1 0]',0);\nassert(all(1./G.C ~= -Inf) && all(1./G.D ~= -Inf))\n");
+}
+
+#[test]
+fn inverse_of_several_channels() {
+    for class in ["tf", "zpk"] {
+        // Four significant figures of the inverse, against the inverse of the values.
+        holds(&format!("M = {class}(tf({{1 2;3 4}},{{[1 1] [1 0.5 4];[1 2] [1 3]}}));\nH = inv(M);\nassert(isa(H,'{class}') && isequal(size(H),[2 2]))\nfor x = [0.3 2i -1.5+0.7i 4-1i]\n  v = inv(evalfr(M,x));\n  assert(norm(evalfr(H,x)-v) < 1e-10*norm(v))\nend\nassert(norm(evalfr(H*M,1i)-eye(2)) < 1e-10)\n"));
+        holds(&format!("H = inv({class}([1 2;3 4]));\nassert(isstatic(H) && norm(dcgain(H)-inv([1 2;3 4])) < 1e-15)\nassert(isequal(dcgain(inv({class}(eye(2)))),eye(2)))\n"));
+        // Without an inverse, with the warning recorded from MATLAB.
+        for m in ["tf(ones(2))", "zpk([],{-1 -1;-1 -1},ones(2))", "tf(0)"] {
+            holds(&format!("lastwarn('');\nM = {class}({m}); H = inv(M);\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && isequal(size(H),size(M)) && all(all(isinf(dcgain(H)))))\n"));
+        }
+    }
+    for m in ["1/tf(0)", "tf(1,[1 1])/zpk([],[],0)", "1/ss(0)", "tf(0)\\1", "[1 2;3 4]/tf(ones(2))", "feedback(zpk(-1),1)"] {
+        holds(&format!("lastwarn('');\nH = {m};\nassert(~isempty(lastwarn) && isequal(abs(dcgain(H)),Inf(size(H))) && isreal(dcgain(H)))\n"));
+    }
+    holds("G = inv(tf([1 2],[1 3 4],0.1,'Variable','z^-1')*eye(2));\nassert(strcmp(G.Variable,'z^-1') && G.Ts == 0.1 && abs(evalfr(G(1,1),2)-(4+6+4)/(4+4)) < 1e-12)\n");
 }
 
 /// Defines `same(m,v)`, which checks the function `v(x)` of a model, and random models: G with
