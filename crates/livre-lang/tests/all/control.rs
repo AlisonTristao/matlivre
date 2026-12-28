@@ -1397,10 +1397,16 @@ fn inverse_of_several_channels() {
         holds(&format!("H = inv({class}([1 2;3 4]));\nassert(isstatic(H) && norm(dcgain(H)-inv([1 2;3 4])) < 1e-15)\nassert(isequal(dcgain(inv({class}(eye(2)))),eye(2)))\n"));
         // Without an inverse, with the warning recorded from MATLAB.
         for m in ["tf(ones(2))", "zpk([],{-1 -1;-1 -1},ones(2))", "tf(0)"] {
-            holds(&format!("lastwarn('');\nM = {class}({m}); H = inv(M);\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && isequal(size(H),size(M)) && all(all(isinf(dcgain(H)))))\n"));
+            holds(&format!("lastwarn('');\nM = {class}({m}); H = inv(M);\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && isequal(size(H),size(M)) && all(all(isnan(dcgain(H)))))\n"));
         }
     }
-    for m in ["1/tf(0)", "tf(1,[1 1])/zpk([],[],0)", "1/ss(0)", "tf(0)\\1", "[1 2;3 4]/tf(ones(2))", "feedback(zpk(-1),1)"] {
+    for (m, id) in [("1/tf(0)", "SingularRightDivision"), ("tf(1,[1 1])/zpk([],[],0)", "SingularRightDivision"), ("tf(0)\\1", "SingularLeftDivision"), ("[1 2;3 4]/tf(ones(2))", "SingularRightDivision")] {
+        holds(&format!("lastwarn('');\nH = {m};\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:combination:{id}') && all(all(isnan(dcgain(H)))))\n"));
+    }
+    for m in ["tf(0)^-1", "tf(ones(2))^-1", "zpk(1,2,0)^-2"] {
+        holds(&format!("lastwarn('');\nH = {m};\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && all(all(isnan(dcgain(H)))))\n"));
+    }
+    for m in ["1/ss(0)", "feedback(zpk(-1),1)"] {
         holds(&format!("lastwarn('');\nH = {m};\nassert(~isempty(lastwarn) && isequal(abs(dcgain(H)),Inf(size(H))) && isreal(dcgain(H)))\n"));
     }
     holds("G = inv(tf([1 2],[1 3 4],0.1,'Variable','z^-1')*eye(2));\nassert(strcmp(G.Variable,'z^-1') && G.Ts == 0.1 && abs(evalfr(G(1,1),2)-(4+6+4)/(4+4)) < 1e-12)\n");

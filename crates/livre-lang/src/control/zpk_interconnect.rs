@@ -50,14 +50,14 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
                 a.is_finite()
             };
             warn_if_infinite(it, which, is_finite);
-            if is_finite { product(&a, &b)? } else { infinite(product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?) }
+            if is_finite { product(&a, &b)? } else { constant(f64::NAN, product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?) }
         }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => {
                 let m = arg(0)?;
-                let base = if k.data[0] < 0.0 { inverse(m)? } else { m };
-                warn_if_infinite(it, "inv", base.is_finite());
-                if base.is_finite() { power(base, k.data[0].abs())? } else { base }
+                let result = power(m, k.data[0])?;
+                warn_if_infinite(it, which, k.data[0] >= 0.0 || result.is_finite());
+                result
             }
             _ => return errors::wrong_exponent(),
         },
@@ -237,20 +237,25 @@ fn inverse(mut m: Zpk) -> R<Zpk> {
     }
     Ok(match inverse_factors(&from_zpk(&m)?)? {
         Some(f) => Zpk { variable: m.variable, ..f },
-        None => infinite((m.ny, m.nu), (m.variable, m.ts)),
+        None => constant(f64::NAN, (m.ny, m.nu), (m.variable, m.ts)),
     })
 }
 
-fn infinite((ny, nu): (usize, usize), (variable, ts): (Variable, f64)) -> Zpk {
+/// The same gain without roots in every channel.
+fn constant(gain: f64, (ny, nu): (usize, usize), (variable, ts): (Variable, f64)) -> Zpk {
     let n = ny * nu;
-    Zpk { ny, nu, z: vec![Vec::new(); n], p: vec![Vec::new(); n], k: vec![C::new(f64::NAN, 0.0); n], variable, ts }
+    Zpk { ny, nu, z: vec![Vec::new(); n], p: vec![Vec::new(); n], k: vec![C::new(gain, 0.0); n], variable, ts }
 }
 
-fn power(base: Zpk, k: f64) -> R<Zpk> {
-    if base.ny != base.nu {
+fn power(m: Zpk, k: f64) -> R<Zpk> {
+    if m.ny != m.nu {
         return errors::power_not_square();
     }
-    let times = k as usize;
+    let base = if k < 0.0 { inverse(m)? } else { m };
+    if k < 0.0 && !base.is_finite() {
+        return Ok(base);
+    }
+    let times = k.abs() as usize;
     if base.is_siso() {
         let gain = (0..times).fold(ONE, |v, _| v.mul(base.k[0]));
         return Ok(Zpk { z: vec![base.z[0].repeat(times)], p: vec![base.p[0].repeat(times)], k: vec![gain], ..base });
@@ -352,7 +357,7 @@ fn feedback(g: &Zpk, k: &Zpk, rest: &[Value]) -> R<Zpk> {
     let (poles, lead) = added(vec![([p1, p2].concat(), ONE), ([z1, z2].concat(), looped)])?;
     if is_zero(&lead) {
         // 1 plus the loop gain is zero at every point.
-        return Ok(infinite((1, 1), (variable, ts)));
+        return Ok(constant(f64::INFINITY, (1, 1), (variable, ts)));
     }
     Ok(Zpk { ny: 1, nu: 1, z: vec![[z1, p2].concat()], p: vec![poles], k: vec![k1.div(lead)], variable, ts })
 }

@@ -73,14 +73,14 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
             *by = inverse(by)?;
             let is_finite = by.is_finite();
             warn_if_infinite(it, which, is_finite);
-            if is_finite { product(&a, &b)? } else { infinite(product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?)? }
+            if is_finite { product(&a, &b)? } else { undefined(product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?)? }
         }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => {
                 let m = arg(0)?;
-                let inverted = if k.data[0] < 0.0 { inverse(&m)? } else { m };
-                warn_if_infinite(it, "inv", inverted.is_finite());
-                if inverted.is_finite() { power(&inverted, k.data[0].abs())? } else { inverted }
+                let result = power(&m, k.data[0])?;
+                warn_if_infinite(it, which, k.data[0] >= 0.0 || result.is_finite());
+                result
             }
             _ => return errors::wrong_exponent(),
         },
@@ -104,8 +104,8 @@ fn is_one_channel(v: &Value) -> bool {
 pub(crate) fn warn_if_infinite(it: &mut Interpreter, which: &str, is_finite: bool) {
     let (text, id) = match which {
         _ if is_finite => return,
-        "mrdivide" => ("The model M1/M2 is infinite because M2 is rank deficient to working precision.", ""),
-        "mldivide" => ("The model M1\\M2 is infinite because M1 is rank deficient to working precision.", ""),
+        "mrdivide" => ("The model M1/M2 is infinite because M2 is rank deficient to working precision.", "Control:combination:SingularRightDivision"),
+        "mldivide" => ("The model M1\\M2 is infinite because M1 is rank deficient to working precision.", "Control:combination:SingularLeftDivision"),
         _ => SINGULAR,
     };
     it.emit_warning(text.into(), id.into());
@@ -238,18 +238,19 @@ fn product(a: &Tf, b: &Tf) -> R<Tf> {
 }
 
 /// The inverse. With several inputs and outputs it is found in state space, where no polynomials
-/// are multiplied. A model that is singular at every point has an infinite inverse.
+/// are multiplied. That of a model that is singular at every point is NaN.
 fn inverse(m: &Tf) -> R<Tf> {
     if m.is_siso() && !is_null(&m.num[0]) {
         return Tf::new(1, 1, m.den.clone(), m.num.clone(), m.variable, m.ts);
     }
     match inverse_factors(&from_tf(m)?)? {
         Some(f) => to_tf(&Zpk { variable: m.variable, ..f }),
-        None => infinite((m.ny, m.nu), (m.variable, m.ts)),
+        None => undefined((m.ny, m.nu), (m.variable, m.ts)),
     }
 }
 
-fn infinite((ny, nu): Size, (variable, ts): (Variable, f64)) -> R<Tf> {
+/// The inverse of a model that has none.
+fn undefined((ny, nu): Size, (variable, ts): (Variable, f64)) -> R<Tf> {
     Tf::new(ny, nu, vec![vec![C::new(f64::NAN, 0.0)]; ny * nu], vec![vec![ONE]; ny * nu], variable, ts)
 }
 
@@ -266,9 +267,13 @@ fn power(m: &Tf, k: f64) -> R<Tf> {
     if m.ny != m.nu {
         return errors::power_not_square();
     }
+    let base = if k < 0.0 { inverse(m)? } else { m.clone() };
+    if k < 0.0 && !base.is_finite() {
+        return Ok(base);
+    }
     let mut out = build(m.ny, m.nu, (m.variable, m.ts), |i, j| (vec![if i == j { ONE } else { ZERO }], vec![ONE]))?;
-    for _ in 0..k as usize {
-        out = product(&out, m)?;
+    for _ in 0..k.abs() as usize {
+        out = product(&out, &base)?;
     }
     Ok(out)
 }
