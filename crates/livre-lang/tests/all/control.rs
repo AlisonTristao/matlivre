@@ -403,6 +403,16 @@ fn time_step_follows_the_modes() {
 }
 
 #[test]
+fn automatic_final_times() {
+    // Numbers of samples recorded from MATLAB R2026b.
+    holds("F = tf(1,[1 1]); I = tf(1,[1 0]);\nR = {@step F 127;@impulse F 127;@impulse tf([1 5],[1 2 10]) 127;@step zpk([],[-1 -100],100) 127;@step tf(1,[1 1001 1000]) 127;@step tf(3) 50;@impulse tf(3) 50;@step I 90001;@impulse I 21};\nfor r = R'\n  [~,t] = r{1}(r{2});\n  assert(numel(t) == r{3})\nend\n");
+    // Final times that no simple rule gives exactly: 57.7028 and 538.155 there.
+    holds("[y,t] = step(tf(1,[1 -1]));\nassert(abs(t(end)/57.7028-1) < 0.01 && all(isfinite(y)))\n[~,t] = step(tf(1,[1 0.02 1]));\nassert(abs(t(end)/538.155-1) < 0.1)\n");
+    // A plot shows how a response starts to grow, and an integrator follows the other systems.
+    holds("step(tf(1,[1 -1]));\nassert(diff(ylim) < 1e4)\nstep(tf(1,[1 1]),tf(1,[1 0]));\nassert(diff(xlim) < 10)\n");
+}
+
+#[test]
 fn discrete_responses() {
     holds("G = tf(1,[1 -0.5],0.1);\n[y,t] = step(G,1);\nk = (0:10)';\nassert(max(abs(t-0.1*k)) < 1e-12 && max(abs(y-2*(1-0.5.^k))) < 1e-14)\n");
     // A pulse of unit area: height 1/Ts.

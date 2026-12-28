@@ -102,7 +102,10 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     let steps = entries.iter().zip(&poles).map(|(e, p)| if given { Ok(0.0) } else { resolution(e, p, input) }).collect::<R<Vec<_>>>()?;
     let span = match span {
         Span::Auto => {
-            let last = entries.iter().zip(&poles).map(|(e, p)| horizon(p, e.model.ts(), 0.005)).fold(0.0, f64::max);
+            // A plot ends sooner than the outputs when a response grows, to show how it starts.
+            let growth = if nargout == 0 { 1e3 } else { 1e25 };
+            let ends = entries.iter().zip(&poles).filter_map(|(e, p)| horizon(p, e.model.ts(), 0.003, growth));
+            let last = ends.reduce(f64::max).unwrap_or_else(|| poles.iter().map(|p| span_without_scale(p, input)).fold(0.0, f64::max));
             // Every system of a plot runs to the same final time; one alone keeps its own step.
             if let ([e], [dt]) = (entries.as_slice(), steps.as_slice()) { regular(last, *dt, e.model.ts()) } else { Span::To(0.0, last) }
         }
@@ -216,32 +219,37 @@ fn spacing(t: &[f64]) -> R<f64> {
 }
 
 /// How long it takes until what is left of the transients is about `level`, or until an unstable
-/// response has grown a thousandfold.
-fn horizon(poles: &[C], ts: f64, level: f64) -> f64 {
+/// response has grown by the factor `growth`; `None` for integrators and gains, which have no time
+/// scale of their own. The final times recorded from MATLAB R2026b leave from 0.04 % to 0.6 % of
+/// the transients, most often 0.3 %, and a growth of 1e25.
+fn horizon(poles: &[C], ts: f64, level: f64, growth: f64) -> Option<f64> {
     // A pole at z = 0 vanishes at once.
     let poles: Vec<C> = poles.iter().filter(|p| ts == 0.0 || !is_zero(p)).map(|p| continuous(*p, ts)).collect();
     let fastest = poles.iter().map(|p| p.abs()).fold(0.0, f64::max);
     let still = |p: &C| p.re.abs() <= 1e-7 * fastest;
-    let growth = poles.iter().filter(|p| !still(p)).map(|p| p.re).fold(0.0, f64::max);
+    let rate = poles.iter().filter(|p| !still(p)).map(|p| p.re).fold(0.0, f64::max);
     let mut last = 0.0f64;
-    if growth > 0.0 {
-        last = 1000f64.ln() / growth;
+    if rate > 0.0 {
+        last = growth.ln() / rate;
     } else {
         for p in poles.iter().filter(|p| !still(p)) {
-            // Poles that decay alike make a response last longer.
-            let alike = poles.iter().filter(|q| !still(q) && q.re >= 1.5 * p.re).count();
+            // Poles that decay alike make a response last longer, but not those of one pair.
+            let alike = poles.iter().filter(|q| !still(q) && q.re >= 1.5 * p.re && q.im * p.im >= 0.0).count();
             last = last.max((alike as f64 - 1.0 - level.ln()) / -p.re);
         }
         for p in poles.iter().filter(|p| still(p) && p.abs() > 1e-7 * fastest) {
             last = last.max(10.0 * std::f64::consts::TAU / p.abs());
         }
     }
-    match (last > 0.0, ts == 0.0) {
-        (true, true) => last,
-        (true, false) => last.max(10.0 * period(ts)),
-        // Integrators and gains have no time scale of their own.
-        (false, true) => if poles.is_empty() { 1.0 } else { 10.0 },
-        (false, false) => 10.0 * period(ts),
+    if ts != 0.0 { Some(last.max(10.0 * period(ts))) } else { Some(last).filter(|t| *t > 0.0) }
+}
+
+/// The final times that MATLAB R2026b gives to a gain and to an integrator.
+fn span_without_scale(poles: &[C], input: Input) -> f64 {
+    match input {
+        _ if poles.is_empty() => 0.49,
+        Input::Step => 900.0,
+        _ => 0.2,
     }
 }
 
@@ -592,7 +600,7 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
             let p = e.poles()?;
             if is_stable(&p, ts) {
                 // Far enough for the smallest error that is asked about.
-                let last = horizon(&p, ts, limits.settling.clamp(1e-10, 0.02) / 100.0);
+                let last = horizon(&p, ts, limits.settling.clamp(1e-10, 0.02) / 100.0, 1.0).unwrap_or(1.0);
                 // Finer than a plot, because the peak is read off the samples.
                 let dt = resolution(&e, &p, Input::Step)? / if ts == 0.0 { 8.0 } else { 1.0 };
                 let r = respond(it, Input::Step, m, dt, &regular(last, dt, ts), false)?;
