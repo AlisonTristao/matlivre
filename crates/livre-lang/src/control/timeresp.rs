@@ -504,7 +504,7 @@ fn forced_response(it: &mut Interpreter, b: &[f64], a: &[f64], u: &[f64], dt: f6
 }
 
 /// `[y,t,x] = lsim(G,u,t,x0)`, with 'zoh' or 'foh' to say how the input goes between its samples.
-/// The states and their initial values `x0` need an ss.
+/// The states need an ss, and their initial values `x0` only matter for one.
 fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (u, t, options) = match rest {
         [Value::Num(u), t, options @ ..] => (u, times(t)?, options),
@@ -519,6 +519,8 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
                 other => return rt(format!("'{other}' is not a method of lsim. Use 'zoh' or 'foh'.")),
             },
             Value::Num(x0) if x0.is_empty() => {}
+            // MATLAB accepts a state for the other classes too, whose states are not known.
+            Value::Num(x0) if x0.is_vector() && entries.iter().all(|e| !matches!(e.model, Model::Ss(_))) => {}
             _ => x0 = Some(initial_state(o, entries)?),
         }
     }

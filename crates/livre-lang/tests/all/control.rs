@@ -439,6 +439,12 @@ fn lsim_against_formulas() {
 }
 
 #[test]
+fn lsim_accepts_a_state_for_any_class() {
+    // Recorded from MATLAB R2026b: no error, and an output of this size.
+    holds("G = tf(1,[1 2]);\ny = lsim(G,1:3,0:2,5);\nassert(isequal(size(y),[3 1]) && isequal(y,lsim(G,1:3,0:2)))\n");
+}
+
+#[test]
 fn stepinfo_reference_examples() {
     // The peak and the crossings are read off the same time samples as in MATLAB, so the values of
     // the page are equal to the last digit shown.
@@ -492,7 +498,6 @@ fn responses_refuse_wrong_input() {
         ("y = step(G,G);", "only one model"),
         ("step(tf([1i 1],[1 2]));", "complex"),
         ("lsim(G,1:3,0:3);", "one row per time"),
-        ("lsim(G,1:3,0:2,5);", "state-space"),
         ("lsim(G);", "input signal"),
         ("stepinfo({1});", "needs"),
         ("stepinfo(G,'Foo',1);", "no option"),
