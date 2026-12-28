@@ -10,7 +10,6 @@ use super::ss_interconnect::feedback;
 use super::statespace;
 use super::timeresp::Entry;
 use crate::builtins::Ret;
-use crate::builtins_funfun::warn;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
@@ -29,7 +28,7 @@ pub(crate) struct Margins {
     pub wcp: f64,
 }
 
-/// `[Gm,Pm,Wcg,Wcp] = margin(G)` or `margin(mag,phase,w)`; without outputs, the Bode plot of G
+/// `[Gm,Pm,Wcg,Wcp] = margin(G)` or `margin(mag,phase,w)`, where w can be left out; without outputs, the Bode plot of G
 /// with its margins.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> Ret {
     if nargout > 4 {
@@ -48,7 +47,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             };
             let found = of_model(&entry)?;
             if !closed_loop_is_stable(&entry.model)? {
-                warn(it, "The closed-loop system is unstable.");
+                it.emit_warning("The closed-loop system is unstable.".to_string(), "Control:analysis:MarginUnstable".to_string());
             }
             if nargout == 0 {
                 let entries = [entry];
@@ -58,7 +57,12 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             }
             found
         }
-        [Value::Num(mag), Value::Num(phase), Value::Num(w)] => {
+        [Value::Num(mag), Value::Num(phase), rest @ ..] if matches!(rest, [] | [Value::Num(_)]) => {
+            // Without frequencies, the samples are numbered.
+            let w = match rest {
+                [Value::Num(w)] => w,
+                _ => &Matrix::col((1..=mag.numel()).map(|k| k as f64).collect()),
+            };
             if mag.numel() != w.numel() || phase.numel() != w.numel() || mag.is_complex() || phase.is_complex() || w.is_complex() {
                 return rt("The magnitude, the phase and the frequencies must be real and have the same number of elements.");
             }

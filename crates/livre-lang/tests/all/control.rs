@@ -564,10 +564,13 @@ fn margin_against_formulas() {
 #[test]
 fn margin_of_data() {
     holds("G = tf(1,[1 2 1 0]);\nw = logspace(-1,1,400);\n[m,p] = bode(G,w);\n[Gm,Pm,Wcg,Wcp] = margin(m,p,w);\n[a,b,c,d] = margin(G);\nassert(max(abs([Gm Pm Wcg Wcp]-[a b c d])) < 1e-2)\n[~,Pm] = margin([0.5 0.1],[-10 -20],[1 2]);\nassert(Pm == Inf)\n");
+    // Without frequencies.
+    holds("assert(margin(1,2) == Inf)\n[a,b,c,d] = margin([2 0.5],[-90 -200]);\n[e,f,g,h] = margin([2 0.5],[-90 -200],1:2);\nassert(isequal([a b c d],[e f g h]))\n");
 }
 
 #[test]
 fn margin_warns_of_an_unstable_loop() {
+    holds("[a,b] = margin(tf(10,[1 2 1 0]));\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:analysis:MarginUnstable'))\n");
     let mut it = Interpreter::new();
     it.run_source("[a,b] = margin(tf(10,[1 2 1 0]));").unwrap();
     assert!(it.take_outputs().iter().any(|o| matches!(&o.kind, OutputKind::Warning(w) if w == "The closed-loop system is unstable.")));
@@ -597,7 +600,7 @@ fn frequency_functions_refuse_wrong_input() {
         ("bandwidth(G,3);", "negative"),
         ("bandwidth(tf(ones(2)));", "one input"),
         ("margin(tf(ones(2)));", "one input"),
-        ("margin(1,2);", "needs"),
+        ("margin('a');", "needs"),
         ("margin([1 2],[1 2],1);", "same number"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
