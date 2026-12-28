@@ -454,6 +454,22 @@ pub(crate) fn sind_cosd(x: f64) -> (f64, f64) {
     }
 }
 
+/// `x` to `n` significant decimal digits, with halves away from zero.
+fn round_significant(x: f64, n: i32) -> f64 {
+    // A double has no more than 17 digits.
+    if x == 0.0 || !x.is_finite() || n > 17 {
+        return x;
+    }
+    // The number of decimals, which is negative for digits to the left of the point.
+    let d = n - 1 - x.abs().log10().floor() as i32;
+    if d.abs() > 300 {
+        // The power of ten could overflow.
+        return format!("{x:.*e}", n as usize - 1).parse().unwrap_or(x);
+    }
+    let f = 10f64.powi(d.abs());
+    if d >= 0 { (x * f).round() / f } else { (x / f).round() * f }
+}
+
 /// Elementwise math with MATLAB's complex extensions of the real domain.
 pub(crate) fn unary_math(name: &str, m: &Matrix) -> Option<R<Matrix>> {
     let real: Option<fn(f64) -> f64> = match name {
@@ -2795,8 +2811,23 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 Some(d) => d.scalar()?,
                 None => 0.0,
             };
+            let significant = match a.get(2) {
+                None => false,
+                Some(t) => match t.text()?.to_lowercase().as_str() {
+                    "significant" => true,
+                    "decimals" => false,
+                    other => return rt(format!("The option '{other}' of round is not supported yet.")),
+                },
+            };
+            if significant && (digits < 1.0 || digits.fract() != 0.0) {
+                return rt("The number of significant digits must be a positive integer.");
+            }
             let f = 10f64.powf(digits);
-            mat(m.map(|x| (x * f).round() / f))
+            let rounded = |x: f64| if significant { round_significant(x, digits as i32) } else { (x * f).round() / f };
+            let mut out = m.map(rounded);
+            // The real and the imaginary parts are rounded on their own.
+            out.im = m.im.as_ref().map(|im| im.iter().map(|&x| rounded(x)).collect());
+            mat(if m.kind.is_int() || m.kind == Kind::Single { out.cast_to(m.kind) } else { out })
         }
         "nthroot" => {
             let x = m_arg(a, 0, name)?;
