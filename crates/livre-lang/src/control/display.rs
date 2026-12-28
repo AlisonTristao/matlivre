@@ -173,46 +173,72 @@ fn named_matrix(m: &Matrix, names: &[String], heads: &[String], out: &mut Vec<St
     }
 }
 
+/// The longest line of a broken polynomial, and the longest one after the first, which has its own
+/// margin.
+const FIRST_LINE: usize = 68;
+const NEXT_LINE: usize = 59;
+const NEXT_MARGIN: usize = 8;
+
 /// Numerator, bar and denominator, centered, and the position of the bar; only the numerator when
 /// the denominator is 1. Both are given in parts, terms or factors, which stay whole when a side
 /// has to be broken over lines of `width` columns.
 fn fraction(n: &[String], d: &[String], width: usize) -> (Vec<String>, usize) {
     let (n, d) = (broken(n, width), broken(d, width));
     let longest = n.iter().chain(&d).map(|l| l.len()).max().unwrap_or(0);
-    let width = if n.len() > 1 || d.len() > 1 { longest.max(width) } else { longest };
-    let mut lines = side(&n, width);
+    let is_broken = n.len() > 1 || d.len() > 1;
+    let width = if is_broken { longest.max(width) } else { longest };
+    let mut lines = side(&n, width, is_broken);
     if d == ["1"] {
         let middle = lines.len() / 2;
         return (lines, middle);
     }
     let bar = lines.len();
     lines.push("-".repeat(width));
-    lines.extend(side(&d, width));
+    lines.extend(side(&d, width, is_broken));
     (lines, bar)
 }
 
 /// The parts in one line, or in several when they do not fit in one.
 fn broken(parts: &[String], width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for part in parts {
-        match lines.last_mut() {
-            Some(line) if line.len() + part.len() + 4 < width => *line += &format!(" {part}"),
-            _ => lines.push(part.clone()),
+    let mut from = 0;
+    while from < parts.len() {
+        let rest = parts[from..].join(" ");
+        let (whole, longest) = if from == 0 { (width, FIRST_LINE.min(width.saturating_sub(2))) } else { (width.saturating_sub(NEXT_MARGIN), NEXT_LINE.min(width.saturating_sub(NEXT_MARGIN))) };
+        if rest.len() <= whole {
+            lines.push(rest);
+            break;
         }
+        // At least one part goes in each line.
+        let mut line = parts[from].clone();
+        from += 1;
+        while from < parts.len() && line.len() + 1 + parts[from].len() <= longest {
+            line += &format!(" {}", parts[from]);
+            from += 1;
+        }
+        lines.push(line);
     }
     lines
 }
 
-/// One line in the middle, or several with blank lines around them: the first one on the left and
-/// the others on the right.
-fn side(lines: &[String], width: usize) -> Vec<String> {
-    if let [line] = lines {
-        return vec![format!("{}{line}", " ".repeat((width - line.len()) / 2))];
+/// One line in the middle, or several with blank lines around them: the first one on the left, the
+/// last one on the right and the others after a margin. One line next to several on the other side
+/// has blank lines around it too.
+fn side(lines: &[String], width: usize, is_broken: bool) -> Vec<String> {
+    let shown: Vec<String> = match lines {
+        [line] => vec![format!("{}{line}", " ".repeat((width - line.len()) / 2))],
+        [first, middle @ .., last] => {
+            let middle = middle.iter().map(|line| format!("{:width$}", " ".repeat(NEXT_MARGIN) + line));
+            std::iter::once(format!("{first:width$}")).chain(middle).chain([format!("{last:>width$}")]).collect()
+        }
+        [] => Vec::new(),
+    };
+    if !is_broken {
+        return shown;
     }
-    let mut out = vec![String::new()];
-    for (i, line) in lines.iter().enumerate() {
-        out.extend([if i == 0 { line.clone() } else { format!("{line:>width$}") }, String::new()]);
-    }
+    let blank = " ".repeat(shown.first().map_or(0, |line| line.len()));
+    let mut out = vec![blank.clone()];
+    out.extend(shown.into_iter().flat_map(|line| [line, blank.clone()]));
     out
 }
 

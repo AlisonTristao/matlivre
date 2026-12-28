@@ -2064,3 +2064,32 @@ fn display_of_long_names_and_groups() {
         ]
     );
 }
+
+#[test]
+fn display_of_broken_polynomials() {
+    let lines = |src: &str| shown(&format!("G = {src}"))[0].lines().skip(2).map(String::from).collect::<Vec<_>>();
+    // 72 characters fit in a line and 73 do not.
+    assert_eq!(lines("tf(1,[11 22 33 44 55 66 77 88 99])")[2].len(), 74);
+    let blank = " ".repeat(74);
+    let one = " ".repeat(38);
+    assert_eq!(
+        lines("tf(1,[11 22 33 44 55 66 777 888 999])")[..9],
+        [
+            &one[..],
+            &format!("{:>38}", 1),
+            &one,
+            &format!("  {}", "-".repeat(72)),
+            &blank,
+            &format!("{:74}", "  11 s^8 + 22 s^7 + 33 s^6 + 44 s^5 + 55 s^4 + 66 s^3 + 777 s^2"),
+            &blank,
+            &format!("{:>74}", "+ 888 s + 999"),
+            &blank,
+        ]
+    );
+    // The lines in the middle have a margin.
+    let middle = lines("tf(1:25,[1 1])");
+    assert_eq!(middle[3].trim_end(), "          + 9 s^16 + 10 s^15 + 11 s^14 + 12 s^13 + 13 s^12 + 14 s^11");
+    assert_eq!(middle[7], format!("{:>74}", "+ 21 s^4 + 22 s^3 + 23 s^2 + 24 s + 25"));
+    // Next to the number of an output there is less room.
+    assert!(lines("zpk({-(1:12);1},{-(13:26);2},[1;2])").iter().any(|l| l.trim_end() == "       (s+1) (s+2) (s+3) (s+4) (s+5) (s+6) (s+7) (s+8) (s+9) (s+10)"));
+}
