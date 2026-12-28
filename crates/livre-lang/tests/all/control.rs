@@ -1371,6 +1371,11 @@ fn channels_of_ss_can_be_assigned() {
 }
 
 #[test]
+fn all_the_inputs_or_outputs_can_be_removed() {
+    holds("for G = {tf({1 2;3 4},[1 5]), zpk({1 2;3 4},{5 6;7 8},ones(2)), ss([1 2;3 4],[5 6;7 8],eye(2),0)}\n  P = G{1}; P(:,1:2) = [];\n  assert(isequal(size(P),[2 0]) && isa(P,class(G{1})))\n  P = G{1}; P([2 1],:) = [];\n  assert(isequal(size(P),[0 2]))\n  P = G{1}(1,1); P(:,1) = [];\n  assert(isequal(size(P),[1 0]))\nend\n");
+}
+
+#[test]
 fn channels_of_ss_can_be_removed() {
     holds("G = ss([1 2;3 4],[5 6;7 8],[1 0;0 1],[9 10;11 12]);\nP = G; P(:,1) = [];\nassert(isequal(P.A,G.A) && isequal(P.B,[6;8]) && isequal(P.C,G.C) && isequal(P.D,[10;12]))\nP = G; P(2,:) = [];\nassert(isequal(P.B,G.B) && isequal(P.C,[1 0]) && isequal(P.D,[9 10]) && isequal(size(G),[2 2]))\n");
     holds("K = ss([1 2;3 4]);\nK(1,:) = [];\nassert(isequal(K.D,[3 4]) && order(K) == 0)\n");

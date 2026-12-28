@@ -138,6 +138,18 @@ fn removed(o: &Object, from: &[IndexArg; 2]) -> R<Value> {
     if matches!((outputs, inputs), (IndexArg::All, IndexArg::All)) {
         return index(o, &[no_channel(), IndexArg::All]);
     }
+    // All the inputs, or all the outputs: the others stay.
+    let is_all = |k: &IndexArg, n: usize| {
+        let at = k.positions(n);
+        n > 0 && (0..n).all(|p| at.contains(&p))
+    };
+    let size = size(o);
+    if matches!(outputs, IndexArg::All) && is_all(inputs, size[1]) {
+        return index(o, &[IndexArg::All, no_channel()]);
+    }
+    if matches!(inputs, IndexArg::All) && is_all(outputs, size[0]) {
+        return index(o, &[no_channel(), IndexArg::All]);
+    }
     // The table that does not depend on what is removed has a colon in both places.
     let is_whole = |idx: &[IndexArg]| idx.iter().all(|k| matches!(k, IndexArg::All));
     each_table(o, from, |v, idx| if is_whole(idx) { Ok(v.clone()) } else { indexing::assign(Some(v.clone()), idx, Value::empty()) })
