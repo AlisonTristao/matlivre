@@ -213,8 +213,9 @@ fn operands<T>(items: &[Value], operand: fn(&Value) -> R<T>) -> R<Vec<T>> {
     items.iter().map(operand).collect()
 }
 
-/// The size of the models together.
+/// The size of the models together. Like `[]`, a model without inputs and outputs fits anywhere.
 fn joined_size(sizes: &[(usize, usize)], layout: Layout) -> R<(usize, usize)> {
+    let sizes: Vec<_> = sizes.iter().copied().filter(|s| *s != (0, 0)).collect();
     let (ny, nu) = sizes.first().copied().unwrap_or((0, 0));
     if layout == Layout::Column && sizes.iter().any(|s| s.1 != nu) {
         return rt("Models one above the other must have the same number of inputs.");

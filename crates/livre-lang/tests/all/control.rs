@@ -1171,6 +1171,8 @@ fn concatenation_of_different_classes() {
     holds("t = tf(1,[1 1]); z = zpk([],-2,1); s = ss(-3,1,1,0);\nassert(isa([t z],'zpk') && isa([z;t],'zpk') && isa([t s],'ss') && isa([s;z],'ss') && isa([t z s],'ss') && isa([t 1],'tf'))\nP = [t z s 7];\nassert(order(P) == 3 && norm(dcgain(P)-[1 1/2 1/3 7]) < 1e-15)\n");
     // The sample time and the variable are those of the dynamic models.
     holds("D = tf(1,[1 0.5],0.1);\na = [3 D]; b = [D; tf(1,[1 2],-1)]; c = [1 2 zpk(D)]; d = [ss(1) ss(D)];\nassert(a.Ts == 0.1 && b.Ts == 0.1 && c.Ts == 0.1 && d.Ts == 0.1 && strcmp(a.Variable,'z'))\ne = [D tf(1,[1 2],0.1,'Variable','z^-1')];\nassert(strcmp(e.Variable,'z^-1'))\n");
+    // Like `[]`, a model without inputs and outputs fits anywhere, and its class counts (MATLAB R2026b).
+    holds("G = tf({1 2;3 4},[1 1]);\nfor e = {tf, zpk, ss}\n  for P = {[e{1} G], [G e{1}], [e{1}; G], [G; e{1}]}\n    assert(strcmp(class(P{1}),class(e{1})) && isequal(size(P{1}),[2 2]) && norm(dcgain(P{1})-[1 2;3 4]) < 1e-14)\n  end\nend\nassert(isequal(size([tf tf]),[0 0]))\n");
     // Cell arrays still take models as elements.
     holds("t = tf(1,[1 1]);\nc = {t, 2; 3, t};\nassert(iscell(c) && isa(c{2,2},'tf') && isequal(size([c; {t t}]),[3 2]))\n");
 }
