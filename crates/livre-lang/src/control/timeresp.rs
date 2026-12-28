@@ -584,7 +584,7 @@ struct Limits {
     rise: (f64, f64),
 }
 
-/// `stepinfo(G)`, `stepinfo(y,t)`, `stepinfo(y,t,yfinal)` and `stepinfo(y,t,yfinal,yinit)`.
+/// `stepinfo(G)`, `stepinfo(y)`, `stepinfo(y,t)`, `stepinfo(y,t,yfinal)` and `stepinfo(y,t,yfinal,yinit)`.
 fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
     let at = a.iter().position(|v| v.is_text()).unwrap_or(a.len());
     let (data, options) = a.split_at(at);
@@ -601,20 +601,26 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
             if is_stable(&p, ts) {
                 // Far enough for the smallest error that is asked about.
                 let last = horizon(&p, ts, limits.settling.clamp(1e-10, 0.02) / 100.0, 1.0).unwrap_or(1.0);
-                // Finer than a plot, because the peak is read off the samples.
-                let dt = resolution(&e, &p, Input::Step)? / if ts == 0.0 { 8.0 } else { 1.0 };
+                // The peak and the crossings are read off the same samples as in MATLAB.
+                let dt = resolution(&e, &p, Input::Step)?;
                 let r = respond(it, Input::Step, m, dt, &regular(last, dt, ts), false)?;
                 for (y, last) in r.y.iter().zip(e.dc_gains()?) {
                     table.push(characteristics(&r.t, y, 0.0, last.re, &limits, ts == 0.0));
                 }
             } else {
+                let text = "Simulation did not reach steady state. Please specify YFINAL if this system is stable and eventually settles.";
+                it.emit_warning(text.to_string(), "Control:analysis:stepinfo2".to_string());
                 let (nan, inf) = (f64::NAN, f64::INFINITY);
                 table = vec![[nan, nan, nan, nan, nan, nan, nan, inf, inf]; ny * nu];
             }
         }
-        [Value::Num(y), t, levels @ ..] if levels.len() <= 2 => {
-            let t = times(t)?;
+        [Value::Num(y), rest @ ..] if rest.len() <= 3 => {
             let y = if y.is_vector() { Matrix::col(y.data.clone()) } else { y.clone() };
+            // Without times, the samples are numbered.
+            let (t, levels) = match rest {
+                [] => ((1..=y.rows()).map(|k| k as f64).collect(), rest),
+                [t, levels @ ..] => (times(t)?, levels),
+            };
             if t.is_empty() || y.is_complex() || y.rows() != t.len() {
                 return rt("The response must be real, with one row per time.");
             }

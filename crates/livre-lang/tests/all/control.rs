@@ -440,18 +440,27 @@ fn lsim_against_formulas() {
 
 #[test]
 fn stepinfo_reference_examples() {
-    // MATLAB reads the peak and the crossings off its own time samples, so the values of the page
-    // are within 1 % of the exact ones, not equal to them.
-    let close = "function close(a,b)\n  assert(abs(a-b) <= 1e-2*abs(b))\nend\n";
+    // The peak and the crossings are read off the same time samples as in MATLAB, so the values of
+    // the page are equal to the last digit shown.
+    let close = "function close(a,b)\n  assert(abs(a-b) <= 5.1e-5)\nend\n";
     holds(&format!("sys = tf([1 5 5],[1 1.65 5 6.5 2]);\nS = stepinfo(sys);\nclose(S.RiseTime,3.8456)\nclose(S.TransientTime,27.9762)\nclose(S.SettlingTime,27.9762)\nclose(S.SettlingMin,2.0689)\nclose(S.SettlingMax,2.6873)\nclose(S.Overshoot,7.4915)\nclose(S.Undershoot,0)\nclose(S.Peak,2.6873)\nclose(S.PeakTime,8.0530)\nS = stepinfo(sys,'SettlingTimeThreshold',0.005,'RiseTimeThreshold',[0.05 0.95]);\nclose(S.SettlingTime,46.1325)\nclose(S.RiseTime,4.1690)\n{close}"));
     // Entry (2,1) of the discrete-time example, worked out from its state-space matrices.
     holds(&format!("S = stepinfo(tf([0.06 -0.3272 0.1496],[1 -1.36 0.578],0.2));\nclose(S.RiseTime,0.4)\nclose(S.TransientTime,2.8)\nclose(S.SettlingTime,3)\nclose(S.SettlingMin,-0.6724)\nclose(S.SettlingMax,-0.5188)\nclose(S.Overshoot,24.6476)\nclose(S.Undershoot,11.1224)\nclose(S.Peak,0.6724)\nclose(S.PeakTime,1)\n{close}"));
 }
 
 #[test]
+fn stepinfo_recorded_values() {
+    // The displays recorded from MATLAB R2026b.
+    holds("G = tf([1 5],[1 2 10]);\nf = @(S) round([S.RiseTime S.SettlingTime S.SettlingMin S.SettlingMax S.Overshoot S.Peak S.PeakTime],4);\nassert(max(abs(f(stepinfo(G))-[0.3235 3.3644 0.4237 0.7174 43.4844 0.7174 0.8289])) < 1e-9)\nassert(max(abs(f(stepinfo(G,'SettlingTimeThreshold',0.05,'RiseTimeLimits',[0.05 0.95]))-[0.3699 3.0467 0.4237 0.7174 43.4844 0.7174 0.8289])) < 1e-9)\n");
+    holds("lastwarn('');\nstepinfo(tf(1,[1 -1]));\n[text,id] = lastwarn;\nassert(strcmp(id,'Control:analysis:stepinfo2') && startsWith(text,'Simulation did not reach steady state. '))\nassert(isequal(size(stepinfo(1)),[1 1]) && isequaln(stepinfo([0 0.5 1 1.2 1]),stepinfo([0 0.5 1 1.2 1],1:5)))\n");
+}
+
+#[test]
 fn stepinfo_against_formulas() {
     // First order, and second order with damping 0.5 and frequency 1.
-    holds("S = stepinfo(tf(1,[2 1]));\nassert(abs(S.RiseTime-2*log(9)) < 1e-4 && abs(S.SettlingTime-2*log(50)) < 1e-4 && S.Overshoot == 0)\nS = stepinfo(tf(1,[1 1 1]));\nassert(abs(S.Overshoot-100*exp(-pi/sqrt(3))) < 1e-3 && abs(S.PeakTime-2*pi/sqrt(3)) < 2e-2 && abs(S.Peak-1-exp(-pi/sqrt(3))) < 1e-5)\n");
+    // The samples are close together here, because those that stepinfo takes itself, as MATLAB
+    // does, leave errors of up to 0.3 %.
+    holds("t = 0:1e-3:30;\nS = stepinfo(step(tf(1,[2 1]),t),t,1);\nassert(abs(S.RiseTime-2*log(9)) < 1e-4 && abs(S.SettlingTime-2*log(50)) < 1e-4 && S.Overshoot == 0)\nS = stepinfo(step(tf(1,[1 1 1]),t),t,1);\nassert(abs(S.Overshoot-100*exp(-pi/sqrt(3))) < 1e-3 && abs(S.PeakTime-2*pi/sqrt(3)) < 2e-2 && abs(S.Peak-1-exp(-pi/sqrt(3))) < 1e-5)\n");
 }
 
 #[test]
@@ -485,7 +494,7 @@ fn responses_refuse_wrong_input() {
         ("lsim(G,1:3,0:3);", "one row per time"),
         ("lsim(G,1:3,0:2,5);", "state-space"),
         ("lsim(G);", "input signal"),
-        ("stepinfo(1);", "needs"),
+        ("stepinfo({1});", "needs"),
         ("stepinfo(G,'Foo',1);", "no option"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
