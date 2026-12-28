@@ -15,6 +15,10 @@ const LINE_WIDTH: usize = 80;
 /// The characters of a name that the matrices of an `ss` show.
 const NAME_WIDTH: usize = 12;
 
+/// Whole coefficients from here on are written with an exponent: MATLAB R2026b writes 100000 but
+/// 1e06.
+const LONGEST_WHOLE: f64 = 1e6;
+
 /// The columns from the left margin to the end of a polynomial that is broken over several lines.
 const BROKEN_WIDTH: usize = 74;
 
@@ -64,12 +68,7 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
         for i in 0..ny {
             let k = i + j * ny;
             let (n, d) = match m {
-                Model::Tf(m) => {
-                    // The denominator is written without a leading minus sign.
-                    let lead = leading(&m.den[k]);
-                    let minus = lead.im == 0.0 && lead.re < 0.0;
-                    (terms(&m.num[k], minus, m.variable), terms(&m.den[k], minus, m.variable))
-                }
+                Model::Tf(m) => polynomials(&m.num[k], &m.den[k], m.variable),
                 Model::Zpk(m) => factored(m, k, &format),
                 Model::Ss(_) => unreachable!("written above"),
             };
@@ -242,14 +241,34 @@ fn side(lines: &[String], width: usize, is_broken: bool) -> Vec<String> {
     out
 }
 
-/// The terms of a polynomial, of its opposite with `minus`, with four significant digits per
-/// coefficient: `2 s^2`, `+ 3 s`, `- 4`.
+/// The terms of the numerator and of the denominator of a channel. A gain is one number, and so is
+/// a channel that is zero.
+fn polynomials(n: &[C], d: &[C], variable: Variable) -> (Vec<String>, Vec<String>) {
+    if let ([n], [d]) = (n, d) {
+        let ratio = if *d == ONE { *n } else { n.div(*d) };
+        return (terms(&[ratio], false, variable), vec!["1".into()]);
+    }
+    if n.iter().all(is_zero) {
+        return (vec!["0".into()], vec!["1".into()]);
+    }
+    // The denominator is written without a leading minus sign.
+    let lead = leading(d);
+    let minus = lead.im == 0.0 && lead.re < 0.0;
+    (terms(n, minus, variable), terms(d, minus, variable))
+}
+
+/// The terms of a polynomial, of its opposite with `minus`: `2 s^2`, `+ 3 s`, `- 4`. Whole
+/// coefficients have all their digits and the others the four significant ones.
 fn terms(p: &[C], minus: bool, variable: Variable) -> Vec<String> {
     let mut out = Vec::with_capacity(p.len());
     for (k, c) in p.iter().enumerate().filter(|(_, c)| !is_zero(c)) {
         let power = if variable.is_inverse() { -(k as i64) } else { (p.len() - 1 - k) as i64 };
         let base = power_text(variable, power);
-        let (negative, size) = coefficient(if minus { ZERO.sub(*c) } else { *c }, 4);
+        let c = if minus { C::new(-c.re, -c.im) } else { *c };
+        let (negative, size) = match c {
+            C { re, im } if im == 0.0 && re.fract() == 0.0 && re.abs() < LONGEST_WHOLE => (re < 0.0, format!("{}", re.abs())),
+            c => coefficient(c, 4),
+        };
         let sign = match (out.is_empty(), negative) {
             (true, true) => "-",
             (true, false) => "",
@@ -258,7 +277,7 @@ fn terms(p: &[C], minus: bool, variable: Variable) -> Vec<String> {
         };
         out.push(if base.is_empty() {
             format!("{sign}{size}")
-        } else if c.im == 0.0 && c.re.abs() == 1.0 {
+        } else if size == "1" {
             format!("{sign}{base}")
         } else {
             format!("{sign}{size} {base}")
@@ -278,6 +297,9 @@ fn power_text(variable: Variable, power: i64) -> String {
 
 /// A number in a polynomial: `12`, `0.001235`, `1.235e04`.
 fn number(v: f64, digits: usize) -> String {
+    if v == 0.0 && v.is_sign_negative() {
+        return "-0".into();
+    }
     fmt_g(v, digits).replace("e+", "e")
 }
 

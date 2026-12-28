@@ -2093,3 +2093,13 @@ fn display_of_broken_polynomials() {
     // Next to the number of an output there is less room.
     assert!(lines("zpk({-(1:12);1},{-(13:26);2},[1;2])").iter().any(|l| l.trim_end() == "       (s+1) (s+2) (s+3) (s+4) (s+5) (s+6) (s+7) (s+8) (s+9) (s+10)"));
 }
+
+#[test]
+fn display_of_whole_and_complex_coefficients() {
+    assert_eq!(body("tf([1e5 12345 1234.5],[1 1e10])")[..3], ["  100000 s^2 + 12345 s + 1234", "  ---------------------------", "           s + 1e10"]);
+    assert_eq!(body("tf(-5,-2)")[0], "  2.5");
+    assert_eq!(body("tf(0,[1 2])"), ["  0", "", "Continuous-time transfer function."]);
+    // Rounding is not shown as a coefficient of 1.
+    assert_eq!(body("tf([1+1e-13 -1-1e-13],[1 3])")[0], "  s - 1");
+    assert_eq!(body("tf([-1i 1],[1 2])")[0], "  (-0-1i) s + 1");
+}
