@@ -17,6 +17,8 @@ pub mod margins;
 pub mod model;
 pub mod plots;
 pub mod realization;
+pub mod ss_interconnect;
+pub mod ss_responses;
 pub mod statespace;
 pub mod timeresp;
 pub mod zpk_interconnect;

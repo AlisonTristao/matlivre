@@ -95,7 +95,7 @@ pub(crate) fn poles(m: &Tf) -> R<Vec<C>> {
 }
 
 /// The poles of a model of any class. Those of a zpk are at hand.
-fn all_poles(m: &Model) -> R<Vec<C>> {
+pub(crate) fn all_poles(m: &Model) -> R<Vec<C>> {
     match m {
         Model::Tf(m) => poles(m),
         Model::Zpk(m) => Ok(zpk_poles(m)),

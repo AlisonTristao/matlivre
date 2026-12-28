@@ -3,8 +3,11 @@
 use super::analysis::is_stable;
 use super::class::is_model;
 use super::freqresp::{crossing, loci, nyquist_frequency, sweep, Channel, Sweep};
-use super::model::Tf;
+use super::convert::to_tf;
+use super::model::{Model, Ss, Tf};
 use super::plots;
+use super::ss_interconnect::feedback;
+use super::statespace;
 use super::timeresp::Entry;
 use crate::builtins::Ret;
 use crate::builtins_funfun::warn;
@@ -35,7 +38,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
     let found = match a {
         [Value::Object(o), rest @ ..] if is_model(o) => {
             let entry = Entry::new(o)?;
-            if !entry.model.is_siso() {
+            if entry.model.size() != (1, 1) {
                 return rt("margin needs a model with one input and one output.");
             }
             let sweep = match rest {
@@ -49,7 +52,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             }
             if nargout == 0 {
                 let entries = [entry];
-                let loci = loci(&entries, &sweep)?;
+                let loci = loci(&entries, &sweep, true)?;
                 plots::bode(it, &entries, &loci, Some(&found))?;
                 return Ok(Some(Vec::new()));
             }
@@ -61,12 +64,23 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             }
             of_data(&mag.data, &phase.data, &w.data)
         }
-        _ => return rt("margin needs a tf or zpk model, or the magnitude, the phase and the frequencies of a response."),
+        _ => return rt("margin needs a tf, zpk or ss model, or the magnitude, the phase and the frequencies of a response."),
     };
     Ok(Some([found.gm, found.pm, found.wcg, found.wcp].map(Value::num).to_vec()))
 }
 
-fn closed_loop_is_stable(m: &Tf) -> R<bool> {
+fn closed_loop_is_stable(m: &Model) -> R<bool> {
+    let m: &Tf = match m {
+        Model::Tf(m) => m,
+        Model::Zpk(m) => &to_tf(m)?,
+        Model::Ss(m) => {
+            let unit = Ss { a: Matrix::zeros(0, 0), b: Matrix::zeros(0, 1), c: Matrix::zeros(1, 0), d: Matrix::scalar(1.0), ts: m.ts };
+            match feedback(m, &unit, -1.0)? {
+                Some(closed) => return Ok(is_stable(&statespace::poles(&closed)?, m.ts)),
+                None => &to_tf(&statespace::to_zpk(m)?)?,
+            }
+        }
+    };
     let characteristic: Vec<C> = m.num[0].iter().zip(&m.den[0]).map(|(n, d)| n.add(*d)).collect();
     Ok(is_stable(&roots_matlab(&characteristic)?, m.ts))
 }
@@ -88,14 +102,14 @@ fn phase_margin(phase: f64) -> f64 {
 }
 
 fn of_model(e: &Entry) -> R<Margins> {
-    let c = Channel::new(e, 0)?;
+    let c = Channel::all(e)?.swap_remove(0);
     let w = c.wide_grid(1.0);
-    let h: Vec<C> = w.iter().map(|&w| c.at(w)).collect();
+    let h = w.iter().map(|&w| c.at(w)).collect::<R<Vec<C>>>()?;
     let (mut gains, mut phases) = (Vec::new(), Vec::new());
     // The ends of the range: w = 0, and the Nyquist frequency or infinity.
-    let end = nyquist_frequency(e.model.ts);
-    let last = if end.is_finite() { c.at(end) } else { c.value(C::new(f64::INFINITY, 0.0)) };
-    for (h, w) in [(c.at(0.0), 0.0), (last, end)] {
+    let end = nyquist_frequency(e.model.ts());
+    let last = if end.is_finite() { c.at(end)? } else { c.value(C::new(f64::INFINITY, 0.0))? };
+    for (h, w) in [(c.at(0.0)?, 0.0), (last, end)] {
         if h.im == 0.0 && h.re < 0.0 && h.re.is_finite() {
             gains.push((-1.0 / h.re, w));
         }
@@ -107,8 +121,8 @@ fn of_model(e: &Entry) -> R<Margins> {
     let sided: Vec<usize> = (0..w.len()).filter(|&k| h[k].im != 0.0 && w[k] < end).collect();
     for p in sided.windows(2) {
         if (h[p[0]].im > 0.0) != (h[p[1]].im > 0.0) {
-            let at = crossing(|w| c.at(w).im, w[p[0]], w[p[1]]);
-            let v = c.at(at);
+            let at = crossing(|w| Ok(c.at(w)?.im), w[p[0]], w[p[1]])?;
+            let v = c.at(at)?;
             // The sign also changes through a pole or a zero on the axis; those are no crossings.
             let around = h[p[0]].abs().max(h[p[1]].abs());
             if v.re < 0.0 && v.im.abs() <= 1e-6 * v.re.abs() && v.abs() <= 1e3 * around {
@@ -119,8 +133,8 @@ fn of_model(e: &Entry) -> R<Margins> {
     let above = |h: C| h.abs() > 1.0;
     for k in 1..w.len() {
         if above(h[k - 1]) != above(h[k]) {
-            let at = crossing(|w| c.at(w).abs() - 1.0, w[k - 1], w[k]);
-            phases.push((phase_margin(c.at(at).arg().to_degrees()), at));
+            let at = crossing(|w| Ok(c.at(w)?.abs() - 1.0), w[k - 1], w[k])?;
+            phases.push((phase_margin(c.at(at)?.arg().to_degrees()), at));
         }
     }
     Ok(closest(gains, phases))

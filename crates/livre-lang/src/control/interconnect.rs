@@ -2,8 +2,8 @@
 //! connections `series`, `parallel` and `feedback`.
 //!
 //! The numerator and denominator of a channel have the same length (see `model::Tf`), so the same
-//! products serve powers of s, z and z^-1. With a zpk among the models, `zpk_interconnect` does
-//! the work.
+//! products serve powers of s, z and z^-1. With an ss among the models, `ss_interconnect` does the
+//! work, and otherwise with a zpk, `zpk_interconnect`.
 
 use super::class::{from_object, is_ss, is_tf, is_zpk, to_value};
 use super::construct::gain;
@@ -39,7 +39,7 @@ pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
         return rt("Too many input arguments.");
     }
     if a.iter().any(|v| matches!(v, Value::Object(o) if is_ss(o))) {
-        return rt("Arithmetic and connections with ss models are not supported yet.");
+        return super::ss_interconnect::method(which, a);
     }
     if a.iter().any(|v| matches!(v, Value::Object(o) if is_zpk(o))) {
         return super::zpk_interconnect::method(which, a);

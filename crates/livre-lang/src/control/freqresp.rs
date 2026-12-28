@@ -1,12 +1,15 @@
 //! Frequency responses: `bode`, `nyquist` and `bandwidth`.
 //!
 //! A response is the ratio of the two polynomials, or of the factors of a zpk, on the imaginary
-//! axis or the unit circle. For a tf the
-//! zeros and poles only choose the frequencies and which turn of 360 degrees the phase is in.
+//! axis or the unit circle; `ss_responses` gives that of an ss from its matrices. For a tf and an
+//! ss the zeros and poles only choose the frequencies and which turn of 360 degrees the phase is
+//! in.
 
 use super::analysis::{continuous, factored_at, ratio_at};
-use super::model::{is_zero, leading, period, ONE};
+use super::model::{is_zero, leading, period, Model, ONE};
 use super::plots;
+use super::ss_responses::Sampler;
+use super::statespace;
 use super::timeresp::{systems, Entry};
 use crate::cplx::C;
 use crate::error::{rt, LangError};
@@ -14,6 +17,7 @@ use crate::interp::Interpreter;
 use crate::signal::poly::{real_col, roots_matlab};
 use crate::value::*;
 use std::f64::consts::PI;
+use std::rc::Rc;
 
 /// The methods implemented here.
 pub(crate) const METHODS: &[&str] = &["bode", "nyquist", "bandwidth"];
@@ -35,12 +39,12 @@ pub(crate) struct Locus<'a> {
     pub channels: Vec<Channel<'a>>,
     pub w: Vec<f64>,
     pub h: Vec<Vec<C>>,
-    /// In degrees, without jumps of 360.
+    /// In degrees, without jumps of 360; empty when it was not asked for.
     pub phase: Vec<Vec<f64>>,
 }
 
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
-    let (entries, rest) = systems(a)?;
+    let (entries, rest) = systems(a, true)?;
     if which == "bandwidth" {
         return match (entries.as_slice(), rest) {
             ([e], []) => Ok(vec![Value::num(bandwidth(e, -3.0)?)]),
@@ -56,7 +60,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         [w] => sweep(w)?,
         _ => return rt("Only one frequency argument can follow the models."),
     };
-    let loci = loci(&entries, &sweep)?;
+    let loci = loci(&entries, &sweep, which == "bode" && nargout != 1)?;
     if nargout == 0 {
         match which {
             "bode" => plots::bode(it, &entries, &loci, None)?,
@@ -64,12 +68,13 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         }
         return Ok(Vec::new());
     }
-    let (m, l) = (&entries[0].model, &loci[0]);
+    let ((ny, nu), l) = (entries[0].model.size(), &loci[0]);
     let pages = |f: &dyn Fn(usize, usize) -> f64| {
         let data = (0..l.w.len()).flat_map(|p| (0..l.h.len()).map(move |k| (k, p))).map(|(k, p)| f(k, p)).collect();
-        Value::Num(Matrix::from_dims(vec![m.ny, m.nu, l.w.len()], data))
+        Value::Num(Matrix::from_dims(vec![ny, nu, l.w.len()], data))
     };
     let (first, second) = match which {
+        "bode" if nargout == 1 => return Ok(vec![pages(&|k, p| l.h[k][p].abs())]),
         "bode" => (pages(&|k, p| l.h[k][p].abs()), pages(&|k, p| l.phase[k][p])),
         _ => (pages(&|k, p| l.h[k][p].re), pages(&|k, p| l.h[k][p].im)),
     };
@@ -92,67 +97,101 @@ pub(crate) fn sweep(v: &Value) -> R<Sweep> {
     }
 }
 
-/// The responses of the models, over the same range of frequencies when it is automatic.
-pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep) -> R<Vec<Locus<'a>>> {
+/// The responses of the models, over the same range of frequencies when it is automatic. `phase`
+/// asks for their phase, which takes about as long as the values.
+pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool) -> R<Vec<Locus<'a>>> {
     let mut channels = Vec::new();
     for e in entries {
-        channels.push((0..e.model.num.len()).map(|k| Channel::new(e, k)).collect::<R<Vec<_>>>()?);
+        channels.push(Channel::all(e)?);
     }
     let range = match sweep {
         Sweep::Range(low, high) => Some((*low, *high)),
         Sweep::Auto => {
-            let each = channels.iter().zip(entries).map(|(c, e)| usual_range(c, e.model.ts));
+            let each = channels.iter().zip(entries).map(|(c, e)| usual_range(c, e.model.ts()));
             each.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
         }
         Sweep::Points(_) => None,
     };
     let locus = |(channels, e): (Vec<Channel<'a>>, &Entry)| {
-        let ts = e.model.ts;
+        let ts = e.model.ts();
         let w = match (sweep, range) {
             (Sweep::Points(w), _) => w.clone(),
             (_, Some(range)) => grid(&channels, ts, range),
             _ => Vec::new(),
         };
         let points: Vec<(f64, C)> = w.iter().map(|&w| (w, point(w, ts))).collect();
-        let h: Vec<Vec<C>> = channels.iter().map(|c| points.iter().map(|&(_, x)| c.value(x)).collect()).collect();
-        let phase = channels.iter().zip(&h).map(|(c, h)| points.iter().zip(h).map(|(&(w, x), &h)| c.phase(w, x, h)).collect()).collect();
-        Locus { channels, w, h, phase }
+        let h = values(&channels, &points)?;
+        let phase = channels.iter().zip(&h).filter(|_| phase).map(|(c, h)| points.iter().zip(h).map(|(&(w, x), &h)| c.phase(w, x, h)).collect()).collect();
+        Ok(Locus { channels, w, h, phase })
     };
-    Ok(channels.into_iter().zip(entries).map(locus).collect())
+    channels.into_iter().zip(entries).map(locus).collect()
+}
+
+/// The values of the channels of one model at the given points.
+fn values(channels: &[Channel], points: &[(f64, C)]) -> R<Vec<Vec<C>>> {
+    let Some(Channel { source: Source::States(s, _), .. }) = channels.first() else {
+        return channels.iter().map(|c| points.iter().map(|&(_, x)| c.value(x)).collect()).collect();
+    };
+    // Those of an ss come together.
+    let mut h = vec![Vec::with_capacity(points.len()); channels.len()];
+    for &(_, x) in points {
+        h.iter_mut().zip(s.at(x)?).for_each(|(h, v)| h.push(v));
+    }
+    Ok(h)
 }
 
 // ---- one channel ---------------------------------------------------------------------------
 
 /// One channel with its zeros and poles.
 pub(crate) struct Channel<'a> {
-    num: &'a [C],
-    den: &'a [C],
+    source: Source<'a>,
     ts: f64,
     /// The gain of the zero-pole-gain form, and its angle.
     k: C,
     gain: f64,
-    /// Whether the zeros and poles are the model itself, not computed from the polynomials.
-    factored: bool,
     zeros: Vec<C>,
     poles: Vec<C>,
 }
 
+/// What the values of a channel are computed from.
+enum Source<'a> {
+    /// The numerator and the denominator.
+    Ratio(&'a [C], &'a [C]),
+    /// The zeros, the poles and the gain, which are the model itself.
+    Factors,
+    /// All the channels of an ss, and which one this is.
+    States(Rc<Sampler<'a>>, usize),
+}
+
 impl<'a> Channel<'a> {
-    pub fn new(e: &'a Entry, k: usize) -> R<Channel<'a>> {
-        let (num, den) = (&e.model.num[k], &e.model.den[k]);
-        let (zeros, poles, gain) = match &e.factors {
-            Some(m) => (m.z[k].clone(), m.p[k].clone(), m.k[k]),
-            None => (roots_matlab(num)?, roots_matlab(den)?, leading(num).div(leading(den))),
-        };
-        Ok(Channel { num, den, ts: e.model.ts, k: gain, gain: gain.arg(), factored: e.factors.is_some(), zeros, poles })
+    /// The channels (`i + j * ny`) of a model.
+    pub fn all(e: &'a Entry) -> R<Vec<Channel<'a>>> {
+        let ts = e.model.ts();
+        let channel = |source, zeros, poles, k: C| Channel { source, ts, k, gain: k.arg(), zeros, poles };
+        match &e.model {
+            Model::Tf(m) => {
+                let each = m.num.iter().zip(&m.den);
+                each.map(|(n, d)| Ok(channel(Source::Ratio(n, d), roots_matlab(n)?, roots_matlab(d)?, leading(n).div(leading(d))))).collect()
+            }
+            Model::Zpk(m) => Ok((0..m.k.len()).map(|k| channel(Source::Factors, m.z[k].clone(), m.p[k].clone(), m.k[k])).collect()),
+            Model::Ss(m) => {
+                let (s, f) = (Rc::new(Sampler::new(m)?), statespace::to_zpk(m)?);
+                let each = f.z.into_iter().zip(f.p).zip(f.k).enumerate();
+                Ok(each.map(|(k, ((z, p), gain))| channel(Source::States(s.clone(), k), z, p, gain)).collect())
+            }
+        }
     }
 
     /// The value at a point of the complex plane, which may be infinite.
-    pub fn value(&self, x: C) -> C {
-        if self.factored { factored_at(&self.zeros, &self.poles, self.k, x) } else { ratio_at(self.num, self.den, x) }
+    pub fn value(&self, x: C) -> R<C> {
+        Ok(match &self.source {
+            Source::Ratio(num, den) => ratio_at(num, den, x),
+            Source::Factors => factored_at(&self.zeros, &self.poles, self.k, x),
+            Source::States(s, k) => s.at(x)?[*k],
+        })
     }
 
-    pub fn at(&self, w: f64) -> C {
+    pub fn at(&self, w: f64) -> R<C> {
         self.value(point(w, self.ts))
     }
 
@@ -167,14 +206,14 @@ impl<'a> Channel<'a> {
 
     /// For a response that grows without bound, its size between the slowest and the fastest zero
     /// or pole, to choose what part of the plane to show.
-    pub fn size_when_unbounded(&self) -> Option<f64> {
+    pub fn size_when_unbounded(&self) -> R<Option<f64>> {
         let on_contour = |p: &C| if self.ts == 0.0 { p.re.abs() <= 1e-8 * p.abs() } else { (p.abs() - 1.0).abs() <= 1e-8 };
         if !self.poles.iter().any(on_contour) {
-            return None;
+            return Ok(None);
         }
         let (low, high) = usual_range(std::slice::from_ref(self), self.ts);
-        let size = self.at((low * high).sqrt()).abs();
-        Some(if size.is_finite() { size } else { 0.0 })
+        let size = self.at((low * high).sqrt())?.abs();
+        Ok(Some(if size.is_finite() { size } else { 0.0 }))
     }
 
     /// A grid that also reaches where the magnitude goes through `level` far from the zeros and
@@ -194,9 +233,15 @@ impl<'a> Channel<'a> {
             }
         };
         let last = |p: &[C]| p.iter().rev().find(|c| !is_zero(c)).map_or(0.0, |c| c.abs());
+        // The logarithms do not overflow.
+        let size = |r: &[C]| r.iter().filter(|r| !is_zero(r)).map(|r| r.abs().ln()).sum::<f64>();
         let origin = |r: &[C]| r.iter().filter(|r| is_zero(r)).count() as i32;
         reach(self.k.abs(), self.poles.len() as i32 - self.zeros.len() as i32);
-        reach(last(self.num) / last(self.den), origin(&self.poles) - origin(&self.zeros));
+        let slow = match self.source {
+            Source::Ratio(num, den) => last(num) / last(den),
+            _ => self.k.abs() * (size(&self.zeros) - size(&self.poles)).exp(),
+        };
+        reach(slow, origin(&self.poles) - origin(&self.zeros));
         grid(one, self.ts, (low, high))
     }
 }
@@ -288,36 +333,36 @@ fn grid(channels: &[Channel], ts: f64, (low, high): (f64, f64)) -> Vec<f64> {
 }
 
 /// Where `f` changes sign between `a` and `b`, to the last digit.
-pub(crate) fn crossing(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
-    let rising = f(b) > 0.0;
+pub(crate) fn crossing(f: impl Fn(f64) -> R<f64>, mut a: f64, mut b: f64) -> R<f64> {
+    let rising = f(b)? > 0.0;
     loop {
         let middle = a + (b - a) / 2.0;
         if middle <= a || middle >= b {
-            return b;
+            return Ok(b);
         }
-        if (f(middle) > 0.0) == rising { b = middle } else { a = middle }
+        if (f(middle)? > 0.0) == rising { b = middle } else { a = middle }
     }
 }
 
 /// The first frequency where the gain is `drop` dB from its value at 0; infinite when it never
 /// falls so far.
 fn bandwidth(e: &Entry, drop: f64) -> R<f64> {
-    if !e.model.is_siso() {
+    if e.model.size() != (1, 1) {
         return rt("bandwidth needs a model with one input and one output.");
     }
     if !(drop < 0.0 && drop.is_finite()) {
         return rt("The gain drop must be a negative number of dB.");
     }
-    let level = e.dc_gain(0).abs() * 10f64.powf(drop / 20.0);
+    let level = e.dc_gains()?[0].abs() * 10f64.powf(drop / 20.0);
     if !level.is_finite() {
         return Ok(f64::NAN);
     }
-    let c = Channel::new(e, 0)?;
-    let excess = |w: f64| c.at(w).abs() - level;
+    let c = Channel::all(e)?.swap_remove(0);
+    let excess = |w: f64| Ok(c.at(w)?.abs() - level);
     let mut before = 0.0;
     for w in c.wide_grid(level) {
-        if excess(w) < 0.0 {
-            return Ok(crossing(excess, before, w));
+        if excess(w)? < 0.0 {
+            return crossing(excess, before, w);
         }
         before = w;
     }

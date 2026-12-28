@@ -1,0 +1,333 @@
+//! Arithmetic between state-space models and their connections: what `interconnect` does as soon
+//! as one of the models is an ss.
+//!
+//! The matrices of the result are put together from blocks, with the states of the first model
+//! before those of the second one. No poles or polynomials are computed, and no states are
+//! removed: `G-G` has twice the states of G.
+
+use super::class::{is_model, model_from, ss_value};
+use super::construct::from_matrices;
+use super::convert::ss_of;
+use super::interconnect::{connected, domain, feedback_sign, shared_channels};
+use super::model::{Ss, Variable, ZERO};
+use super::statespace::{at, built, is_finite};
+use crate::error::{rt, LangError};
+use crate::ops::{matmul_any, solve_any, take_warnings};
+use crate::value::*;
+use std::borrow::Cow;
+
+type R<T> = Result<T, LangError>;
+
+/// More states than this are taken for a mistake in the exponent of a power.
+const MOST_STATES: usize = 10_000;
+
+/// `which` is one of the methods of `interconnect`, which has checked the number of arguments.
+pub(crate) fn method(which: &str, a: &[Value]) -> R<Vec<Value>> {
+    let arg = |i: usize| match a.get(i) {
+        Some(v) => operand(v),
+        None => rt("Not enough input arguments."),
+    };
+    let m = match which {
+        "uplus" => arg(0)?,
+        "uminus" => negated(arg(0)?),
+        "inv" => inverse(&arg(0)?)?,
+        "transpose" => transposed(&arg(0)?),
+        "ctranspose" => adjoint(&arg(0)?)?,
+        "plus" => sum(&arg(0)?, &arg(1)?)?,
+        "minus" => sum(&arg(0)?, &negated(arg(1)?))?,
+        "mtimes" => product(&arg(0)?, &arg(1)?)?,
+        "mrdivide" => product(&arg(0)?, &inverse(&arg(1)?)?)?,
+        "mldivide" => product(&inverse(&arg(0)?)?, &arg(1)?)?,
+        "mpower" => match a.get(1) {
+            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
+            _ => return rt("The exponent of a model must be an integer."),
+        },
+        "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
+        "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
+        "feedback" => {
+            let sign = feedback_sign(&a[2.min(a.len())..])?;
+            let (g, k) = (arg(0)?, arg(1)?);
+            match feedback(&g, &k, sign)? {
+                Some(m) => m,
+                None => return rt("The feedback loop is algebraic: 1 plus the loop gain cannot be inverted at infinite frequency."),
+            }
+        }
+        _ => return rt(format!("Unrecognized method '{which}' for class 'ss'.")),
+    };
+    Ok(vec![ss_value(&without_negative_zeros(m))])
+}
+
+/// A model of any class in state space, or a numeric matrix as a static gain.
+fn operand(v: &Value) -> R<Ss> {
+    let none = Value::empty();
+    match v {
+        Value::Object(o) if is_model(o) => ss_of(model_from(o)?),
+        Value::Num(k) if k.kind != Kind::Char => from_matrices(&none, &none, &none, v, 0.0),
+        _ => rt("An ss model can only be combined with another model or a numeric matrix."),
+    }
+}
+
+// ---- blocks --------------------------------------------------------------------------------
+
+/// The matrix with these blocks, each with the position of its first entry, and zeros elsewhere.
+fn blocks(rows: usize, cols: usize, parts: &[(usize, usize, &Matrix)]) -> Matrix {
+    let place = |out: &mut [f64], r: usize, c: usize, height: usize, v: &[f64]| {
+        for (j, column) in v.chunks_exact(height.max(1)).enumerate() {
+            out[r + (c + j) * rows..][..height].copy_from_slice(column);
+        }
+    };
+    let (mut re, mut im) = (vec![0.0; rows * cols], None);
+    for (r, c, m) in parts {
+        place(&mut re, *r, *c, m.rows(), &m.data);
+        if let Some(v) = &m.im {
+            place(im.get_or_insert_with(|| vec![0.0; rows * cols]), *r, *c, m.rows(), v);
+        }
+    }
+    match im {
+        None => Matrix::new(rows, cols, re),
+        Some(im) => Matrix::complex(vec![rows, cols], re, im),
+    }
+}
+
+/// The columns from `from` up to `to`, without that one.
+fn columns(m: &Matrix, from: usize, to: usize) -> Matrix {
+    let part = |v: &[f64]| v[from * m.rows()..to * m.rows()].to_vec();
+    match &m.im {
+        None => Matrix::new(m.rows(), to - from, part(&m.data)),
+        Some(im) => Matrix::complex(vec![m.rows(), to - from], part(&m.data), part(im)),
+    }
+}
+
+fn mapped(m: &Matrix, f: impl Fn(f64) -> f64) -> Matrix {
+    let part = |v: &[f64]| v.iter().map(|x| f(*x)).collect::<Vec<_>>();
+    match &m.im {
+        None => Matrix::new(m.rows(), m.cols(), part(&m.data)),
+        Some(im) => Matrix::complex(vec![m.rows(), m.cols()], part(&m.data), part(im)),
+    }
+}
+
+fn added(a: &Matrix, b: &Matrix) -> Matrix {
+    let re = a.data.iter().zip(&b.data).map(|(x, y)| x + y).collect();
+    if !a.is_complex() && !b.is_complex() {
+        return Matrix::new(a.rows(), a.cols(), re);
+    }
+    Matrix::complex(vec![a.rows(), a.cols()], re, (0..a.numel()).map(|k| a.im_at(k) + b.im_at(k)).collect())
+}
+
+fn identity(n: usize) -> Matrix {
+    let mut m = Matrix::zeros(n, n);
+    (0..n).for_each(|i| m.data[i * (n + 1)] = 1.0);
+    m
+}
+
+/// a \ b, or `None` when `a` cannot be inverted.
+fn solved(a: &Matrix, b: &Matrix) -> R<Option<Matrix>> {
+    let x = solve_any(a, b)?;
+    Ok((take_warnings().is_empty() && is_finite(&x)).then_some(x))
+}
+
+/// Changes of sign leave zeros that would be shown as -0.
+fn without_negative_zeros(mut m: Ss) -> Ss {
+    for m in [&mut m.a, &mut m.b, &mut m.c, &mut m.d] {
+        m.data.iter_mut().chain(m.im.iter_mut().flatten()).for_each(|v| *v += 0.0);
+    }
+    m
+}
+
+// ---- operators -----------------------------------------------------------------------------
+
+fn size(m: &Ss) -> (usize, usize) {
+    (m.d.rows(), m.d.cols())
+}
+
+fn sample_time(a: &Ss, b: &Ss) -> R<f64> {
+    let setting = |m: &Ss| (Variable::default_for(m.ts), m.ts, m.order() == 0);
+    Ok(domain(setting(a), setting(b))?.1)
+}
+
+fn negated(m: Ss) -> Ss {
+    Ss { c: mapped(&m.c, |v| -v), d: mapped(&m.d, |v| -v), ..m }
+}
+
+fn sum(a: &Ss, b: &Ss) -> R<Ss> {
+    let to = if size(a) == (1, 1) { size(b) } else { size(a) };
+    // A model of one channel is added to every entry, with the same states for all of them.
+    let filled = |m: &Ss| {
+        let n = m.order();
+        Ss { a: m.a.clone(), b: built(n, to.1, |i, _| at(&m.b, i, 0)), c: built(to.0, n, |_, j| at(&m.c, 0, j)), d: built(to.0, to.1, |_, _| at(&m.d, 0, 0)), ts: m.ts }
+    };
+    let [a, b] = [a, b].map(|m| if size(m) == (1, 1) && to != (1, 1) { Cow::Owned(filled(m)) } else { Cow::Borrowed(m) });
+    if size(&a) != size(&b) {
+        return rt("The models to add must have the same numbers of outputs and inputs.");
+    }
+    let (n1, n) = (a.order(), a.order() + b.order());
+    Ok(Ss {
+        a: blocks(n, n, &[(0, 0, &a.a), (n1, n1, &b.a)]),
+        b: blocks(n, to.1, &[(0, 0, &a.b), (n1, 0, &b.b)]),
+        c: blocks(to.0, n, &[(0, 0, &a.c), (0, n1, &b.c)]),
+        d: added(&a.d, &b.d),
+        ts: sample_time(&a, &b)?,
+    })
+}
+
+/// a*b, where the outputs of `b` are the inputs of `a`.
+fn product(a: &Ss, b: &Ss) -> R<Ss> {
+    let ((ay, au), (by, bu)) = (size(a), size(b));
+    // A model of one channel multiplies every entry. It is repeated along the outputs or along the
+    // inputs of the other model, whichever are fewer.
+    if (ay, au) == (1, 1) && by != 1 {
+        return if a.order() == 0 || by <= bu { product(&repeated(a, by), b) } else { product(b, &repeated(a, bu)) };
+    }
+    if (by, bu) == (1, 1) && au != 1 {
+        return if b.order() == 0 || au <= ay { product(a, &repeated(b, au)) } else { product(&repeated(b, ay), a) };
+    }
+    if au != by {
+        return rt("The number of inputs of the first model must be the number of outputs of the second one.");
+    }
+    let (n1, n) = (a.order(), a.order() + b.order());
+    Ok(Ss {
+        a: blocks(n, n, &[(0, 0, &a.a), (0, n1, &matmul_any(&a.b, &b.c)?), (n1, n1, &b.a)]),
+        b: blocks(n, bu, &[(0, 0, &matmul_any(&a.b, &b.d)?), (n1, 0, &b.b)]),
+        c: blocks(ay, n, &[(0, 0, &a.c), (0, n1, &matmul_any(&a.d, &b.c)?)]),
+        d: matmul_any(&a.d, &b.d)?,
+        ts: sample_time(a, b)?,
+    })
+}
+
+/// The model of one channel `m` times the identity matrix of size `k`.
+fn repeated(m: &Ss, k: usize) -> Ss {
+    let diagonal = |x: &Matrix| {
+        let (rows, cols) = (x.rows(), x.cols());
+        blocks(k * rows, k * cols, &(0..k).map(|i| (i * rows, i * cols, x)).collect::<Vec<_>>())
+    };
+    Ss { a: diagonal(&m.a), b: diagonal(&m.b), c: diagonal(&m.c), d: diagonal(&m.d), ts: m.ts }
+}
+
+/// The model with u and y exchanged: u = D^-1 (y - C x).
+fn inverse(m: &Ss) -> R<Ss> {
+    let (n, (ny, nu)) = (m.order(), size(m));
+    if ny != nu {
+        return rt("Only a model with as many inputs as outputs can be inverted.");
+    }
+    let right = blocks(ny, n + ny, &[(0, 0, &mapped(&m.c, |v| -v)), (0, n, &identity(ny))]);
+    let Some(u) = solved(&m.d, &right)? else {
+        return rt("The inverse of a model whose D matrix is not invertible needs a descriptor state-space form, which is not supported yet.");
+    };
+    let bu = matmul_any(&m.b, &u)?;
+    Ok(Ss { a: added(&m.a, &columns(&bu, 0, n)), b: columns(&bu, n, n + ny), c: columns(&u, 0, n), d: columns(&u, n, n + ny), ts: m.ts })
+}
+
+/// The product of k equal models, whose blocks are the few products B D^j C.
+fn power(m: &Ss, k: f64) -> R<Ss> {
+    let (ny, nu) = size(m);
+    if ny != nu {
+        return rt("Only a model with as many inputs as outputs can be raised to a power.");
+    }
+    let inverted;
+    let m = if k < 0.0 {
+        inverted = inverse(m)?;
+        &inverted
+    } else {
+        m
+    };
+    let n = m.order();
+    if k.abs() * n.max(1) as f64 > MOST_STATES as f64 {
+        return rt("The exponent of the model is too large.");
+    }
+    let k = k.abs() as usize;
+    // The powers of D from 0 to k.
+    let mut d = vec![identity(ny)];
+    for j in 0..k {
+        d.push(matmul_any(&d[j], &m.d)?);
+    }
+    let c = d[..k].iter().map(|d| matmul_any(d, &m.c)).collect::<R<Vec<_>>>()?;
+    let b = d[..k].iter().map(|d| matmul_any(&m.b, d)).collect::<R<Vec<_>>>()?;
+    let links = c.iter().map(|c| matmul_any(&m.b, c)).collect::<R<Vec<_>>>()?;
+    let pairs = (0..k).flat_map(|i| (i..k).map(move |j| (i, j)));
+    let a: Vec<_> = pairs.map(|(i, j)| (i * n, j * n, if i == j { &m.a } else { &links[j - i - 1] })).collect();
+    Ok(Ss {
+        a: blocks(k * n, k * n, &a),
+        b: blocks(k * n, nu, &b.iter().rev().enumerate().map(|(i, b)| (i * n, 0, b)).collect::<Vec<_>>()),
+        c: blocks(ny, k * n, &c.iter().enumerate().map(|(i, c)| (0, i * n, c)).collect::<Vec<_>>()),
+        d: d.swap_remove(k),
+        ts: m.ts,
+    })
+}
+
+fn transposed(m: &Ss) -> Ss {
+    Ss { a: m.a.transpose(), b: m.c.transpose(), c: m.b.transpose(), d: m.d.transpose(), ts: m.ts }
+}
+
+/// `G'`: the transpose of G(-s) or G(1/z), with the matrices conjugated.
+fn adjoint(m: &Ss) -> R<Ss> {
+    let conjugate = |m: &Matrix| {
+        let mut t = m.transpose();
+        t.im.iter_mut().flatten().for_each(|v| *v = -*v);
+        t
+    };
+    let (n, ny) = (m.order(), m.d.rows());
+    let (a, b, c, d) = (conjugate(&m.a), conjugate(&m.c), conjugate(&m.b), conjugate(&m.d));
+    if m.ts == 0.0 {
+        return Ok(Ss { a: mapped(&a, |v| -v), b: mapped(&b, |v| -v), c, d, ts: m.ts });
+    }
+    // With F = A'^-1: B' (I/z - A')^-1 C' = -B' F C' - B' F (z I - F)^-1 F C'.
+    let Some(f) = solved(&a, &blocks(n, n + ny, &[(0, 0, &identity(n)), (0, n, &b)]))? else {
+        return rt("The conjugate transpose of a discrete-time model with a pole at zero needs a descriptor state-space form, which is not supported yet.");
+    };
+    let c = mapped(&matmul_any(&c, &f)?, |v| -v);
+    Ok(Ss { a: columns(&f, 0, n), b: columns(&f, n, n + ny), d: added(&d, &columns(&c, n, n + ny)), c: columns(&c, 0, n), ts: m.ts })
+}
+
+// ---- connections ---------------------------------------------------------------------------
+
+/// The model with these outputs and inputs, where `None` stands for a channel of zeros.
+fn picked(m: &Ss, rows: &[Option<usize>], cols: &[Option<usize>]) -> Ss {
+    let n = m.order();
+    Ss {
+        a: m.a.clone(),
+        b: built(n, cols.len(), |i, j| cols[j].map_or(ZERO, |c| at(&m.b, i, c))),
+        c: built(rows.len(), n, |i, j| rows[i].map_or(ZERO, |r| at(&m.c, r, j))),
+        d: built(rows.len(), cols.len(), |i, j| rows[i].zip(cols[j]).map_or(ZERO, |(r, c)| at(&m.d, r, c))),
+        ts: m.ts,
+    }
+}
+
+fn series(a: &Ss, b: &Ss, channels: &[Value]) -> R<Ss> {
+    let Some((o, i)) = connected(size(a), size(b), channels)? else {
+        return product(b, a);
+    };
+    let some = |v: Vec<usize>| v.into_iter().map(Some).collect::<Vec<_>>();
+    let all = |n: usize| some((0..n).collect());
+    product(&picked(b, &all(b.d.rows()), &some(i)), &picked(a, &some(o), &all(a.d.cols())))
+}
+
+fn parallel(a: &Ss, b: &Ss, channels: &[Value]) -> R<Ss> {
+    let Some([rows1, cols1, rows2, cols2]) = shared_channels(size(a), size(b), channels)? else {
+        return sum(a, b);
+    };
+    sum(&picked(a, &rows1, &cols1), &picked(b, &rows2, &cols2))
+}
+
+/// The loop y = G u1, u1 = u + s K y, where s is the sign of the feedback, or `None` when u1 does
+/// not follow from the states and u.
+pub(crate) fn feedback(g: &Ss, k: &Ss, sign: f64) -> R<Option<Ss>> {
+    let (ny, nu) = size(g);
+    if size(k) != (nu, ny) {
+        return rt("The second model of a feedback loop must have as many inputs as the first one has outputs, and as many outputs as it has inputs.");
+    }
+    let ts = sample_time(g, k)?;
+    let (n1, n) = (g.order(), g.order() + k.order());
+    let signed = |m: &Matrix| mapped(m, |v| if sign > 0.0 { v } else { -v });
+    // (I - s D2 D1) u1 = [s D2 C1, s C2, I] [x1; x2; u]
+    let loop_gain = signed(&matmul_any(&k.d, &g.d)?);
+    let left = added(&identity(nu), &mapped(&loop_gain, |v| -v));
+    let right = blocks(nu, n + nu, &[(0, 0, &signed(&matmul_any(&k.d, &g.c)?)), (0, n1, &signed(&k.c)), (0, n, &identity(nu))]);
+    let Some(u1) = solved(&left, &right)? else {
+        return Ok(None);
+    };
+    let y = added(&matmul_any(&g.d, &u1)?, &blocks(ny, n + nu, &[(0, 0, &g.c)]));
+    // The derivatives of the states, also in terms of [x1; x2; u].
+    let driven = blocks(n, n + nu, &[(0, 0, &matmul_any(&g.b, &u1)?), (n1, 0, &matmul_any(&k.b, &y)?)]);
+    let x = added(&driven, &blocks(n, n + nu, &[(0, 0, &g.a), (n1, n1, &k.a)]));
+    Ok(Some(Ss { a: columns(&x, 0, n), b: columns(&x, n, n + nu), c: columns(&y, 0, n), d: columns(&y, n, n + nu), ts }))
+}

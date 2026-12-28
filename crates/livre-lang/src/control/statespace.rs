@@ -51,7 +51,7 @@ fn transformed(m: &Ss, t: &Matrix) -> R<Ss> {
     Ok(Ss { a: built(n, n, |i, j| at(&x, j, i)), b: matmul_any(t, &m.b)?, c: built(ny, n, |i, j| at(&x, j, n + i)), d: m.d.clone(), ts: m.ts })
 }
 
-fn at(m: &Matrix, i: usize, j: usize) -> C {
+pub(super) fn at(m: &Matrix, i: usize, j: usize) -> C {
     let k = i + j * m.rows();
     C::new(m.data[k], m.im_at(k))
 }
@@ -64,7 +64,7 @@ fn full(rows: usize, cols: usize, v: &[C]) -> Matrix {
     }
 }
 
-fn built(rows: usize, cols: usize, entry: impl Fn(usize, usize) -> C) -> Matrix {
+pub(super) fn built(rows: usize, cols: usize, entry: impl Fn(usize, usize) -> C) -> Matrix {
     let v: Vec<C> = (0..rows * cols).map(|k| entry(k % rows, k / rows)).collect();
     full(rows, cols, &v)
 }
@@ -150,7 +150,7 @@ fn per_channel(m: &Ss, x: C, value: impl Fn(&[C], &[C], C, C) -> C) -> R<Matrix>
 // ---- to zeros, poles and gains -------------------------------------------------------------
 
 /// The real or the complex numbers, so that a real model needs no complex arithmetic.
-trait Num: Copy + PartialEq {
+pub(super) trait Num: Copy + PartialEq {
     const ZERO: Self;
     const ONE: Self;
     fn add(self, o: Self) -> Self;
@@ -393,7 +393,7 @@ fn scaled<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>) -> R<(Vec<T>, Vec<T>, Vec<T>)
 /// about the size of the column of the same number (Parlett and Reinsch, "Balancing a matrix for
 /// calculation of eigenvalues and eigenvectors", Numerische Mathematik 13, 1969). Gives the
 /// diagonal of T.
-fn balance<T: Num>(a: &mut [T], n: usize) -> Vec<f64> {
+pub(super) fn balance<T: Num>(a: &mut [T], n: usize) -> Vec<f64> {
     let largest = a.iter().fold(0.0, |s: f64, v| s.max(v.abs()));
     let mut scale = vec![1.0; n];
     if largest == 0.0 {
@@ -440,7 +440,7 @@ fn norm<T: Num>(v: &[T]) -> f64 {
 
 /// The reflection H = I - f v v' for which `row` H is zero except for its last entry, which is
 /// also given. No reflection when that is already so.
-fn reflector<T: Num>(row: &[T]) -> (Option<(Vec<T>, f64)>, T) {
+pub(super) fn reflector<T: Num>(row: &[T]) -> (Option<(Vec<T>, f64)>, T) {
     let (last, others) = row.split_last().expect("a row is not empty");
     if others.iter().all(|v| *v == T::ZERO) {
         return (None, *last);
@@ -456,7 +456,7 @@ fn reflector<T: Num>(row: &[T]) -> (Option<(Vec<T>, f64)>, T) {
 }
 
 /// H x for a column x.
-fn reflect<T: Num>(x: &mut [T], v: &[T], f: f64) {
+pub(super) fn reflect<T: Num>(x: &mut [T], v: &[T], f: f64) {
     let s = x.iter().zip(v).fold(T::ZERO, |s, (x, v)| s.add(v.conj().mul(*x))).times(f);
     for (x, v) in x.iter_mut().zip(v) {
         *x = x.sub(v.mul(s));
@@ -465,7 +465,7 @@ fn reflect<T: Num>(x: &mut [T], v: &[T], f: f64) {
 
 /// M H for the first rows and columns of a matrix with `ld` rows. The columns are as many as the
 /// entries of `v`.
-fn reflect_rows<T: Num>(m: &mut [T], ld: usize, rows: usize, v: &[T], f: f64) {
+pub(super) fn reflect_rows<T: Num>(m: &mut [T], ld: usize, rows: usize, v: &[T], f: f64) {
     let mut s = vec![T::ZERO; rows];
     for (col, v) in m.chunks_exact(ld).zip(v) {
         s.iter_mut().zip(col).for_each(|(s, x)| *s = s.add(x.mul(*v)));

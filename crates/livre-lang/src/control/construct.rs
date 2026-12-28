@@ -95,7 +95,7 @@ fn ss(a: &[Value]) -> R<Ss> {
 }
 
 /// The state-space model with these matrices. A `d` of 0 stands for a matrix of zeros, and without
-/// states B and C may be empty in any way.
+/// states B and C may be empty in any way. An empty B or C next to an A means no inputs or outputs.
 pub(crate) fn from_matrices(a: &Value, b: &Value, c: &Value, d: &Value, ts: f64) -> R<Ss> {
     let matrix = |v: &Value| match v {
         Value::Num(m) if m.kind != Kind::Char && m.is_2d() => {
@@ -113,6 +113,13 @@ pub(crate) fn from_matrices(a: &Value, b: &Value, c: &Value, d: &Value, ts: f64)
     if n == 0 && b.is_empty() && c.is_empty() {
         let (ny, nu) = (c.rows().max(d.rows()), b.cols().max(d.cols()));
         (b, c) = (Matrix::zeros(0, nu), Matrix::zeros(ny, 0));
+    } else if n > 0 {
+        if b.numel() == 0 && b.cols() == 0 {
+            b = Matrix::zeros(n, 0);
+        }
+        if c.numel() == 0 && c.rows() == 0 {
+            c = Matrix::zeros(0, n);
+        }
     }
     if b.rows() != n {
         return rt("The A and B matrices must have the same number of rows.");

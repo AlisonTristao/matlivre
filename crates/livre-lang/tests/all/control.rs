@@ -933,12 +933,6 @@ fn ss_refuses_wrong_input() {
         ("ctrb(tf(1,[1 1]))", "state-space model"),
         ("ssdata(G,'cell')", "not supported yet"),
         ("pole(ss(NaN,1,1,0))", "NaN or Inf"),
-        ("G+1", "not supported yet"),
-        ("tf(1,[1 1])*G", "not supported yet"),
-        ("feedback(G,1)", "not supported yet"),
-        ("step(G)", "not supported yet"),
-        ("bode(tf(1,[1 1]),G)", "not supported yet"),
-        ("margin(G)", "not supported yet"),
     ] {
         let out = shown(&format!("G = ss(-1,1,1,0);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -949,4 +943,153 @@ fn ss_refuses_wrong_input() {
 fn ss_does_not_get_in_the_way() {
     holds("ss = 3;\nassert(ss == 3)\n");
     holds("assert(ss(2) == 4)\nfunction y = ss(x)\n  y = 2*x;\nend\n");
+}
+
+#[test]
+fn ss_arithmetic_puts_the_matrices_together() {
+    // By hand, with the states of the first model first.
+    let g = "G = ss(-1,2,3,4); H = ss(-5,6,7,8);\n";
+    holds(&format!("{g}S = G+H;\nassert(isequal(S.A,[-1 0;0 -5]) && isequal(S.B,[2;6]) && isequal(S.C,[3 7]) && S.D == 12)\nS = G-H;\nassert(isequal(S.C,[3 -7]) && S.D == -4)\n"));
+    holds(&format!("{g}P = G*H;\nassert(isequal(P.A,[-1 14;0 -5]) && isequal(P.B,[16;6]) && isequal(P.C,[3 28]) && P.D == 32)\nassert(isequal(ssdata(series(H,G)),P.A))\n"));
+    holds(&format!("{g}I = inv(G);\nassert(I.A == -2.5 && I.B == 0.5 && I.C == -0.75 && I.D == 0.25)\nT = G.';\nassert(isequal([T.A T.B T.C T.D],[-1 3 2 4]))\nT = G';\nassert(isequal([T.A T.B T.C T.D],[1 -3 2 4]))\nN = -G;\nassert(isequal([N.A N.B N.C N.D],[-1 2 -3 -4]))\n"));
+    // x' = -x + u - 2 y and y = x.
+    holds("F = feedback(ss(-1,1,1,0),2);\nassert(isequal([F.A F.B F.C F.D],[-3 1 1 0]))\nF = feedback(ss(-1,1,1,0),2,+1);\nassert(F.A == 1)\nF = feedback(ss(-1,1,1,0),ss(-2,1,1,0));\nassert(isequal(F.A,[-1 -1;1 -2]) && isequal(F.B,[1;0]) && isequal(F.C,[1 0]))\n");
+    // A gain adds no states, and no zero is shown as -0.
+    holds("G = 2*ss(-1,1,1,0)+3;\nassert(order(G) == 1 && G.C == 2 && G.D == 3)\nG = -ss(-1,1,[1 0]',0);\nassert(all(1./G.C ~= -Inf) && all(1./G.D ~= -Inf))\n");
+}
+
+/// Defines `same(m,v)`, which checks the function `v(x)` of a model, and random models: G with
+/// two outputs and three inputs, H to its right, F like G, K to close a loop around G, a square S
+/// and g of one channel.
+const RANDOM: &str = "rng(3); r = @(n,p,m) ss(randn(n)-n*eye(n),randn(n,m),randn(p,n),randn(p,m),TS);\nG = r(3,2,3); H = r(2,3,2); F = r(4,2,3); K = r(2,3,2); S = r(3,3,3); g = r(2,1,1);\nv = @(m) @(x) evalfr(m,x);\nG_ = v(G); H_ = v(H); F_ = v(F); K_ = v(K); S_ = v(S); g_ = v(g);\n";
+const SAME_FUNCTION: &str = "function same(m,f)\n  assert(isa(m,'ss'))\n  for x = [0.3+0.1i 2i -1.5+0.7i 4-1i]\n    assert(norm(evalfr(m,x)-f(x)) <= 1e-10*max(1,norm(f(x))))\n  end\nend\n";
+
+#[test]
+fn ss_arithmetic_of_several_channels() {
+    for ts in ["0", "0.1"] {
+        for body in [
+            "same(G+F,@(x) G_(x)+F_(x)); same(G-F,@(x) G_(x)-F_(x)); same(G+1,@(x) G_(x)+1); same(g+G,@(x) g_(x)+G_(x));",
+            "same(G*H,@(x) G_(x)*H_(x)); same(g*G,@(x) g_(x)*G_(x)); same(G*g,@(x) g_(x)*G_(x)); same(H*g,@(x) g_(x)*H_(x)); same([1 2;3 4]*G,@(x) [1 2;3 4]*G_(x));",
+            "same(inv(S),@(x) inv(S_(x))); same(G/S,@(x) G_(x)/S_(x)); same(S\\H,@(x) S_(x)\\H_(x));",
+            "same(S^3,@(x) S_(x)^3); same(S^-2,@(x) inv(S_(x))^2); same(S^0,@(x) eye(3)); same(S^1,S_);\nassert(order(S^3) == 9)",
+            "same(feedback(G,K),@(x) (eye(2)+G_(x)*K_(x))\\G_(x)); same(feedback(G,K,1),@(x) (eye(2)-G_(x)*K_(x))\\G_(x)); same(feedback(G,ones(3,2)),@(x) (eye(2)+G_(x)*ones(3,2))\\G_(x));",
+            "same(G.',@(x) G_(x).');\nif G.Ts == 0, same(G',@(x) G_(-conj(x))'); else, same(G',@(x) G_(1/conj(x))'); end",
+            "e = @(n,k) double((1:n)' == k);\nsame(series(H,G,[3 1],[2 1]),@(x) G_(x)*(e(3,2)*e(3,3)'+e(3,1)*e(3,1)')*H_(x));",
+            "P = parallel(G,F,1,2,2,1);\nassert(isequal(size(P),[3 5]))\nsame(P,@(x) [subsref(G_(x),substruct('()',{[1 2],[2 3 1]})) zeros(2,2);zeros(1,5)]+[zeros(1,5);zeros(2,2) subsref(F_(x),substruct('()',{[1 2],[2 1 3]}))]);",
+        ] {
+            holds(&format!("{}{body}\n{SAME_FUNCTION}", RANDOM.replace("TS", ts)));
+        }
+    }
+}
+
+#[test]
+fn ss_arithmetic_with_other_classes() {
+    holds("s = ss(-1,1,1,0);\nfor m = {tf(1,[1 2]), zpk([],-2,1)}\n  for r = {s*m{1}, m{1}*s, s+m{1}, m{1}-s, feedback(m{1},s), series(m{1},s), parallel(s,m{1}), s/tf([1 2],[1 3])}\n    assert(isa(r{1},'ss') && order(r{1}) == 2)\n  end\nend\nassert(abs(dcgain(s*tf(1,[1 2]))-0.5) < 1e-15)\n");
+    // Sample times are those of the dynamic model, as for tf.
+    holds("G = ss(0.5,1,1,0,0.1);\na = 2*G; b = G+ss(3); c = G*ss(0.5,1,1,0,-1);\nassert(a.Ts == 0.1 && b.Ts == 0.1 && c.Ts == 0.1)\n");
+}
+
+#[test]
+fn ss_time_responses_against_formulas() {
+    holds("t = 0:0.05:5;\n[y,tout,x] = step(ss([0 1;-10 -2],[0;4],[1 0],0),t);\nassert(isequal(size(y),[101 1]) && isequal(size(x),[101 2]) && isequal(tout,t'))\nt = t';\ny1 = 0.4*(1-exp(-t).*(cos(3*t)+sin(3*t)/3));\nassert(max(abs(y-y1)) < 1e-13 && max(abs(x(:,1)-y1)) < 1e-13 && max(abs(x(:,2)-4/3*exp(-t).*sin(3*t))) < 1e-13)\n");
+    // The states of an impulse start at B, and those of several inputs are pages.
+    holds("t = (0:0.1:2)';\n[y,~,x] = impulse(ss(-1,[1 2],[3;4],5*ones(2)),t);\nassert(isequal(size(y),[21 2 2]) && isequal(size(x),[21 1 2]) && x(1,1,2) == 2 && max(abs(y(:,2,2)-8*exp(-t))) < 1e-13)\n");
+    holds("t = (0:0.1:2)';\ny = step(ss([1 2;3 4]),t);\nassert(isequal(y(:,2,1),3*ones(21,1)))\n[y,t,x] = step(ss(5),0:2);\nassert(isequal(y,[5;5;5]) && isequal(size(x),[3 0]))\n");
+    // The input is applied at t = 0 for a vector, and at the first time for a range.
+    holds("G = ss(-1,1,1,0);\nt = (2:0.5:6)';\nassert(max(abs(step(G,t)-(1-exp(-t)))) < 1e-13 && max(abs(impulse(G,t)-exp(-t))) < 1e-13)\n[y,t] = step(G,[2 6]);\nassert(t(1) == 2 && y(1) == 0 && max(abs(y-(1-exp(2-t)))) < 1e-12)\n");
+    // Inputs, states and poles of very different sizes.
+    holds("t = (0:0.1:4)';\ny = squeeze(step(ss(-1,[1e12 1e-9],1,0),t));\nassert(max(max(abs(y./[1e12 1e-9]-(1-exp(-t))))) < 1e-14)\nG = ss2ss(ss([0 1;-10 -2],[0;4],[1 0],0),diag([1e8 1e-6]));\nassert(max(abs(step(G,t)-0.4*(1-exp(-t).*(cos(3*t)+sin(3*t)/3)))) < 1e-13)\ny = step(ss(-1,1,1,0)*ss(-2,1e15,1e-3,0),t);\nassert(max(abs(y/1e12-(0.5-exp(-t)+exp(-2*t)/2))) < 1e-11)\n");
+}
+
+#[test]
+fn ss_discrete_responses() {
+    holds("G = ss(0.5,1,1,0,0.1);\n[y,t] = step(G,1);\nk = (0:10)';\nassert(max(abs(t-0.1*k)) < 1e-12 && max(abs(y-2*(1-0.5.^k))) < 1e-14)\n");
+    holds("G = ss(0.5,1,1,0,0.1);\nassert(max(abs(impulse(G,0:0.1:0.4)-[0;10;5;2.5;1.25])) < 1e-12 && max(abs(step(G,0.3:0.1:0.5)-[1.75;1.875;1.9375])) < 1e-12)\nassert(isequal(initial(ss(0.5,1,3,0,1),2,0:3),[6;3;1.5;0.75]) && isequal(initial(ss(0.5,1,3,0,1),2,2:4),[1.5;0.75;0.375]))\n");
+}
+
+#[test]
+fn initial_against_formulas() {
+    // The response of the state itself, e^(A t) x0.
+    holds("A = [-0.5572 -0.7814;0.7814 0]; C = [1.9691 6.4493]; x0 = [1;0];\n[y,t,x] = initial(ss(A,[],C,[]),x0);\nassert(isequal(size(y),[numel(t) 1]) && isequal(size(x),[numel(t) 2]) && t(1) == 0 && isequal(x(1,:),x0'))\nfor k = [2 50 numel(t)]\n  w = expm(A*t(k))*x0;\n  assert(norm(x(k,:)'-w) < 1e-12 && abs(y(k)-C*w) < 1e-11)\nend\n");
+    // D and B do not matter, there is one page, and the state is that at t = 0 for a vector.
+    holds("t = (1:0.5:4)';\ny = initial(ss(-2,[1 2 3],[1;5],ones(2,3)),3,t);\nassert(isequal(size(y),[7 2]) && max(abs(y(:,2)-15*exp(-2*t))) < 1e-13)\n[y,t] = initial(ss(-1,1,1,0),2,[1 3]);\nassert(y(1) == 2 && t(1) == 1 && abs(t(end)-3) < 1e-12 && abs(y(end)-2*exp(-2)) < 1e-13)\n[~,t] = initial(ss(-1,1,1,0),2,3);\nassert(t(1) == 0 && abs(t(end)-3) < 1e-12)\n");
+}
+
+#[test]
+fn ss_lsim() {
+    holds("G = ss(-1,1,1,0);\nt = (0:0.1:3)';\n[y,tout,x] = lsim(G,t,t,2);\nassert(max(abs(y-(t-1+3*exp(-t)))) < 1e-13 && isequal(x,y) && isequal(tout,t))\nassert(isequal(lsim(G,t,t),lsim(G,t,t,0)) && max(abs(lsim(G,ones(1,31),t,1,'zoh')-1)) < 1e-14)\n");
+    // One input with jumps, which is held, next to a smooth one.
+    holds("G = ss(-1,[1 1],1,[0 2]);\nt = (0:0.1:3)'; u = [t t >= 1];\ny = lsim(G,u,t);\nassert(max(abs(y-lsim(tf(G),u,t))) < 1e-13)\nw = 1-exp(-(t-1)); w(t < 1) = 0;\nassert(max(abs(y-(t-1+exp(-t))-w-2*(t >= 1))) < 1e-12)\n");
+    holds("A = [0.5 0.1;-0.2 0.8]; B = [1;2]; C = [1 -1]; x = [1;1]; u = [1 0 2 -1];\n[y,~,xs] = lsim(ss(A,B,C,3,0.1),u,0:0.1:0.3,x);\nfor k = 1:4\n  assert(abs(y(k)-C*x-3*u(k)) < 1e-14 && norm(xs(k,:)'-x) < 1e-14)\n  x = A*x+B*u(k);\nend\n");
+}
+
+#[test]
+fn ss_stepinfo() {
+    holds("T = tf({[1 5 5] 1;[2 1] 4},{[1 1.65 5 6.5 2] [1 1];[1 1 3] [1 2 5]});\na = stepinfo(ss(T)); b = stepinfo(T);\nassert(isequal(size(a),[2 2]))\nfor k = 1:4\n  assert(abs(a(k).RiseTime-b(k).RiseTime) < 1e-2 && abs(a(k).Peak-b(k).Peak) < 1e-3 && abs(a(k).SettlingTime-b(k).SettlingTime) < 0.05)\nend\n");
+}
+
+#[test]
+fn ss_frequency_responses() {
+    holds("w = [0 0.1 1 10 100];\n[mag,phase,wout] = bode(ss(-1,1,1,0),w);\nassert(isequal(size(mag),[1 1 5]) && isequal(wout,w') && max(abs(squeeze(mag)-1./sqrt(1+w'.^2))) < 1e-15 && max(abs(squeeze(phase)+atand(w'))) < 1e-12)\n");
+    // Several channels against the matrices, also with complex ones.
+    for z in ["0", "1i"] {
+        holds(&format!("rng(5); n = 7; A = randn(n)+{z}*randn(n)-2*eye(n); B = randn(n,2); C = randn(3,n)+{z}*randn(3,n); D = randn(3,2);\nw = [0 0.3 2 50];\n[re,im] = nyquist(ss(A,B,C,D),w);\nfor k = 1:4\n  assert(norm(re(:,:,k)+1i*im(:,:,k)-C*((1i*w(k)*eye(n)-A)\\B)-D) < 1e-12)\nend\n"));
+    }
+    // On a pole: infinite, except for a channel that does not have it.
+    holds("m = squeeze(bode(ss([0 1;-4 0],[0;1],[1 0],0),[1 2 3]))';\nassert(max(abs(m([1 3])-[1/3 0.2])) < 1e-15 && m(2) == Inf)\n[m,p] = bode(ss([-1 0;0 0],[1;1],[1 0;0 1],0),[0 1]);\nassert(m(1,1,1) == 1 && m(2,1,1) == Inf && abs(p(2,1,2)+90) < 1e-12)\n");
+    // The turn of the phase, and discrete time up to the Nyquist frequency.
+    holds("T = tf(1,[1 6 11 6]);\n[~,p] = bode(ss(T),[1 1000]); [~,q] = bode(T,[1 1000]);\nassert(max(abs(p-q)) < 1e-9 && p(2) < -260)\nT = tf([0.04798 0.0464],[1 -1.81 0.9048],0.1);\n[m,p,w] = bode(ss(T)); [m2,p2] = bode(T,w);\nassert(abs(w(end)-10*pi) < 1e-9 && max(abs(m-m2)./m2) < 1e-10 && max(abs(p-p2)) < 1e-8)\n");
+    holds("assert(abs(bandwidth(ss(-1,1,1,0))-sqrt(10^0.3-1)) < 1e-12 && bandwidth(ss(3)) == Inf)\n");
+}
+
+#[test]
+fn ss_margins() {
+    holds("[gm,pm,wg,wp] = margin(ss(tf(10,[1 6 11 6]))*2);\n[g2,p2,v,q] = margin(tf(20,[1 6 11 6]));\nassert(max(abs([gm pm wg wp]-[g2 p2 v q])) < 1e-9 && abs(gm-3) < 1e-9)\n");
+    // The closed loop is unstable, and one whose loop is algebraic.
+    assert_eq!(shown("margin(ss(tf(100,[1 6 11 6])));").len(), shown("margin(tf(100,[1 6 11 6]));").len());
+    holds("[gm,pm] = margin(ss(-1,2,1,-1));\n[g2,p2] = margin(tf([-1 1],[1 1]));\nassert(isequaln(gm,g2) && isequaln(pm,p2))\n");
+}
+
+#[test]
+fn ss_plots() {
+    for plot in ["step(G,'r',tf(1,[1 2]),zpk([],-1,1))", "impulse(tf(1,[1 2]),G)", "lsim(G,ones(11,1),0:0.1:1,[1;1])", "bode(G,tf(1,[1 2]))", "nyquist(G)", "nyquist(ss(-1+1i,1,1,0))", "margin(G)", "step(ss(G.A,eye(2),eye(2),0))"] {
+        let out = shown(&format!("G = ss([0 1;-5 -2],[0;3],[1 0],0);\n{plot};"));
+        assert!(out.is_empty(), "{plot}: {out:?}");
+    }
+    let out = shown("G = ss([0 1;-5 -2],[0;3],[1 0],0);\ninitial(G,'r--',ss(-eye(2),[],[1 1],[]),'b',[1;0],4);\nax = gca;\nassert(strcmp(ax.Title.String,'Response to Initial Conditions') && strcmp(ax.XLabel.String,'Time (seconds)') && numel(ax.Children) == 4)\ninitial(ss(-1,[1 1],[1;2],0),1);\nassert(numel(findobj(gcf,'Type','axes')) == 2)\n");
+    assert!(out.is_empty(), "{out:?}");
+}
+
+#[test]
+fn ss_arithmetic_and_responses_refuse_wrong_input() {
+    for (src, part) in [
+        ("G+ss(ones(2))+ss(ones(3))", "same numbers"),
+        ("ss(ones(2,3))*ss(ones(2,3))", "number of inputs"),
+        ("G+ss(1,1,1,0,0.1)", "same sample time"),
+        ("G+'a'", "numeric matrix"),
+        ("inv(G)", "D matrix is not invertible"),
+        ("inv(ss([1 2;2 4]))", "D matrix is not invertible"),
+        ("inv(ss([1 2]))", "as many inputs as outputs"),
+        ("G^0.5", "integer"),
+        ("G^1e6", "too large"),
+        ("ss([1 2])^2", "as many inputs as outputs"),
+        ("G+tf([1 0 0],[1 1])", "descriptor"),
+        ("ss(0,1,1,0,0.1)'", "pole at zero"),
+        ("feedback(ss(-1,1,1,1),-1)", "algebraic"),
+        ("feedback(G,ss(ones(2)))", "as many inputs"),
+        ("feedback(G,1,1,1)", "not supported yet"),
+        ("initial(G)", "initial state"),
+        ("initial(G,[1 2])", "one entry per state"),
+        ("initial(tf(1,[1 1]),1)", "state-space model"),
+        ("lsim(G,0:2,0:2,[1 2])", "one entry per state"),
+        ("step(ss(1i,1,1,0))", "complex"),
+        ("step(ss(NaN,1,1,0),1)", "NaN or Inf"),
+        ("bode(ss(NaN,1,1,0))", "NaN or Inf"),
+        ("step(ss(0.5,1,1,0,0.1),0:0.2:1)", "sample time"),
+        ("bandwidth(ss(ones(2)))", "one input and one output"),
+        ("margin(ss(ones(2)))", "one input and one output"),
+    ] {
+        let out = shown(&format!("G = ss(-1,1,1,0);\n{src};"));
+        assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
+    }
 }

@@ -1,14 +1,17 @@
-//! Time responses: `step`, `impulse`, `lsim` and `stepinfo`.
+//! Time responses: `step`, `impulse`, `initial`, `lsim` and `stepinfo`.
 //!
 //! A continuous-time channel is realized in state space and sampled exactly: one matrix
 //! exponential gives the transition over a time step, which is then applied sample after sample.
-//! A discrete-time channel is run as its difference equation.
+//! A discrete-time channel is run as its difference equation. An ss is simulated as a whole, by
+//! `ss_responses`.
 
-use super::analysis::{continuous, dc_gain, factored_dc_gain, is_stable, poles, zpk_poles};
-use super::class::{is_model, model_from};
+use super::analysis::{all_poles, continuous, dc_gain, factored_dc_gain, is_stable};
+use super::class::{entries, is_model, model_from};
 use super::convert::to_tf;
-use super::model::{is_zero, period, Model, Tf, Zpk};
+use super::model::{is_zero, period, Model, Tf};
 use super::plots;
+use super::ss_responses::{forced, response, Samples};
+use super::statespace;
 use crate::builtins::{one, Ret};
 use crate::class::Object;
 use crate::cplx::C;
@@ -19,7 +22,7 @@ use crate::value::*;
 
 pub const NAMES: &[&str] = &["stepinfo"];
 /// The methods implemented here.
-pub(crate) const METHODS: &[&str] = &["step", "impulse", "lsim"];
+pub(crate) const METHODS: &[&str] = &["step", "impulse", "initial", "lsim"];
 
 type R<T> = Result<T, LangError>;
 
@@ -28,32 +31,27 @@ const MOST_SAMPLES: f64 = 10_000.0;
 
 /// One system to simulate, with the line style it is drawn with.
 pub(crate) struct Entry {
-    pub model: Tf,
-    /// The factors of `model` when they are known, because it was given as a zpk.
-    pub factors: Option<Zpk>,
+    pub model: Model,
     pub style: Option<Value>,
 }
 
 impl Entry {
     /// The model in an object for which `is_model` holds.
     pub fn new(o: &Object) -> R<Entry> {
-        Ok(match model_from(o)? {
-            Model::Tf(model) => Entry { model, factors: None, style: None },
-            Model::Zpk(m) => Entry { model: to_tf(&m)?, factors: Some(m), style: None },
-            Model::Ss(_) => return rt("The responses of ss models are not supported yet."),
-        })
+        Ok(Entry { model: model_from(o)?, style: None })
     }
 
     pub fn poles(&self) -> R<Vec<C>> {
-        self.factors.as_ref().map_or_else(|| poles(&self.model), |m| Ok(zpk_poles(m)))
+        all_poles(&self.model)
     }
 
-    /// The gain of channel `k` for a constant input.
-    pub fn dc_gain(&self, k: usize) -> C {
-        match &self.factors {
-            Some(m) => factored_dc_gain(&m.z[k], &m.p[k], m.k[k], m.ts),
-            None => dc_gain(&self.model.num[k], &self.model.den[k], self.model.ts),
-        }
+    /// The gain of every channel for a constant input.
+    pub fn dc_gains(&self) -> R<Vec<C>> {
+        Ok(match &self.model {
+            Model::Tf(m) => m.num.iter().zip(&m.den).map(|(n, d)| dc_gain(n, d, m.ts)).collect(),
+            Model::Zpk(m) => m.z.iter().zip(&m.p).zip(&m.k).map(|((z, p), k)| factored_dc_gain(z, p, *k, m.ts)).collect(),
+            Model::Ss(m) => entries(&statespace::dc_gain(m)?),
+        })
     }
 }
 
@@ -61,6 +59,8 @@ impl Entry {
 pub(crate) struct Response {
     pub t: Vec<f64>,
     pub y: Vec<Vec<f64>>,
+    /// The states of an ss by columns, one matrix after the other for each input, if asked for.
+    pub x: Vec<f64>,
 }
 
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> Ret {
@@ -71,14 +71,23 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
 }
 
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
-    let (entries, rest) = systems(a)?;
+    let (entries, rest) = systems(a, which != "initial")?;
     if nargout > 0 && entries.len() > 1 {
         return rt("With output arguments, only one model can be simulated.");
     }
     if which == "lsim" {
         return lsim(it, &entries, rest, nargout);
     }
-    let input = if which == "step" { Input::Step } else { Input::Impulse };
+    let (x0, rest) = match rest {
+        [x0, rest @ ..] if which == "initial" => (initial_state(x0, &entries)?, rest),
+        [] if which == "initial" => return rt("initial needs the initial state after the models."),
+        rest => (Vec::new(), rest),
+    };
+    let input = match which {
+        "step" => Input::Step,
+        "impulse" => Input::Impulse,
+        _ => Input::Initial(&x0),
+    };
     let span = match rest {
         [] => Span::Auto,
         [t] => span(t)?,
@@ -89,26 +98,47 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     let poles = entries.iter().map(|e| if needed { e.poles() } else { Ok(Vec::new()) }).collect::<R<Vec<_>>>()?;
     // Every system of a plot runs to the same final time.
     let span = match span {
-        Span::Auto => Span::To(0.0, entries.iter().zip(&poles).map(|(e, p)| horizon(p, e.model.ts, 0.005)).fold(0.0, f64::max)),
+        Span::Auto => Span::To(0.0, entries.iter().zip(&poles).map(|(e, p)| horizon(p, e.model.ts(), 0.005)).fold(0.0, f64::max)),
         s => s,
     };
     let mut responses = Vec::with_capacity(entries.len());
     for (e, p) in entries.iter().zip(&poles) {
-        responses.push(respond(it, input, &e.model, p, &span)?);
+        responses.push(respond(it, input, &e.model, p, &span, nargout > 2)?);
     }
     if nargout == 0 {
         plots::responses(it, input, &entries, &poles, &responses)?;
         return Ok(Vec::new());
     }
-    let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
+    let (ny, nu) = entries[0].model.size();
+    let nu = if which == "initial" { 1 } else { nu };
     let r = responses.remove(0);
-    let dims = vec![r.t.len(), ny, nu];
-    // The states only exist for state-space models.
-    Ok(vec![Value::Num(Matrix::from_dims(dims, r.y.concat())), real_col(r.t), Value::empty()])
+    let (count, y) = (r.t.len(), r.y.concat());
+    let x = states_of(&entries[0], r.x, count, nu);
+    Ok(vec![Value::Num(Matrix::from_dims(vec![count, ny, nu], y)), real_col(r.t), x])
 }
 
-/// The models, each with an optional line style, at the start of the arguments.
-pub(crate) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
+/// The states as an output; they only exist for state-space models.
+fn states_of(e: &Entry, x: Vec<f64>, count: usize, pages: usize) -> Value {
+    match &e.model {
+        Model::Ss(m) if x.len() == count * m.order() * pages => Value::Num(Matrix::from_dims(vec![count, m.order(), pages], x)),
+        _ => Value::empty(),
+    }
+}
+
+/// The initial state that is given for all the models.
+fn initial_state(v: &Value, entries: &[Entry]) -> R<Vec<f64>> {
+    if entries.iter().any(|e| !matches!(e.model, Model::Ss(_))) {
+        return rt("Initial states need a state-space model.");
+    }
+    match v {
+        Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && (m.is_empty() || m.is_vector()) && entries.iter().all(|e| e.model.order() == m.numel()) => Ok(m.data.clone()),
+        _ => rt("The initial state must be a real vector with one entry per state of the model."),
+    }
+}
+
+/// The models, each with an optional line style, at the start of the arguments. They must have the
+/// same outputs, and also the same inputs if `inputs` says that those matter.
+pub(crate) fn systems(a: &[Value], inputs: bool) -> R<(Vec<Entry>, &[Value])> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut at = 0;
     while let Some(v) = a.get(at) {
@@ -120,9 +150,10 @@ pub(crate) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
         at += 1;
     }
     let Some(first) = entries.first() else {
-        return rt("The first argument must be a tf or zpk model.");
+        return rt("The first argument must be a tf, zpk or ss model.");
     };
-    if entries.iter().any(|e| (e.model.ny, e.model.nu) != (first.model.ny, first.model.nu)) {
+    let (ny, nu) = first.model.size();
+    if entries.iter().any(|e| e.model.size().0 != ny || (inputs && e.model.size().1 != nu)) {
         return rt("The models must have the same numbers of outputs and inputs.");
     }
     Ok((entries, &a[at..]))
@@ -130,11 +161,13 @@ pub(crate) fn systems(a: &[Value]) -> R<(Vec<Entry>, &[Value])> {
 
 // ---- time ----------------------------------------------------------------------------------
 
-/// The input that is applied.
+/// What sets the model in motion.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Input {
+pub(crate) enum Input<'a> {
     Step,
     Impulse,
+    /// The state at t = 0, without any input.
+    Initial(&'a [f64]),
 }
 
 /// The times of a response.
@@ -214,20 +247,35 @@ fn resolution(poles: &[C], last: f64) -> f64 {
 
 // ---- simulation ----------------------------------------------------------------------------
 
-/// The response of a model; its poles only matter when the step is automatic.
-fn respond(it: &mut Interpreter, input: Input, m: &Tf, poles: &[C], span: &Span) -> R<Response> {
+/// The response of a model; its poles only matter when the step is automatic. `keep` asks for the
+/// states too.
+fn respond(it: &mut Interpreter, input: Input, m: &Model, poles: &[C], span: &Span, keep: bool) -> R<Response> {
+    let ts = m.ts();
     let (start, first, dt, count) = match *span {
         Span::Samples(first, dt, count) => {
-            check_period(m, dt)?;
+            check_period(ts, dt)?;
             (0.0, first, dt, count)
         }
         Span::To(start, last) => {
-            let dt = if m.ts == 0.0 { resolution(poles, last - start) } else { period(m.ts) };
-            let count = if m.ts == 0.0 { ((last - start) / dt).round() } else { ((last - start) / dt * (1.0 + 1e-12)).floor() };
+            let dt = if ts == 0.0 { resolution(poles, last - start) } else { period(ts) };
+            let count = if ts == 0.0 { ((last - start) / dt).round() } else { ((last - start) / dt * (1.0 + 1e-12)).floor() };
             // A continuous response ends exactly at the final time.
-            (start, 0.0, if m.ts == 0.0 { (last - start) / count } else { dt }, count as usize + 1)
+            (start, 0.0, if ts == 0.0 { (last - start) / count } else { dt }, count as usize + 1)
         }
         Span::Auto => unreachable!("replaced by a final time"),
+    };
+    let t = (0..count).map(|k| start + first + k as f64 * dt).collect();
+    let expanded;
+    let m = match m {
+        Model::Ss(m) => {
+            let r = response(it, input, m, &Samples { first, dt, count, keep })?;
+            return Ok(Response { t, y: r.y, x: r.x });
+        }
+        Model::Zpk(m) => {
+            expanded = to_tf(m)?;
+            &expanded
+        }
+        Model::Tf(m) => m,
     };
     let mut y = Vec::with_capacity(m.num.len());
     for (n, d) in m.num.iter().zip(&m.den) {
@@ -244,11 +292,11 @@ fn respond(it: &mut Interpreter, input: Input, m: &Tf, poles: &[C], span: &Span)
             recursion(&b, &a, u).split_off(skipped)
         });
     }
-    Ok(Response { t: (0..count).map(|k| start + first + k as f64 * dt).collect(), y })
+    Ok(Response { t, y, x: Vec::new() })
 }
 
-fn check_period(m: &Tf, dt: f64) -> R<()> {
-    if m.ts > 0.0 && (dt - m.ts).abs() > 1e-6 * m.ts {
+fn check_period(ts: f64, dt: f64) -> R<()> {
+    if ts > 0.0 && (dt - ts).abs() > 1e-6 * ts {
         return rt("The step of the time vector must be the sample time of the discrete-time model.");
     }
     Ok(())
@@ -310,24 +358,23 @@ fn companion(b: &[f64], a: &[f64]) -> Companion {
 }
 
 /// The transition matrix e^(M t) of an n-by-n matrix M stored by columns.
-fn transition(it: &mut Interpreter, m: &[f64], n: usize, t: f64) -> R<Vec<f64>> {
+pub(super) fn transition(it: &mut Interpreter, m: &[f64], n: usize, t: f64) -> R<Vec<f64>> {
     let scaled = Matrix::new(n, n, m.iter().map(|v| v * t).collect());
     let e = it.call_function("expm", vec![Value::Num(scaled)], 1)?;
     Ok(e.into_iter().next().unwrap_or_else(Value::empty).to_matrix()?.data)
 }
 
 /// `out = m * x`, for a matrix stored by columns.
-fn apply(m: &[f64], x: &[f64], out: &mut [f64]) {
-    let n = out.len();
+pub(super) fn apply(m: &[f64], x: &[f64], out: &mut [f64]) {
     out.fill(0.0);
-    for (column, &v) in m.chunks_exact(n).zip(x) {
+    for (column, &v) in m.chunks_exact(out.len().max(1)).zip(x) {
         for (o, &e) in out.iter_mut().zip(column) {
             *o += e * v;
         }
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -343,6 +390,7 @@ fn free_response(it: &mut Interpreter, input: Input, b: &[f64], a: &[f64], first
             x[0] = s.r;
             (n, s.a, x, s.c)
         }
+        Input::Initial(_) => unreachable!("only an ss has states"),
         Input::Step => {
             let size = n + 1;
             let mut m = vec![0.0; size * size];
@@ -401,13 +449,14 @@ fn forced_response(it: &mut Interpreter, b: &[f64], a: &[f64], u: &[f64], dt: f6
     Ok(y)
 }
 
-/// `[y,t] = lsim(G,u,t)`, with 'zoh' or 'foh' to say how the input goes between its samples.
+/// `[y,t,x] = lsim(G,u,t,x0)`, with 'zoh' or 'foh' to say how the input goes between its samples.
+/// The states and their initial values `x0` need an ss.
 fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (u, t, options) = match rest {
         [Value::Num(u), t, options @ ..] => (u, times(t)?, options),
         _ => return rt("lsim needs the input signal and the time vector."),
     };
-    let mut lines = None;
+    let (mut lines, mut x0) = (None, None);
     for o in options {
         match o {
             o if o.is_text() => match o.text()?.to_lowercase().as_str() {
@@ -416,10 +465,10 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
                 other => return rt(format!("'{other}' is not a method of lsim. Use 'zoh' or 'foh'.")),
             },
             Value::Num(x0) if x0.is_empty() => {}
-            _ => return rt("Initial states need a state-space model."),
+            _ => x0 = Some(initial_state(o, entries)?),
         }
     }
-    let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
+    let nu = entries[0].model.size().1;
     let count = t.len();
     let u = if nu == 1 && u.is_vector() { Matrix::col(u.data.clone()) } else { u.clone() };
     if count < 2 {
@@ -431,27 +480,42 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
     let dt = spacing(&t)?;
     let inputs: Vec<&[f64]> = u.data.chunks_exact(count).collect();
     let mut responses = Vec::with_capacity(entries.len());
-    for Entry { model: m, .. } in entries {
-        check_period(m, dt)?;
-        let mut y = vec![vec![0.0; count]; ny];
-        for (k, (n, d)) in m.num.iter().zip(&m.den).enumerate() {
-            let (b, a) = proper(n, d)?;
-            let u = inputs[k / ny];
-            let part = if m.ts == 0.0 { forced_response(it, &b, &a, u, dt, lines.unwrap_or_else(|| is_smooth(u)))? } else { recursion(&b, &a, u.to_vec()) };
-            y[k % ny].iter_mut().zip(part).for_each(|(sum, v)| *sum += v);
-        }
-        responses.push(Response { t: t.clone(), y });
+    for Entry { model, .. } in entries {
+        check_period(model.ts(), dt)?;
+        let (y, x) = match model {
+            Model::Tf(m) => (each_forced(it, m, &inputs, (dt, count), lines)?, Vec::new()),
+            Model::Zpk(m) => (each_forced(it, &to_tf(m)?, &inputs, (dt, count), lines)?, Vec::new()),
+            Model::Ss(m) => {
+                let x0 = x0.clone().unwrap_or_else(|| vec![0.0; m.order()]);
+                let r = forced(it, m, &inputs, &x0, lines, &Samples { first: 0.0, dt, count, keep: nargout > 2 })?;
+                (r.y, r.x)
+            }
+        };
+        responses.push(Response { t: t.clone(), y, x });
     }
     if nargout == 0 {
         plots::simulation(it, entries, &responses, &inputs)?;
         return Ok(Vec::new());
     }
     let r = responses.remove(0);
-    Ok(vec![Value::Num(Matrix::new(count, ny, r.y.concat())), real_col(r.t), Value::empty()])
+    let x = states_of(&entries[0], r.x, count, 1);
+    Ok(vec![Value::Num(Matrix::new(count, r.y.len(), r.y.concat())), real_col(r.t), x])
+}
+
+/// The outputs of a transfer function, whose channels are simulated one by one.
+fn each_forced(it: &mut Interpreter, m: &Tf, inputs: &[&[f64]], (dt, count): (f64, usize), lines: Option<bool>) -> R<Vec<Vec<f64>>> {
+    let mut y = vec![vec![0.0; count]; m.ny];
+    for (k, (n, d)) in m.num.iter().zip(&m.den).enumerate() {
+        let (b, a) = proper(n, d)?;
+        let u = inputs[k / m.ny];
+        let part = if m.ts == 0.0 { forced_response(it, &b, &a, u, dt, lines.unwrap_or_else(|| is_smooth(u)))? } else { recursion(&b, &a, u.to_vec()) };
+        y[k % m.ny].iter_mut().zip(part).for_each(|(sum, v)| *sum += v);
+    }
+    Ok(y)
 }
 
 /// Whether the input has no jumps: no step takes most of its range.
-fn is_smooth(u: &[f64]) -> bool {
+pub(super) fn is_smooth(u: &[f64]) -> bool {
     let (low, high) = u.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
     u.windows(2).all(|w| (w[1] - w[0]).abs() <= 0.75 * (high - low))
 }
@@ -477,22 +541,22 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
         [Value::Object(o)] if is_model(o) => {
             let e = Entry::new(o)?;
             let m = &e.model;
-            (ny, nu) = (m.ny, m.nu);
+            let ts = m.ts();
+            (ny, nu) = m.size();
             let p = e.poles()?;
-            if is_stable(&p, m.ts) {
+            if is_stable(&p, ts) {
                 // Far enough for the smallest error that is asked about.
-                let last = horizon(&p, m.ts, limits.settling.clamp(1e-10, 0.02) / 100.0);
-                let span = if m.ts == 0.0 {
+                let last = horizon(&p, ts, limits.settling.clamp(1e-10, 0.02) / 100.0);
+                let span = if ts == 0.0 {
                     // Finer than a plot, because the peak is read off the samples.
                     let dt = (resolution(&p, last) / 8.0).max(last / (2.0 * MOST_SAMPLES));
                     Span::Samples(0.0, dt, (last / dt).ceil() as usize + 1)
                 } else {
                     Span::To(0.0, last)
                 };
-                let r = respond(it, Input::Step, m, &p, &span)?;
-                for (k, y) in r.y.iter().enumerate() {
-                    let last = e.dc_gain(k).re;
-                    table.push(characteristics(&r.t, y, 0.0, last, &limits, m.ts == 0.0));
+                let r = respond(it, Input::Step, m, &p, &span, false)?;
+                for (y, last) in r.y.iter().zip(e.dc_gains()?) {
+                    table.push(characteristics(&r.t, y, 0.0, last.re, &limits, ts == 0.0));
                 }
             } else {
                 let (nan, inf) = (f64::NAN, f64::INFINITY);
@@ -520,7 +584,7 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
                 table.push(characteristics(&t, y, level(1, k)?.unwrap_or(0.0), last, &limits, true));
             }
         }
-        _ => return rt("stepinfo needs a tf or zpk model, or a response and its time vector."),
+        _ => return rt("stepinfo needs a tf, zpk or ss model, or a response and its time vector."),
     }
     let mut s = StructArray::empty_with(FIELDS.iter().map(|f| f.to_string()).collect());
     s.dims = vec![ny, nu];

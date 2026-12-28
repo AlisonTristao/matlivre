@@ -1,6 +1,6 @@
 //! The plots that the response functions draw when they are called without outputs.
 
-use super::analysis::{dc_gain, is_stable};
+use super::analysis::is_stable;
 use super::freqresp::{nyquist_frequency, Locus};
 use super::margins::Margins;
 use super::timeresp::{Entry, Input, Response};
@@ -13,11 +13,23 @@ use crate::value::*;
 
 type R<T> = Result<T, LangError>;
 
-/// `step` and `impulse`: one axes for each pair of output and input.
+/// `step`, `impulse` and `initial`: one axes for each pair of output and input.
 pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], poles: &[Vec<C>], all: &[Response]) -> R<()> {
-    let title = if input == Input::Step { "Step Response" } else { "Impulse Response" };
-    let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
-    let settles: Vec<bool> = entries.iter().zip(poles).map(|(e, p)| is_stable(p, e.model.ts)).collect();
+    let (ny, nu) = entries[0].model.size();
+    let (title, nu) = match input {
+        Input::Step => ("Step Response", nu),
+        Input::Impulse => ("Impulse Response", nu),
+        Input::Initial(_) => ("Response to Initial Conditions", 1),
+    };
+    // The values each response settles at, if it does.
+    let mut levels = Vec::with_capacity(entries.len());
+    for (e, p) in entries.iter().zip(poles) {
+        levels.push(match (is_stable(p, e.model.ts()), input) {
+            (false, _) => None,
+            (true, Input::Step) => Some(e.dc_gains()?.iter().map(|v| v.re).collect()),
+            (true, _) => Some(vec![0.0; ny * nu]),
+        });
+    }
     for i in 0..ny {
         for j in 0..nu {
             let k = i + j * ny;
@@ -27,12 +39,9 @@ pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], p
             }
             // A dotted line at the value each response settles at.
             let mut settled = 0;
-            for ((e, r), settles) in entries.iter().zip(all).zip(&settles) {
-                let m = &e.model;
-                if !settles || r.t.is_empty() {
-                    continue;
-                }
-                let v = if input == Input::Step { dc_gain(&m.num[k], &m.den[k], m.ts).re } else { 0.0 };
+            for (r, levels) in all.iter().zip(&levels) {
+                let Some(levels) = levels.as_ref().filter(|_| !r.t.is_empty()) else { continue };
+                let v = levels[k];
                 args.extend([real_row(vec![r.t[0], r.t[r.t.len() - 1]]), real_row(vec![v, v]), Value::chars("k:")]);
                 settled += 1;
             }
@@ -44,7 +53,7 @@ pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], p
 
 /// `lsim`: one axes for each output, with the inputs in gray.
 pub(crate) fn simulation(it: &mut Interpreter, entries: &[Entry], all: &[Response], inputs: &[&[f64]]) -> R<()> {
-    let ny = entries[0].model.ny;
+    let ny = entries[0].model.size().0;
     for i in 0..ny {
         let mut args = Vec::new();
         for (e, r) in entries.iter().zip(all) {
@@ -61,7 +70,7 @@ pub(crate) fn simulation(it: &mut Interpreter, entries: &[Entry], all: &[Respons
 /// The arguments of `plot` for one response; a discrete-time one is a staircase.
 fn line(it: &mut Interpreter, args: &mut Vec<Value>, e: &Entry, t: &[f64], y: &[f64]) -> R<()> {
     let xy = vec![real_col(t.to_vec()), real_col(y.to_vec())];
-    args.extend(if e.model.ts == 0.0 { xy } else { it.call_function("stairs", xy, 2)? });
+    args.extend(if e.model.ts() == 0.0 { xy } else { it.call_function("stairs", xy, 2)? });
     args.extend(e.style.clone());
     Ok(())
 }
@@ -112,7 +121,7 @@ fn heading(it: &mut Interpreter, title: &str, several: bool) -> R<()> {
 /// `bode`: for each pair of output and input, the magnitude in dB above the phase in degrees.
 /// `margins` marks the stability margins of a model of one channel.
 pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], margins: Option<&Margins>) -> R<()> {
-    let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
+    let (ny, nu) = entries[0].model.size();
     let db = |h: f64| 20.0 * h.log10();
     let highest = loci.iter().flat_map(|l| l.w.last()).copied().fold(0.0, f64::max);
     let lowest = loci.iter().flat_map(|l| l.w.iter()).copied().filter(|w| *w > 0.0).fold(f64::INFINITY, f64::min);
@@ -136,8 +145,8 @@ pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], marg
                     args.extend([real_row(x.to_vec()), real_row(y.to_vec()), Value::chars(style)]);
                     aids += 1;
                 };
-                for e in entries.iter().filter(|e| e.model.ts != 0.0) {
-                    let end = nyquist_frequency(e.model.ts);
+                for e in entries.iter().filter(|e| e.model.ts() != 0.0) {
+                    let end = nyquist_frequency(e.model.ts());
                     aid([end, end], [bottom, top], "k-");
                 }
                 if let Some(m) = margins {
@@ -210,7 +219,7 @@ fn phase_ticks(it: &mut Interpreter, bottom: f64, top: f64) -> R<()> {
 /// `nyquist`: the response at positive and at negative frequencies, and the point -1. `whole`
 /// adds both ends, zero and infinite frequency.
 pub(crate) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], whole: bool) -> R<()> {
-    let (ny, nu) = (entries[0].model.ny, entries[0].model.nu);
+    let (ny, nu) = entries[0].model.size();
     for i in 0..ny {
         for j in 0..nu {
             let k = i + j * ny;
@@ -220,20 +229,20 @@ pub(crate) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], w
                 let c = &l.channels[k];
                 let mut half: Vec<(f64, C)> = l.w.iter().copied().zip(l.h[k].iter().copied()).filter(|(w, _)| *w > 0.0).collect();
                 if whole {
-                    half.insert(0, (0.0, c.at(0.0)));
-                    if e.model.ts == 0.0 {
-                        half.push((f64::INFINITY, c.at(f64::INFINITY)));
+                    half.insert(0, (0.0, c.at(0.0)?));
+                    if e.model.ts() == 0.0 {
+                        half.push((f64::INFINITY, c.at(f64::INFINITY)?));
                     }
                 }
                 // With real coefficients, the response at -w is the conjugate of the one at w.
                 let real = e.model.is_real();
-                let mirrored = half.iter().rev().map(|&(w, h)| if real { h.conj() } else { c.at(-w) });
-                let h: Vec<C> = mirrored.chain(half.iter().map(|p| p.1)).collect();
+                let mirrored = half.iter().rev().map(|&(w, h)| if real { Ok(h.conj()) } else { c.at(-w) });
+                let h = mirrored.chain(half.iter().map(|p| Ok(p.1))).collect::<R<Vec<C>>>()?;
                 // The contour is broken at a pole on it.
                 let part = |f: fn(&C) -> f64| h.iter().map(|h| if h.abs().is_finite() { f(h) } else { f64::NAN }).collect::<Vec<_>>();
                 args.extend([real_col(part(|h| h.re)), real_col(part(|h| h.im))]);
                 args.extend(e.style.clone());
-                if let Some(size) = c.size_when_unbounded() {
+                if let Some(size) = c.size_when_unbounded()? {
                     limit = Some(limit.unwrap_or(2.0).max(2.0 * size));
                 }
             }
