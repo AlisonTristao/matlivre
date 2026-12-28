@@ -622,7 +622,7 @@ fn step_against_formulas() {
     // A direct term, a double integrator, a gain and fast next to slow poles.
     holds("t = (0:0.1:3)';\nassert(max(abs(step(tf([1 0],[1 1]),t)-exp(-t))) < 1e-13)\nassert(max(abs(step(tf(1,[1 0 0]),t)-t.^2/2)) < 1e-12)\nassert(isequal(step(tf(5),t),5*ones(31,1)))\ny = step(tf(1e4,conv([1 1],[1 1e4])),t);\nassert(max(abs(y-(1-(1e4*exp(-t)-exp(-1e4*t))/9999))) < 1e-12)\n");
     // The input is always applied at t = 0 for a vector, and at the first time for a range.
-    holds("G = tf(1,[1 1]);\nt = (2:0.5:6)';\nassert(max(abs(step(G,t)-(1-exp(-t)))) < 1e-13)\n[y,t] = step(G,[2 6]);\nassert(t(1) == 2 && abs(t(end)-6) < 1e-12 && y(1) == 0 && max(abs(y-(1-exp(2-t)))) < 1e-12)\n[~,t] = step(G,3);\nassert(t(1) == 0 && abs(t(end)-3) < 1e-12)\n");
+    holds("G = tf(1,[1 1]);\nt = (2:0.5:6)';\nassert(max(abs(step(G,t)-(1-exp(-t)))) < 1e-13)\n[y,t] = step(G,[2 6]);\nassert(numel(t) == 67 && t(1) == 2 && abs(t(end)-5.96) < 1e-12 && y(1) == 0 && max(abs(y-(1-exp(2-t)))) < 1e-12)\n[~,t] = step(G,3);\nassert(t(1) == 0 && abs(t(end)-3) < 1e-12)\n");
 }
 
 #[test]
@@ -1458,7 +1458,7 @@ fn initial_against_formulas() {
     // The response of the state itself, e^(A t) x0.
     holds("A = [-0.5572 -0.7814;0.7814 0]; C = [1.9691 6.4493]; x0 = [1;0];\n[y,t,x] = initial(ss(A,[],C,[]),x0);\nassert(isequal(size(y),[numel(t) 1]) && isequal(size(x),[numel(t) 2]) && t(1) == 0 && isequal(x(1,:),x0'))\nfor k = [2 50 numel(t)]\n  w = expm(A*t(k))*x0;\n  assert(norm(x(k,:)'-w) < 1e-12 && abs(y(k)-C*w) < 1e-11)\nend\n");
     // D and B do not matter, there is one page, and the state is that at t = 0 for a vector.
-    holds("t = (1:0.5:4)';\ny = initial(ss(-2,[1 2 3],[1;5],ones(2,3)),3,t);\nassert(isequal(size(y),[7 2]) && max(abs(y(:,2)-15*exp(-2*t))) < 1e-13)\n[y,t] = initial(ss(-1,1,1,0),2,[1 3]);\nassert(y(1) == 2 && t(1) == 1 && abs(t(end)-3) < 1e-12 && abs(y(end)-2*exp(-2)) < 1e-13)\n[~,t] = initial(ss(-1,1,1,0),2,3);\nassert(t(1) == 0 && abs(t(end)-3) < 1e-12)\n");
+    holds("t = (1:0.5:4)';\ny = initial(ss(-2,[1 2 3],[1;5],ones(2,3)),3,t);\nassert(isequal(size(y),[7 2]) && max(abs(y(:,2)-15*exp(-2*t))) < 1e-13)\n[y,t] = initial(ss(-1,1,1,0),2,[1 3]);\nassert(y(1) == 2 && t(1) == 1 && abs(t(end)-2.98) < 1e-12 && abs(y(end)-2*exp(-1.98)) < 1e-13)\n[~,t] = initial(ss(-1,1,1,0),2,3);\nassert(t(1) == 0 && abs(t(end)-3) < 1e-12)\n");
 }
 
 #[test]
@@ -1832,4 +1832,15 @@ fn automatic_frequencies_recorded() {
     // The model and its numbers of frequencies in bode and nyquist, from MATLAB R2026b.
     holds("R = {tf(1,[1 1]) 55 114;tf(1,[1 2]) 48 108;tf(1,[1 7]) 56 114;tf(1,conv([1 1],[1 10])) 72 118;tf(1,[1 0.02 1]) 52 155;tf(1,[1 2 1 0]) 55 90;tf([1 0.1 7.5],[1 0.12 9 0 0]) 41 141;tf(3) 41 61;ss([-1 2;0 -3],[0;1],[1 0],0) 61 115;ss([-1 0;0 -100],[1;0],[1 1],0) 55 114;tf({1 1},{[1 1] [1 10]}) 72 118;tf([0.06 0.05],[1 -1.56 0.67],0.05) 53 127};\nfor r = R'\n  [~,~,w] = bode(r{1}); [~,~,v] = nyquist(r{1});\n  assert(isequal([numel(w) numel(v)],[r{2:3}]) && issorted(w) && issorted(v))\nend\n");
     holds("[~,~,w] = bode(tf(1,[1 1]));\nassert(max(abs(w(1:5)'./[0.01 0.02 0.023387769008569224 0.027349386959909551 0.03198205723721699]-1)) < 1e-12)\n[~,~,w] = nyquist(tf(1,[1 2 1 0]));\nassert(max(abs(w(1:4)'./[0.01 0.02 0.022737040231208289 0.025848649923779207]-1)) < 1e-12)\n");
+}
+
+#[test]
+fn automatic_times_recorded() {
+    // The model and its numbers of samples in step and impulse, from MATLAB R2026b.
+    holds("R = {tf(1,[1 0.01]) 127 127;tf(1,conv([1 1],[1 20])) 127 [];tf(1,[1 0.6 1]) 115 127;tf(1,[1 0.2 1]) 173 173;tf(1,[1 0.1 1]) 346 346;tf(1,[1 0 1]) 90001 90001;tf(1,[1 1 0]) 90001 [];tf([1 0],[1 1 0]) 127 127;tf([1 1000],conv([1 1],[1 1001])) 127 127;tf(0,[1 1]) 21 21;tf(1,[1 0.5],0.1) 21 21;tf(1,[1 -0.9],0.1) 58 58;tf([0.06 0.05],[1 -1.56 0.67],0.05) 35 35;tf(1,[1 -1],0.1) 900001 21;tf(2,1,0.1) 11 11;ss([-1 0;0 2],[1;0],[1 1],0) 127 127;ss([-1 0;0 -100],[1;1],[1 1e-3],0) 127 127};\nfor r = R'\n  [~,t] = step(r{1}); [~,v] = impulse(r{1});\n  assert(numel(t) == r{2} && (isempty(r{3}) || numel(v) == r{3}))\nend\n");
+    // Unstable responses stop after about 25 decades.
+    holds("R = {tf(1,[1 -1]) 1254;tf(1000,[1 -1]) 1217;tf(1,[1 -10]) 1267;tf(1,[1 -0.01]) 1229;tf(1,[1 -0.2 1]) 1837;tf(1,[1 -1.1],0.1) 602};\nfor r = R'\n  [~,t] = step(r{1});\n  assert(numel(t) == r{2})\nend\n");
+    holds("G = ss([-1 0;0 -100],[1;1],[1 1],0);\n[~,t] = initial(G,[1;0]); [~,v] = initial(G,[0;1]); [~,z] = initial(G,[0;0]);\nassert(numel(t) == 127 && numel(v) == 127 && abs(t(2)/v(2)-100) < 1e-6 && numel(z) == 21)\n");
+    // With a final time, the slowest mode does not choose the step.
+    holds("R = {tf(1,[1 1]) 10 110;tf(1,[1 1]) 1000 10858;tf(1,[1 0.02 1]) 100 319;tf(1,[1 1001 1000]) 20 218;tf(1,[1 0]) 3 101;tf(3) 2 101;tf([1 5],[1 2 10]) 50 544};\nfor r = R'\n  [~,t] = step(r{1:2});\n  assert(numel(t) == r{3} && abs(t(end)/r{2}-1) < 1e-12)\nend\n");
 }

@@ -10,7 +10,7 @@ use super::class::{entries, is_model, model_from};
 use super::convert::to_tf;
 use super::errors;
 use super::freqresp::Channel;
-use super::model::{is_zero, period, Model, Tf};
+use super::model::{is_zero, period, Model, Ss, Tf, ONE, ZERO};
 use super::plots;
 use super::ss_responses::{forced, response, Samples};
 use super::statespace;
@@ -96,28 +96,35 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         [t] => span(t)?,
         _ => return rt("Only one time argument can follow the models. Other options are not supported yet."),
     };
-    // The poles choose the times and tell a plot which responses settle.
-    let needed = nargout == 0 || !matches!(span, Span::Samples(..));
-    let poles = entries.iter().map(|e| if needed { e.poles() } else { Ok(Vec::new()) }).collect::<R<Vec<_>>>()?;
+    // The modes choose the times and tell a plot which responses settle.
     let given = matches!(span, Span::Samples(..));
-    let steps = entries.iter().zip(&poles).map(|(e, p)| if given { Ok(0.0) } else { resolution(e, p, input) }).collect::<R<Vec<_>>>()?;
-    let span = match span {
-        Span::Auto => {
+    let modes = entries.iter().map(|e| if given && nargout > 0 { Ok(Modes::default()) } else { modes(e, input) }).collect::<R<Vec<_>>>()?;
+    let mut steps: Vec<f64> = entries.iter().zip(&modes).map(|(e, m)| if given { 0.0 } else { m.step(e.model.ts()) }).collect();
+    let span = match (span, entries.as_slice()) {
+        (Span::Auto, [e]) if nargout > 0 => {
+            let steps = duration(it, e, input, &modes[0], steps[0])?.samples(1.15);
+            Span::Samples(0.0, modes[0].step(e.model.ts()), steps + 1)
+        }
+        (Span::Auto, _) => {
             // A plot ends sooner than the outputs when a response grows, to show how it starts.
-            let growth = if nargout == 0 { 1e3 } else { 1e25 };
-            let ends = entries.iter().zip(&poles).filter_map(|(e, p)| horizon(p, e.model.ts(), 0.003, growth));
-            let last = ends.reduce(f64::max).unwrap_or_else(|| poles.iter().map(|p| span_without_scale(p, input)).fold(0.0, f64::max));
+            let ends = entries.iter().zip(&modes).filter_map(|(e, m)| horizon(&m.shown, e.model.ts(), 0.003, 1e3));
+            let last = ends.reduce(f64::max).unwrap_or_else(|| modes.iter().map(|m| span_without_scale(&m.shown, input)).fold(0.0, f64::max));
             // Every system of a plot runs to the same final time; one alone keeps its own step.
             if let ([e], [dt]) = (entries.as_slice(), steps.as_slice()) { regular(last, *dt, e.model.ts()) } else { Span::To(0.0, last) }
         }
-        s => s,
+        (s @ Span::To(..), _) => {
+            // The slowest mode does not matter when the final time is known.
+            steps = entries.iter().zip(&modes).map(|(e, m)| m.widest_step(e.model.ts())).collect();
+            s
+        }
+        (s, _) => s,
     };
     let mut responses = Vec::with_capacity(entries.len());
     for (e, dt) in entries.iter().zip(steps) {
         responses.push(respond(it, input, &e.model, dt, &span, nargout > 2)?);
     }
     if nargout == 0 {
-        plots::responses(it, input, &entries, &poles, &responses)?;
+        plots::responses(it, input, &entries, &modes.iter().map(|m| m.shown.clone()).collect::<Vec<_>>(), &responses)?;
         return Ok(Vec::new());
     }
     let (ny, nu) = entries[0].model.size();
@@ -266,43 +273,173 @@ fn regular(last: f64, dt: f64, ts: f64) -> Span {
     Span::Samples(0.0, dt, (last / dt).round() as usize + 1)
 }
 
-/// The step that shows how the response of a model starts and turns.
-fn resolution(e: &Entry, poles: &[C], input: Input) -> R<f64> {
+/// The modes of a model that can be seen in a response.
+#[derive(Default)]
+struct Modes {
+    /// Their poles, integrators included.
+    shown: Vec<C>,
+    channels: Vec<ChannelModes>,
+}
+
+struct ChannelModes {
+    /// The poles that are neither integrators nor at z = 0, and the size of their parts.
+    parts: Vec<(C, f64)>,
+    /// Whether the channel has poles at all.
+    dynamic: bool,
+    /// Whether slower modes than these were left out.
+    slower: bool,
+    integrators: usize,
+    /// What the response settles at, if it does.
+    level: f64,
+}
+
+/// A mode is left out when its part of the response is less than this beside the largest one. The
+/// steps recorded from MATLAB R2026b show parts of 0.1 and leave out parts of 0.05.
+const SMALLEST_PART: f64 = 0.07;
+
+fn modes(e: &Entry, input: Input) -> R<Modes> {
     let ts = e.model.ts();
-    if ts != 0.0 {
-        return Ok(period(ts));
-    }
-    let sizes = || poles.iter().map(|p| p.abs()).filter(|r| *r > 0.0);
-    // A step may hardly move the fast modes, which then need no samples of their own.
-    let apart = sizes().fold(0.0, f64::max) > 2.0 * sizes().fold(f64::INFINITY, f64::min);
-    let visible = if input == Input::Step && apart { visible_poles(e)? } else { Vec::new() };
-    Ok(finest(if visible.is_empty() { poles } else { &visible }))
-}
-
-/// A hundredth of the time in which the slowest of the modes falls to 1 %, a fiftieth of that of
-/// the fastest one or a twentieth of a period, whichever is least. This rule gives all the steps
-/// recorded from MATLAB R2026b, and that of the example of `stepinfo` in the documentation.
-fn finest(poles: &[C]) -> f64 {
-    let size = poles.iter().map(|p| p.abs()).fold(0.0, f64::max);
-    let rates = || poles.iter().map(|p| p.re.abs()).filter(|r| *r > 1e-7 * size);
-    let (slowest, fastest) = (rates().fold(f64::INFINITY, f64::min), rates().fold(0.0, f64::max));
-    let decay = if fastest > 0.0 { 100f64.ln() / 100.0 / slowest.max(fastest / 2.0) } else { f64::INFINITY };
-    // Integrators and gains have no time scale of their own.
-    if size > 0.0 { decay.min(PI / 10.0 / size) } else { 0.01 }
-}
-
-/// The poles whose part of the step response of some channel is not small beside the largest one,
-/// or grows.
-fn visible_poles(e: &Entry) -> R<Vec<C>> {
-    let mut visible = Vec::new();
-    for c in Channel::all(e)? {
-        let parts = c.step_parts();
-        let largest = parts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-        if largest.is_finite() {
-            visible.extend(parts.iter().filter(|p| p.1 >= largest + 0.03f64.ln() || p.0.re > 0.0).map(|p| p.0));
+    // An initial state acts like an impulse that enters through it.
+    let started;
+    let e = match (input, &e.model) {
+        (Input::Initial(x0), Model::Ss(m)) => {
+            let b = Matrix::new(x0.len(), 1, match &m.e {
+                None => x0.to_vec(),
+                Some(e) => (0..x0.len()).map(|i| (0..x0.len()).map(|j| e.data[i + j * x0.len()] * x0[j]).sum()).collect(),
+            });
+            started = Entry { model: Model::Ss(Ss { b, d: Matrix::zeros(m.d.rows(), 1), ..m.clone() }), style: None };
+            &started
         }
+        _ => e,
+    };
+    let step = input == Input::Step;
+    let mut all = Modes::default();
+    for c in Channel::all(e)? {
+        let parts = c.parts(step);
+        let largest = parts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let grows = |p: &C| continuous(*p, ts).re > 0.0;
+        let seen = |p: &&(C, f64)| largest.is_finite() && p.1 >= largest + if grows(&p.0) { 1e-10f64 } else { SMALLEST_PART }.ln();
+        let kept: Vec<(C, f64)> = parts.iter().filter(seen).map(|p| (p.0, p.1.exp())).collect();
+        let rate = |p: &C| -continuous(*p, ts).re;
+        let slowest = kept.iter().map(|p| rate(&p.0)).fold(f64::INFINITY, f64::min);
+        let (integrators, left) = if c.is_nothing() { (0, 0.0) } else { c.integrators() };
+        all.shown.extend(kept.iter().map(|p| p.0));
+        all.shown.extend(vec![if ts == 0.0 { ZERO } else { ONE }; integrators]);
+        all.channels.push(ChannelModes {
+            dynamic: if let Model::Ss(m) = &e.model { m.order() > 0 } else { c.is_dynamic() },
+            slower: parts.iter().any(|p| p.1.is_finite() && rate(&p.0) < slowest),
+            parts: kept,
+            integrators,
+            level: match (step, integrators) {
+                (true, 0) => left,
+                (false, 1) => if ts == 0.0 { left } else { left / period(ts) },
+                _ => 0.0,
+            },
+        });
     }
-    Ok(visible)
+    Ok(all)
+}
+
+impl Modes {
+    /// The step that shows how the response starts and turns: a hundredth of the time in which the
+    /// slowest of the modes falls to 1 %, a fiftieth of that of the fastest one or a twentieth of a
+    /// period, whichever is least, but not much less than the first. This rule gives the steps
+    /// recorded from MATLAB R2026b, and that of the example of `stepinfo` in the documentation.
+    fn step(&self, ts: f64) -> f64 {
+        let slowest = self.shown.iter().map(|p| p.re.abs()).fold(f64::INFINITY, f64::min);
+        self.step_with(ts, slowest)
+    }
+
+    /// The same without looking at the slowest mode, for a final time that is given. Without any
+    /// time scale the step can be as large as that.
+    fn widest_step(&self, ts: f64) -> f64 {
+        if ts == 0.0 && self.shown.iter().all(is_zero) { f64::INFINITY } else { self.step_with(ts, 0.0) }
+    }
+
+    fn step_with(&self, ts: f64, slowest: f64) -> f64 {
+        if ts != 0.0 {
+            return period(ts);
+        }
+        let size = self.shown.iter().map(|p| p.abs()).fold(0.0, f64::max);
+        let fastest = self.shown.iter().map(|p| p.re.abs()).fold(0.0, f64::max);
+        let slowest = if slowest > 1e-7 * size { slowest } else { 0.0 };
+        // Integrators and gains have no time scale of their own.
+        if size == 0.0 {
+            return 0.01;
+        }
+        let of = |rate: f64| if rate > 0.0 { 100f64.ln() / 100.0 / rate } else { f64::INFINITY };
+        let step = of(slowest.max(fastest / 2.0)).min(PI / 10.0 / size);
+        // Little of the decay is seen beside something that grows.
+        let most = if self.shown.iter().any(|p| p.re > 0.0) { 10.0 } else { 500.0 };
+        step.max(if slowest > 0.0 { of(slowest) / most } else { 0.0 })
+    }
+}
+
+/// How many steps it takes to see a response.
+struct Duration {
+    steps: f64,
+    /// Whether the steps are those until it settles, after which it goes on for a while.
+    settles: bool,
+}
+
+impl Duration {
+    /// The number of steps when the response runs `more` times as long as it takes to settle.
+    fn samples(&self, more: f64) -> usize {
+        (if self.settles { more * self.steps } else { self.steps }).floor() as usize
+    }
+}
+
+/// The steps of `dt` until a response stays within 1 % of its range around its final value, in
+/// tens; or until an unstable one is out of sight. The numbers recorded from MATLAB R2026b follow
+/// this rule for one mode or a pair and are up to a third larger for some sums of modes.
+fn duration(it: &mut Interpreter, e: &Entry, input: Input, modes: &Modes, dt: f64) -> R<Duration> {
+    let ts = e.model.ts();
+    let step = input == Input::Step;
+    let fixed = |steps: f64| Ok(Duration { steps, settles: false });
+    if modes.channels.iter().all(|c| !c.dynamic) {
+        return fixed(if ts == 0.0 { 49.0 } else { 10.0 });
+    }
+    let most = if ts == 0.0 { 90_000.0 } else { 900_000.0 };
+    let rate = |p: &C| -continuous(*p, ts).re;
+    let still = |p: &C| rate(p).abs() <= 1e-7 * continuous(*p, ts).abs();
+    let parts = || modes.channels.iter().flat_map(|c| &c.parts);
+    // An unstable response grows by 25 decades, and by a quarter of a decade less for each decade
+    // that it starts above 1.
+    let growth = parts().filter(|p| !still(&p.0) && rate(&p.0) < 0.0).map(|p| {
+        let decade = 10f64.ln() / -rate(&p.0) / dt;
+        decade * (25.0 - 0.25 * p.1.log10()) + 3.8
+    });
+    if let Some(steps) = growth.reduce(f64::min) {
+        return fixed(steps.min(most));
+    }
+    let unbounded = |c: &ChannelModes| c.integrators > if step { 0 } else { 1 };
+    if modes.channels.iter().any(unbounded) || parts().any(|p| still(&p.0)) {
+        return fixed(most);
+    }
+    // The time in which the slowest mode falls to 1 %.
+    let tens = |steps: f64| 10.0 * (steps / 10.0 - 1e-9).ceil();
+    let alone = |c: &ChannelModes| c.parts.iter().map(|p| 100f64.ln() / rate(&p.0) / dt).fold(0.0, f64::max);
+    let mut count = 2.0 * tens(modes.channels.iter().map(alone).fold(10.0, f64::max));
+    if parts().next().is_none() {
+        return fixed(20.0);
+    }
+    loop {
+        count = count.min(most);
+        let r = respond(it, input, &e.model, dt, &Span::Samples(0.0, dt, count as usize + 1), false)?;
+        let mut steps = 0.0f64;
+        for (c, y) in modes.channels.iter().zip(&r.y) {
+            let level = if c.slower { y[y.len() - 1] } else { c.level };
+            let (low, high) = y.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+            let last = y.iter().rposition(|v| (v - level).abs() > 0.01 * (1.0 - 1e-6) * (high - low)).map_or(0.0, |k| k as f64 + 1.0);
+            let first = alone(c);
+            steps = steps.max(if last < first - 3.0 { tens(first) } else { tens(last.max(first) + 1.0) });
+        }
+        if steps <= 0.9 * count || count >= most {
+            let steps = steps.min(most);
+            return Ok(if ts != 0.0 && steps < 20.0 { Duration { steps: 20.0, settles: false } } else { Duration { steps, settles: steps < most } });
+        }
+        count *= 2.0;
+    }
 }
 
 // ---- simulation ----------------------------------------------------------------------------
@@ -318,9 +455,10 @@ fn respond(it: &mut Interpreter, input: Input, m: &Model, dt: f64, span: &Span, 
         }
         Span::To(start, last) => {
             let length = last - start;
-            let count = if ts == 0.0 { (length / dt * (1.0 - 1e-12)).ceil().clamp(100.0, MOST_SAMPLES) } else { (length / dt * (1.0 + 1e-12)).floor() };
-            // A continuous response ends exactly at the final time.
-            (start, 0.0, if ts == 0.0 { length / count } else { dt }, count as usize + 1)
+            // The step divides the time from t = 0, so that a response from there ends exactly at the
+            // final time.
+            let dt = if ts == 0.0 { last / (last / dt).round().clamp(100.0, MOST_SAMPLES) } else { dt };
+            (start, 0.0, dt, (length / dt * (1.0 + 1e-12)).floor() as usize + 1)
         }
         Span::Auto => unreachable!("replaced by a final time"),
     };
@@ -611,13 +749,13 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
             let m = &e.model;
             let ts = m.ts();
             (ny, nu) = m.size();
-            let p = e.poles()?;
-            if is_stable(&p, ts) {
-                // Far enough for the smallest error that is asked about.
-                let last = horizon(&p, ts, limits.settling.clamp(1e-10, 0.02) / 100.0, 1.0).unwrap_or(1.0);
-                // The peak and the crossings are read off the same samples as in MATLAB.
-                let dt = resolution(&e, &p, Input::Step)?;
-                let r = respond(it, Input::Step, m, dt, &regular(last, dt, ts), false)?;
+            let modes = modes(&e, Input::Step)?;
+            if is_stable(&modes.shown, ts) {
+                // The characteristics are read off the same samples as in MATLAB, which simulates
+                // for longer than `step` does.
+                let dt = modes.step(ts);
+                let steps = duration(it, &e, Input::Step, &modes, dt)?.samples(1.45);
+                let r = respond(it, Input::Step, m, dt, &Span::Samples(0.0, dt, steps + 1), false)?;
                 for (y, last) in r.y.iter().zip(e.dc_gains()?) {
                     table.push(characteristics(&r.t, y, 0.0, last.re, &limits, ts == 0.0));
                 }

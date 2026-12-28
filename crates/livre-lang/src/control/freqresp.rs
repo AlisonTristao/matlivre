@@ -7,7 +7,7 @@
 
 use super::analysis::{continuous, factored_at, ratio_at};
 use super::errors;
-use super::model::{is_zero, leading, period, Model, ONE};
+use super::model::{is_zero, leading, period, Model, ONE, ZERO};
 use super::plots;
 use super::ss_responses::Sampler;
 use super::statespace;
@@ -221,17 +221,59 @@ impl<'a> Channel<'a> {
         own + 360.0 * ((total.to_degrees() - own) / 360.0).round()
     }
 
-    /// Each pole with the logarithm of the size of its part of the step response, which is a term of
-    /// the partial fractions. A multiple pole, whose terms have no size of their own, counts as
-    /// poles that are a tenth of their size apart.
-    pub fn step_parts(&self) -> Vec<(C, f64)> {
+    /// Each pole with the logarithm of the size of its part of the impulse response or, with `step`,
+    /// of the step response, which is a term of the partial fractions. A multiple pole, whose terms
+    /// have no size of their own, counts as poles that are a tenth of their size apart. Integrators
+    /// and poles at z = 0 are left out.
+    pub fn parts(&self, step: bool) -> Vec<(C, f64)> {
+        let (ts, unit) = (self.ts, period(self.ts));
+        let still = |p: &C| self.is_integrator(p) || (ts != 0.0 && is_zero(p));
         let part = |(i, p): (usize, &C)| {
             let zeros: f64 = self.zeros.iter().map(|z| p.sub(*z).abs().ln()).sum();
             let others = self.poles.iter().enumerate().filter(|(j, _)| *j != i);
             let poles: f64 = others.map(|(_, q)| p.sub(*q).abs().max(0.1 * p.abs()).ln()).sum();
-            (*p, self.k.abs().ln() + zeros - poles - p.abs().ln())
+            // The step adds a pole at s = 0 or z = 1; a discrete impulse has the height 1/ts.
+            let input = match (step, ts == 0.0) {
+                (true, true) => -p.abs().ln(),
+                (true, false) => p.abs().ln() - p.sub(ONE).abs().ln(),
+                (false, true) => 0.0,
+                (false, false) => -unit.ln(),
+            };
+            // The parts of a pair add up.
+            let pair = if p.im != 0.0 { std::f64::consts::LN_2 } else { 0.0 };
+            (*p, self.k.abs().ln() + zeros - poles + input + pair)
         };
-        self.poles.iter().enumerate().filter(|(_, p)| !is_zero(p)).map(part).collect()
+        self.poles.iter().enumerate().filter(|(_, p)| !still(p)).map(part).collect()
+    }
+
+    /// Whether a zero or pole is at s = 0 or z = 1, apart from rounding errors.
+    fn is_integrator(&self, r: &C) -> bool {
+        if self.ts != 0.0 {
+            return r.sub(ONE).abs() < 1e-10;
+        }
+        r.abs() <= 1e-10 * self.zeros.iter().chain(&self.poles).map(|r| r.abs()).fold(0.0, f64::max)
+    }
+
+    /// Whether the channel has poles.
+    pub fn is_dynamic(&self) -> bool {
+        !self.poles.is_empty()
+    }
+
+    /// Whether the response is zero.
+    pub fn is_nothing(&self) -> bool {
+        is_zero(&self.k)
+    }
+
+    /// The number of integrators that no zero cancels, and the gain that is left without them: what
+    /// a step settles at when there is none, and an impulse of unit area when there is one.
+    pub fn integrators(&self) -> (usize, f64) {
+        let place = if self.ts == 0.0 { ZERO } else { ONE };
+        let still = |r: &&C| self.is_integrator(r);
+        let (up, down) = (self.poles.iter().filter(still).count(), self.zeros.iter().filter(still).count());
+        let product = |all: &[C]| all.iter().filter(|r| !still(r)).fold(ONE, |v, r| v.mul(place.sub(*r)));
+        // More zeros than poles there take the constant part away.
+        let left = if down > up { ZERO } else { self.k.mul(product(&self.zeros)).div(product(&self.poles)) };
+        (up.saturating_sub(down), left.re)
     }
 
     /// For a response that grows without bound, its size between the slowest and the fastest zero
