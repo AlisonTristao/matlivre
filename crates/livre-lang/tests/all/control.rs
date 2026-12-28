@@ -376,6 +376,54 @@ fn display_of_channel_names() {
 }
 
 #[test]
+fn states_have_names() {
+    assert_eq!(
+        body("ss([0 1;-2 -3],[0;1],[1 0],0,'StateName',{'position','v'})"),
+        [
+            "  A =",
+            "             position         v",
+            "   position         0         1",
+            "   v               -2        -3",
+            "",
+            "  B =",
+            "             u1",
+            "   position   0",
+            "   v          1",
+            "",
+            "  C =",
+            "       position         v",
+            "   y1         1         0",
+            "",
+            "  D =",
+            "       u1",
+            "   y1   0",
+            "",
+            "Continuous-time state-space model."
+        ]
+    );
+    // The states of a result are those of the models one after the other.
+    let models = "S = ss(-1,1,1,0,'StateName','a','StateUnit','m'); T = ss(-2,1,1,1,'StateName','b'); U = ss(-3,1,1,0);\n";
+    for (result, states) in [
+        ("S+T", "'a';'b'"),
+        ("S*T", "'a';'b'"),
+        ("series(S,T)", "'b';'a'"),
+        ("feedback(S,T)", "'a';'b'"),
+        ("[S U T]", "'a';'';'b'"),
+        ("append(S,5,T)", "'a';'b'"),
+        ("S+tf(1,[1 2 3])", "'a';'';''"),
+        ("2*S", "'a'"),
+        ("S(1,1)", "'a'"),
+        ("ss(S)", "'a'"),
+        ("ss2ss(S,3)", "''"),
+        ("S'", "''"),
+        ("set(S,'A',-eye(2),'B',[1;1],'C',[1 1])", "'';''"),
+    ] {
+        holds(&format!("{models}R = {result};\nassert(isequal(R.StateName,{{{states}}}))\n"));
+    }
+    holds(&format!("{models}R = S+T;\nassert(isequal(R.StateUnit,{{'m';''}}))\nassert(isempty(tf(S).Name))\n"));
+}
+
+#[test]
 fn tf_set() {
     holds("h = tf(1,[1 2]);\nset(h,'num',[1 2],'den',[1 3 4]);\n[n,d] = tfdata(h,'v');\nassert(isequal(n,[0 1 2]) && isequal(d,[1 3 4]))\n");
     holds("h = tf(1,[1 2]);\nk = set(h,'Ts',0.1);\nassert(h.Ts == 0 && k.Ts == 0.1)\n");
@@ -1257,7 +1305,7 @@ fn ss_refuses_wrong_input() {
         ("ss({1})", "numeric matrix or a model"),
         ("ss(1,1,1,0,-2)", "\"Ts\" property"),
         ("ss(1,1,1,0,'Variable','s')", "matches the identifier \"Variable\""),
-        ("ss(1,1,1,0,'StateName','x')", "not supported yet"),
+        ("ss(1,1,1,0,'StateName',{'x','v'})", "one text for each"),
         ("ss(tf(1,[1 1]),'min')", "not supported yet"),
         ("G.foo", "class 'ss'"),
         ("G.Variable", "class 'ss'"),

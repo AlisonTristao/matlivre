@@ -232,7 +232,8 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
             it.emit(OutputKind::Text(super::display::body(o, &m) + "\n"));
             Vec::new()
         }
-        other if statespace::METHODS.contains(&other) => statespace::method(other, m, rest)?.into_iter().map(|v| metadata::kept(o, v)).collect(),
+        "ss2ss" => statespace::method("ss2ss", m, rest)?.into_iter().map(|v| metadata::with_new_states(o, v)).collect(),
+        other if statespace::METHODS.contains(&other) => statespace::method(other, m, rest)?,
         other if analysis::METHODS.contains(&other) => analysis::method(it, other, &m, rest, wanted)?,
         other => access::method(it, other, o, &m, rest, wanted)?,
     };

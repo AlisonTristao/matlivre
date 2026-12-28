@@ -110,8 +110,7 @@ fn matrices(m: &Ss, o: &Object, out: &mut Vec<String>) {
         let names = metadata::names(o, property);
         (0..count).map(|i| names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("{letter}{}", i + 1))).collect::<Vec<_>>()
     };
-    let states: Vec<String> = (1..=m.order()).map(|i| format!("x{i}")).collect();
-    let (inputs, outputs) = (named("InputName", 'u', m.d.cols()), named("OutputName", 'y', m.d.rows()));
+    let (states, inputs, outputs) = (named("StateName", 'x', m.order()), named("InputName", 'u', m.d.cols()), named("OutputName", 'y', m.d.rows()));
     let all = [("A", &m.a, &states, &states), ("B", &m.b, &states, &inputs), ("C", &m.c, &outputs, &states), ("D", &m.d, &outputs, &inputs)];
     let e = m.e.as_ref().map(|e| ("E", e, &states, &states));
     for (name, m, rows, cols) in all[if m.order() == 0 { 3 } else { 0 }..].iter().chain(&e) {
