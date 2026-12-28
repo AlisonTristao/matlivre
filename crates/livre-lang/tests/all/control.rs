@@ -851,7 +851,7 @@ fn frequency_functions_refuse_wrong_input() {
         ("bandwidth(G,3);", "negative value expressed in dB"),
         ("bandwidth(tf(ones(2)));", "must be a SISO model"),
         ("margin(tf(ones(2)));", "requires a SISO model"),
-        ("margin('a');", "needs"),
+        ("margin('a');", "Not enough input arguments."),
         ("margin([1 2],[1 2],1);", "same number of entries"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));

@@ -2,6 +2,7 @@
 
 use super::analysis::is_stable;
 use super::class::is_model;
+use super::errors;
 use super::freqresp::{crossing, loci, nyquist_frequency, sweep, Channel, Purpose, Sweep};
 use super::convert::to_tf;
 use super::model::{Model, Ss, Tf};
@@ -43,7 +44,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             let sweep = match rest {
                 [] => Sweep::Auto,
                 [w] if nargout == 0 => sweep(w)?,
-                _ => return rt("Too many input arguments."),
+                _ => return rt_id("Control:analysis:margin5", "Invalid syntax. Use [...]=MARGIN(SYS) or [...]=MARGIN(SYS,Focus=[FMIN,FMAX])."),
             };
             let found = of_model(&entry)?;
             if !closed_loop_is_stable(&entry.model)? {
@@ -69,6 +70,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             }
             of_data(&mag.data, &phase.data, &w.data)
         }
+        [_] => return errors::too_few_inputs(),
         _ => return rt("margin needs a tf, zpk or ss model, or the magnitude, the phase and the frequencies of a response."),
     };
     Ok(Some([found.gm, found.pm, found.wcg, found.wcp].map(Value::num).to_vec()))
@@ -87,6 +89,10 @@ fn closed_loop_is_stable(m: &Model) -> R<bool> {
         }
     };
     let characteristic: Vec<C> = m.num[0].iter().zip(&m.den[0]).map(|(n, d)| n.add(*d)).collect();
+    // The loop has no solution when 1 + G is zero.
+    if characteristic.iter().all(|c| c.abs() == 0.0) {
+        return Ok(false);
+    }
     Ok(is_stable(&roots_matlab(&characteristic)?, m.ts))
 }
 
@@ -101,9 +107,9 @@ fn closest(gains: Vec<(f64, f64)>, phases: Vec<(f64, f64)>) -> Margins {
     Margins { gm, pm, wcg, wcp }
 }
 
-/// How far a phase in degrees is from -180, from -180 up to 180.
+/// How far a phase in degrees is from -180, above -180 up to 180.
 fn phase_margin(phase: f64) -> f64 {
-    phase.rem_euclid(360.0) - 180.0
+    180.0 - (-phase).rem_euclid(360.0)
 }
 
 fn of_model(e: &Entry) -> R<Margins> {
