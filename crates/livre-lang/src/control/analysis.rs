@@ -4,6 +4,7 @@
 use super::class::matrix_of;
 use super::model::{is_zero, leading, period, real_factors, Model, Tf, Zpk, ONE, ZERO};
 use super::statespace;
+use super::transmission::transmission_zeros;
 use crate::builtins::{m_arg, Ret};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
@@ -62,7 +63,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
     }
     match which {
         "pole" => Ok(vec![col_value(&all_poles(m)?)]),
-        "zero" => zero(m),
+        "zero" => zero(it, m),
         "dcgain" => match m {
             Model::Ss(m) => Ok(vec![Value::Num(statespace::dc_gain(m)?)]),
             m => Ok(vec![each_channel(m, |n, d, ts| dc_gain(n, d, ts), factored_dc_gain)]),
@@ -112,10 +113,17 @@ pub(crate) fn is_stable(poles: &[C], ts: f64) -> bool {
     poles.iter().all(|p| if ts == 0.0 { p.re < 0.0 } else { p.abs() < 1.0 })
 }
 
-/// `[z,gain] = zero(G)`: the gain is the one of the zero-pole-gain form.
-fn zero(m: &Model) -> R<Vec<Value>> {
+/// `[z,gain] = zero(G)`: the gain is the one of the zero-pole-gain form. A model with several
+/// inputs or outputs has transmission zeros instead, and no gain.
+fn zero(it: &mut Interpreter, m: &Model) -> R<Vec<Value>> {
     if m.size() != (1, 1) {
-        return rt("zero needs a model with one input and one output.");
+        it.emit_warning("Use TZERO to compute the transmission zeros of a SISO or MIMO model.".into(), "Control:analysis:zero4".into());
+        let z = match m {
+            Model::Tf(m) => transmission_zeros(&statespace::from_tf(m)?),
+            Model::Zpk(m) => transmission_zeros(&statespace::from_zpk(m)?),
+            Model::Ss(m) => transmission_zeros(m),
+        };
+        return Ok(vec![col_value(&z?), Value::empty()]);
     }
     let (zeros, gain) = match m {
         Model::Tf(m) => (col_value(&roots_matlab(&m.num[0])?), leading(&m.num[0]).div(leading(&m.den[0]))),

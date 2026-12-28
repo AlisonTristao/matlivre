@@ -84,7 +84,7 @@ pub(crate) fn is_finite(m: &Matrix) -> bool {
 // ---- poles and values ----------------------------------------------------------------------
 
 /// The eigenvalues of a square matrix, those of a real one in the order MATLAB gives them.
-fn eigenvalues(a: &Matrix) -> R<Vec<C>> {
+pub(super) fn eigenvalues(a: &Matrix) -> R<Vec<C>> {
     if !is_finite(a) {
         return rt("The matrices of the model must not contain NaN or Inf.");
     }
@@ -517,7 +517,7 @@ pub(super) fn balance<T: Num>(a: &mut [T], n: usize) -> Vec<f64> {
     scale
 }
 
-fn norm<T: Num>(v: &[T]) -> f64 {
+pub(super) fn norm<T: Num>(v: &[T]) -> f64 {
     let largest = v.iter().fold(0.0, |s: f64, x| s.max(x.abs()));
     if largest == 0.0 { 0.0 } else { largest * v.iter().map(|x| (x.abs() / largest).powi(2)).sum::<f64>().sqrt() }
 }

@@ -23,6 +23,7 @@ pub mod ss_interconnect;
 pub mod ss_responses;
 pub mod statespace;
 pub mod timeresp;
+pub mod transmission;
 pub mod zpk_interconnect;
 
 use crate::builtins::Ret;

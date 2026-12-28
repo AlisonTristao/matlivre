@@ -194,7 +194,7 @@ fn sum(a: &Ss, b: &Ss) -> R<Ss> {
 }
 
 /// a*b, where the outputs of `b` are the inputs of `a`.
-fn product(a: &Ss, b: &Ss) -> R<Ss> {
+pub(super) fn product(a: &Ss, b: &Ss) -> R<Ss> {
     let ((ay, au), (by, bu)) = (size(a), size(b));
     // A model of one channel multiplies every entry. It is repeated along the outputs or along the
     // inputs of the other model, whichever are fewer.

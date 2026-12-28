@@ -315,6 +315,18 @@ fn pole_and_zero() {
 }
 
 #[test]
+fn zeros_of_several_channels() {
+    // As recorded from MATLAB in the difftest cases `analysis` and `errors_responses`.
+    holds("lastwarn('');\nM = tf({1 2;3 4},{[1 1] [1 0.5 4];[1 2] [1 3]});\nz = [-2.1881;0.5940+1.1166i;0.5940-1.1166i];\nfor G = {M, zpk(M), ss(M)}\n  assert(norm(zero(G{1})-z) < 1e-4)\nend\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:analysis:zero4'))\n[z,k] = zero(tf({1 2},[1 1]));\nassert(isequal(size(z),[0 1]) && isempty(k))\n");
+    // Where the value of the model loses rank, for as many inputs as outputs.
+    holds("rng(7);\nfor n = [1 4 7]\n  for d = [0 1]\n    G = ss(randn(n)-n*eye(n),randn(n,2),randn(2,n),d*randn(2));\n    z = zero(G);\n    assert(numel(z) == max(0,n-2+2*d))\n    for x = z.'\n      assert(min(svd(evalfr(G,x))) < 1e-11*norm(evalfr(G,x)))\n    end\n  end\nend\n");
+    // More outputs than inputs, or more inputs: a common factor is a zero.
+    holds("g = tf([1 3],[1 1]); P = ss(-2,1,[1;2],[1;0]);\nz = zero(P*g); w = zero(g*P.');\nassert(numel(z) == 1 && abs(z+3) < 1e-13 && numel(w) == 1 && abs(w+3) < 1e-13)\n");
+    // Blocks on a diagonal keep their own zeros, also with an improper one.
+    holds("s = tf('s');\nz = zero(append((s+1)/(s+2),(s-3)*(s+4)/(s+5)^3));\nassert(norm(sort(z)-[-4;-1;3]) < 1e-12)\nz = zero(append((s+1)*(s-6),(s-3)/(s+5)));\nassert(norm(sort(z)-[-1;3;6]) < 1e-11)\nz = zero(ss(1i,1,1,0)*ss(eye(2))*ss(tf([1 -2i],[1 1])));\nassert(numel(z) == 2 && max(abs(z-2i)) < 1e-7)\n");
+}
+
+#[test]
 fn dcgain_and_evalfr() {
     // The examples of the reference pages.
     holds("H = tf({1 [1 -1];1 [1 2]},{1 [1 1 3];[1 1] [1 -3]});\nassert(max(max(abs(dcgain(H)-[1 -1/3;1 -2/3]))) < 1e-12)\nH = tf([1 -1],[1 1 1],-1);\nassert(abs(evalfr(H,1+1i)-(0.2308+0.1538i)) < 1e-4)\n");
@@ -1106,6 +1118,7 @@ fn ss_arithmetic_and_responses_refuse_wrong_input() {
         ("bode(ss(NaN,1,1,0))", "NaN or Inf"),
         ("step(ss(0.5,1,1,0,0.1),0:0.2:1)", "sample time"),
         ("bandwidth(ss(ones(2)))", "one input and one output"),
+        ("zero(ss(-1,[NaN 1],1,[0 0]))", "NaN or Inf"),
         ("margin(ss(ones(2)))", "one input and one output"),
     ] {
         let out = shown(&format!("G = ss(-1,1,1,0);\n{src};"));
