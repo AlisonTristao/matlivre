@@ -760,7 +760,7 @@ fn bode_against_formulas() {
 
 #[test]
 fn bode_frequencies() {
-    holds("H = tf([1 0.1 7.5],[1 0.12 9 0 0]);\n[mag,phase,w] = bode(H);\nassert(issorted(w) && w(1) <= 0.3 && w(end) >= 30 && isequal(size(mag),[1 1 numel(w)]) && all(isfinite(phase(:))))\n[~,~,w] = bode(H,{1,100});\nassert(w(1) == 1 && w(end) == 100)\n");
+    holds("H = tf([1 0.1 7.5],[1 0.12 9 0 0]);\n[mag,phase,w] = bode(H);\nassert(issorted(w) && w(1) == 1 && w(end) == 10 && isequal(size(mag),[1 1 numel(w)]) && all(isfinite(phase(:))))\n[~,~,w] = bode(H,{1,100});\nassert(w(1) == 1 && w(end) == 100)\n");
     // The resonance of 1/(s^2+2*z*s+1) is on the grid: its peak is 1/(2 z sqrt(1-z^2)).
     holds("for z = [1e-3 1e-2]\n  m = bode(tf(1,[1 2*z 1]));\n  assert(abs(max(m(:))*2*z*sqrt(1-z^2)-1) < 1e-3)\nend\n");
     // Ranges recorded from MATLAB R2026b.
@@ -1823,4 +1823,13 @@ fn changing_channels_refuses_wrong_input() {
     }
     // The model is left as it was.
     holds("G = tf({1 2;3 4},[1 1]);\ntry\n  G(1,1) = tf(1,[1 1],0.1);\ncatch\nend\nassert(isequal(dcgain(G),[1 2;3 4]))\n");
+}
+
+// Times and frequencies
+
+#[test]
+fn automatic_frequencies_recorded() {
+    // The model and its numbers of frequencies in bode and nyquist, from MATLAB R2026b.
+    holds("R = {tf(1,[1 1]) 55 114;tf(1,[1 2]) 48 108;tf(1,[1 7]) 56 114;tf(1,conv([1 1],[1 10])) 72 118;tf(1,[1 0.02 1]) 52 155;tf(1,[1 2 1 0]) 55 90;tf([1 0.1 7.5],[1 0.12 9 0 0]) 41 141;tf(3) 41 61;ss([-1 2;0 -3],[0;1],[1 0],0) 61 115;ss([-1 0;0 -100],[1;0],[1 1],0) 55 114;tf({1 1},{[1 1] [1 10]}) 72 118;tf([0.06 0.05],[1 -1.56 0.67],0.05) 53 127};\nfor r = R'\n  [~,~,w] = bode(r{1}); [~,~,v] = nyquist(r{1});\n  assert(isequal([numel(w) numel(v)],[r{2:3}]) && issorted(w) && issorted(v))\nend\n");
+    holds("[~,~,w] = bode(tf(1,[1 1]));\nassert(max(abs(w(1:5)'./[0.01 0.02 0.023387769008569224 0.027349386959909551 0.03198205723721699]-1)) < 1e-12)\n[~,~,w] = nyquist(tf(1,[1 2 1 0]));\nassert(max(abs(w(1:4)'./[0.01 0.02 0.022737040231208289 0.025848649923779207]-1)) < 1e-12)\n");
 }

@@ -2,7 +2,7 @@
 
 use super::analysis::is_stable;
 use super::class::is_model;
-use super::freqresp::{crossing, loci, nyquist_frequency, sweep, Channel, Sweep};
+use super::freqresp::{crossing, loci, nyquist_frequency, sweep, Channel, Purpose, Sweep};
 use super::convert::to_tf;
 use super::model::{Model, Ss, Tf};
 use super::plots;
@@ -51,7 +51,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
             }
             if nargout == 0 {
                 let entries = [entry];
-                let loci = loci(&entries, &sweep, true, false)?;
+                let loci = loci(&entries, &sweep, true, Purpose::Plot)?;
                 plots::bode(it, &entries, &loci, Some(&found))?;
                 return Ok(Some(Vec::new()));
             }
@@ -108,7 +108,7 @@ fn phase_margin(phase: f64) -> f64 {
 
 fn of_model(e: &Entry) -> R<Margins> {
     let c = Channel::all(e)?.swap_remove(0);
-    let w = c.wide_grid(1.0);
+    let w = c.wide_grid(1.0)?;
     let h = w.iter().map(|&w| c.at(w)).collect::<R<Vec<C>>>()?;
     let (mut gains, mut phases) = (Vec::new(), Vec::new());
     // The ends of the range: w = 0, and the Nyquist frequency or infinity.
