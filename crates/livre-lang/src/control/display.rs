@@ -2,7 +2,7 @@
 //! (`zpk`), or the matrices (`ss`), then the sample time and the kind of model.
 
 use super::class::{is_model, model_from};
-use super::model::{is_zero, real_factors, Model, Ss, Variable, ONE};
+use super::model::{is_zero, leading, real_factors, Model, Ss, Variable, ZERO};
 use crate::class::Object;
 use crate::cplx::C;
 use crate::display::fmt_g;
@@ -10,6 +10,9 @@ use crate::value::Matrix;
 
 /// The columns of the Command Window that the matrices of an `ss` may take.
 const LINE_WIDTH: usize = 80;
+
+/// The columns from the left margin to the end of a polynomial that is broken over several lines.
+const BROKEN_WIDTH: usize = 74;
 
 /// `name = ...` for a model, in the Live Editor style or, with `command_window`, as `matlab -batch`
 /// prints it. `None` for other objects.
@@ -30,7 +33,7 @@ pub(crate) fn body(m: &Model) -> String {
         Model::Ss(_) => "state-space model",
     };
     if ny * nu == 0 {
-        return format!("Empty {kind}.");
+        return format!("  Empty {}.", if matches!(m, Model::Zpk(_)) { "zero-pole-gain model" } else { kind });
     }
     let mut out: Vec<String> = Vec::new();
     if let Model::Ss(m) = m {
@@ -43,17 +46,19 @@ pub(crate) fn body(m: &Model) -> String {
         }
         for i in 0..ny {
             let k = i + j * ny;
-            let lines = match m {
-                Model::Tf(m) => fraction(poly_text(&m.num[k], m.variable), poly_text(&m.den[k], m.variable)),
-                Model::Zpk(m) => {
-                    let (n, d) = factored(&m.z[k], &m.p[k], m.k[k], m.variable);
-                    fraction(n, d)
+            let (n, d) = match m {
+                Model::Tf(m) => {
+                    // The denominator is written without a leading minus sign.
+                    let lead = leading(&m.den[k]);
+                    let minus = lead.im == 0.0 && lead.re < 0.0;
+                    (terms(&m.num[k], minus, m.variable), terms(&m.den[k], minus, m.variable))
                 }
+                Model::Zpk(m) => factored(&m.z[k], &m.p[k], m.k[k], m.variable),
                 Model::Ss(_) => unreachable!("written above"),
             };
             // The number of the output goes next to the fraction bar.
             let label = if ny > 1 { format!("   {}:  ", i + 1) } else { "  ".into() };
-            let bar = lines.len() / 2;
+            let (lines, bar) = fraction(&n, &d, BROKEN_WIDTH.saturating_sub(label.len()));
             for (n, line) in lines.iter().enumerate() {
                 let start = if n == bar { label.clone() } else { " ".repeat(label.len()) };
                 out.push(start + line);
@@ -88,9 +93,9 @@ fn matrices(m: &Ss, out: &mut Vec<String>) {
 /// width of the widest, and those that do not fit in a line follow below.
 fn named_matrix(m: &Matrix, row: char, col: char, out: &mut Vec<String>) {
     let (rows, cols) = (m.rows(), m.cols());
-    let cells: Vec<String> = (0..rows * cols).map(|k| {
-        let (negative, size) = coefficient(C::new(m.data[k], m.im_at(k)), 4);
-        if negative { format!("-{size}") } else { size }
+    let cells: Vec<String> = (0..rows * cols).map(|k| match C::new(m.data[k], m.im_at(k)) {
+        c if c.im == 0.0 => fmt_g(c.re, 4),
+        c => format!("({})", complex_text(c, |v| fmt_g(v, 4))),
     }).collect();
     let labels = |letter: char, n: usize| (1..=n).map(|i| format!("{letter}{i}")).collect::<Vec<_>>();
     let (names, heads) = (labels(row, rows), labels(col, cols));
@@ -110,41 +115,72 @@ fn named_matrix(m: &Matrix, row: char, col: char, out: &mut Vec<String>) {
     }
 }
 
-/// Numerator, bar and denominator, centered; only the numerator when the denominator is 1.
-fn fraction(n: String, d: String) -> Vec<String> {
-    if d == "1" {
-        return vec![n];
+/// Numerator, bar and denominator, centered, and the position of the bar; only the numerator when
+/// the denominator is 1. Both are given in parts, terms or factors, which stay whole when a side
+/// has to be broken over lines of `width` columns.
+fn fraction(n: &[String], d: &[String], width: usize) -> (Vec<String>, usize) {
+    let (n, d) = (broken(n, width), broken(d, width));
+    let longest = n.iter().chain(&d).map(|l| l.len()).max().unwrap_or(0);
+    let width = if n.len() > 1 || d.len() > 1 { longest.max(width) } else { longest };
+    let mut lines = side(&n, width);
+    if d == ["1"] {
+        let middle = lines.len() / 2;
+        return (lines, middle);
     }
-    let width = n.len().max(d.len());
-    let center = |t: &str| format!("{}{t}", " ".repeat((width - t.len()) / 2));
-    vec![center(&n), "-".repeat(width), center(&d)]
+    let bar = lines.len();
+    lines.push("-".repeat(width));
+    lines.extend(side(&d, width));
+    (lines, bar)
 }
 
-/// A polynomial with four significant digits per coefficient: `2 s^2 + 3 s + 4`.
-fn poly_text(p: &[C], variable: Variable) -> String {
-    let mut out = String::new();
-    for (k, c) in p.iter().enumerate() {
-        if is_zero(c) {
-            continue;
+/// The parts in one line, or in several when they do not fit in one.
+fn broken(parts: &[String], width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        match lines.last_mut() {
+            Some(line) if line.len() + part.len() + 4 < width => *line += &format!(" {part}"),
+            _ => lines.push(part.clone()),
         }
+    }
+    lines
+}
+
+/// One line in the middle, or several with blank lines around them: the first one on the left and
+/// the others on the right.
+fn side(lines: &[String], width: usize) -> Vec<String> {
+    if let [line] = lines {
+        return vec![format!("{}{line}", " ".repeat((width - line.len()) / 2))];
+    }
+    let mut out = vec![String::new()];
+    for (i, line) in lines.iter().enumerate() {
+        out.extend([if i == 0 { line.clone() } else { format!("{line:>width$}") }, String::new()]);
+    }
+    out
+}
+
+/// The terms of a polynomial, of its opposite with `minus`, with four significant digits per
+/// coefficient: `2 s^2`, `+ 3 s`, `- 4`.
+fn terms(p: &[C], minus: bool, variable: Variable) -> Vec<String> {
+    let mut out = Vec::with_capacity(p.len());
+    for (k, c) in p.iter().enumerate().filter(|(_, c)| !is_zero(c)) {
         let power = if variable.is_inverse() { -(k as i64) } else { (p.len() - 1 - k) as i64 };
         let base = power_text(variable, power);
-        let (negative, size) = coefficient(*c, 4);
-        out += match (out.is_empty(), negative) {
+        let (negative, size) = coefficient(if minus { ZERO.sub(*c) } else { *c }, 4);
+        let sign = match (out.is_empty(), negative) {
             (true, true) => "-",
             (true, false) => "",
-            (false, true) => " - ",
-            (false, false) => " + ",
+            (false, true) => "- ",
+            (false, false) => "+ ",
         };
-        out += &if base.is_empty() {
-            size
+        out.push(if base.is_empty() {
+            format!("{sign}{size}")
         } else if c.im == 0.0 && c.re.abs() == 1.0 {
-            base
+            format!("{sign}{base}")
         } else {
-            format!("{size} {base}")
-        };
+            format!("{sign}{size} {base}")
+        });
     }
-    if out.is_empty() { "0".into() } else { out }
+    if out.is_empty() { vec!["0".into()] } else { out }
 }
 
 /// `s^2`, `s` or nothing.
@@ -156,19 +192,27 @@ fn power_text(variable: Variable, power: i64) -> String {
     }
 }
 
+/// A number in a polynomial: `12`, `0.001235`, `1.235e04`.
+fn number(v: f64, digits: usize) -> String {
+    fmt_g(v, digits).replace("e+", "e")
+}
+
 /// Whether a coefficient is written after a minus sign, and its text without that sign.
 fn coefficient(c: C, digits: usize) -> (bool, String) {
     if c.im == 0.0 {
-        return (c.re < 0.0, fmt_g(c.re.abs(), digits));
+        return (c.re < 0.0, number(c.re.abs(), digits));
     }
-    let sign = if c.im < 0.0 { '-' } else { '+' };
-    (false, format!("({}{sign}{}i)", fmt_g(c.re, digits), fmt_g(c.im.abs(), digits)))
+    (false, format!("({})", complex_text(c, |v| number(v, digits))))
 }
 
-/// The numerator and the denominator of a zero-pole-gain channel.
-fn factored(z: &[C], p: &[C], gain: C, variable: Variable) -> (String, String) {
+fn complex_text(c: C, number: impl Fn(f64) -> String) -> String {
+    format!("{}{}{}i", number(c.re), if c.im < 0.0 { '-' } else { '+' }, number(c.im.abs()))
+}
+
+/// The factors of the numerator and of the denominator of a zero-pole-gain channel.
+fn factored(z: &[C], p: &[C], gain: C, variable: Variable) -> (Vec<String>, Vec<String>) {
     if is_zero(&gain) {
-        return ("0".into(), "1".into());
+        return (vec!["0".into()], vec!["1".into()]);
     }
     let (mut n, mut d) = (factors(z, variable), factors(p, variable));
     if variable.is_inverse() {
@@ -181,16 +225,16 @@ fn factored(z: &[C], p: &[C], gain: C, variable: Variable) -> (String, String) {
     }
     let (negative, size) = coefficient(gain, 5);
     let sign = if negative { "-" } else { "" };
-    let num = if n.is_empty() {
-        format!("{sign}{size}")
-    } else if gain == ONE {
-        n.join(" ")
-    } else if gain.im == 0.0 && gain.re == -1.0 {
-        format!("- {}", n.join(" "))
-    } else {
-        format!("{sign}{size} {}", n.join(" "))
-    };
-    (num, if d.is_empty() { "1".into() } else { d.join(" ") })
+    let one = gain.im == 0.0 && gain.re.abs() == 1.0;
+    if n.is_empty() || !one {
+        n.insert(0, format!("{sign}{size}"));
+    } else if negative {
+        n[0].insert_str(0, "- ");
+    }
+    if d.is_empty() {
+        d.push("1".into());
+    }
+    (n, d)
 }
 
 /// The factors of a polynomial with these roots: the powers of the variable, then the real roots
@@ -238,7 +282,7 @@ fn short_text(p: &[f64], space: &str, variable: Variable) -> String {
             out += &format!("{space}{}{space}", if c < 0.0 { '-' } else { '+' });
         }
         if base.is_empty() || c.abs() != 1.0 {
-            out += &fmt_g(c.abs(), 4);
+            out += &number(c.abs(), 4);
         }
         out += &base;
     }

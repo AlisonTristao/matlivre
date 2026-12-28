@@ -113,6 +113,44 @@ fn tf_display_of_several_channels() {
     );
 }
 
+/// The lines below the name, without the blanks at the end of each one.
+fn body(src: &str) -> Vec<String> {
+    shown(&format!("G = {src}"))[0].lines().skip(2).map(|l| l.trim_end().to_string()).collect()
+}
+
+// These texts are those of the case `tf_display`, recorded in MATLAB R2026b.
+#[test]
+fn tf_display_breaks_long_polynomials() {
+    assert_eq!(
+        body("tf(1:12,13:26)"),
+        [
+            "",
+            "  s^11 + 2 s^10 + 3 s^9 + 4 s^8 + 5 s^7 + 6 s^6 + 7 s^5 + 8 s^4",
+            "",
+            "                                              + 9 s^3 + 10 s^2 + 11 s + 12",
+            "",
+            "  ------------------------------------------------------------------------",
+            "",
+            "  13 s^13 + 14 s^12 + 15 s^11 + 16 s^10 + 17 s^9 + 18 s^8 + 19 s^7",
+            "",
+            "                  + 20 s^6 + 21 s^5 + 22 s^4 + 23 s^3 + 24 s^2 + 25 s + 26",
+            "",
+            "",
+            "Continuous-time transfer function."
+        ]
+    );
+}
+
+#[test]
+fn tf_display_of_coefficients() {
+    assert_eq!(body("tf([0.001234567 12345.678],[1 1e-5 1e6])")[..3], ["  0.001235 s + 1.235e04", "  ---------------------", "  s^2 + 1e-05 s + 1e06"]);
+    assert_eq!(body("tf([1i 1],[1 2+3i])")[..3], ["  (0+1i) s + 1", "  ------------", "   s + (2+3i)"]);
+    // The denominator has no leading minus sign, but the coefficients stay as given.
+    assert_eq!(body("tf([-1 0 -1],[-1 1])")[..3], ["  s^2 + 1", "  -------", "   s - 1"]);
+    holds("G = tf([-1 0 -1],[-1 1]);\nassert(isequal(G.den,{[0 -1 1]}))\n");
+    assert_eq!(body("tf"), ["  Empty transfer function."]);
+}
+
 #[test]
 fn tf_disp_and_command_window() {
     assert_eq!(shown("G = tf(1,[1 1]);\ndisp(G)"), ["    1\n  -----\n  s + 1\n \nContinuous-time transfer function.\n"]);
@@ -895,7 +933,7 @@ fn ss_display_of_wide_and_empty_models() {
     let expected = format!("     {}    x10\n   y1{}\n \n         x11    x12\n   y1{}\n", (1..=9).map(|i| format!("     x{i}")).collect::<String>(), row.repeat(10), row.repeat(2));
     assert!(c.starts_with(&expected), "{c}");
     assert!(out[0].contains("\n   x9    1\n   x10   1\n"), "{out:?}");
-    assert_eq!(shown("G = ss()"), ["G =\n \nEmpty state-space model."]);
+    assert_eq!(shown("G = ss()"), ["G =\n \n  Empty state-space model."]);
     let out = shown("G = ss(1+2i,1,1,0)");
     assert!(out[0].contains("   x1  (1+2i)\n"), "{out:?}");
 }
