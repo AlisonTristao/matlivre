@@ -43,7 +43,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "mrdivide" | "mldivide" => {
             let (mut a, mut b) = (arg(0)?, arg(1)?);
             let is_finite = if which == "mrdivide" {
-                b = reversed(inverse(b)?);
+                b = inverse(b)?;
                 b.is_finite()
             } else {
                 a = inverse(a)?;
@@ -273,9 +273,11 @@ fn transposed(m: &Zpk) -> Zpk {
     Zpk { ny: m.nu, nu: m.ny, z: turned(&m.z), p: turned(&m.p), k: order().map(|n| m.k[n]).collect(), ..*m }
 }
 
-/// `G'`: the transpose of G(-s) or G(1/z), with everything conjugated.
+/// `G'`: the transpose of G(-s) or G(1/z), with everything conjugated. MATLAB R2026b lists the roots
+/// of the result in the order in which `sort` puts the conjugates of the old ones.
 fn adjoint(m: &Zpk) -> Zpk {
     let mut t = transposed(m);
+    t.z.iter_mut().chain(&mut t.p).for_each(|roots| sort_conjugates(roots));
     for ((z, p), k) in t.z.iter_mut().zip(&mut t.p).zip(&mut t.k) {
         *k = k.conj();
         if m.ts == 0.0 {
@@ -295,14 +297,20 @@ fn adjoint(m: &Zpk) -> Zpk {
             more.extend(vec![ZERO; count as usize]);
         }
     }
-    reversed(t)
+    t
 }
 
-/// The same model with each list of roots backwards. MATLAB R2026b lists the roots of a divisor and
-/// those of `G'` in this order.
-fn reversed(mut m: Zpk) -> Zpk {
-    m.z.iter_mut().chain(&mut m.p).for_each(|roots| roots.reverse());
-    m
+/// Sorts roots like `sort(conj(r))`: real ones upwards, and otherwise by modulus and angle.
+fn sort_conjugates(roots: &mut [C]) {
+    if roots.iter().all(|r| r.im == 0.0) {
+        roots.sort_by(|a, b| a.re.total_cmp(&b.re));
+    } else {
+        let key = |r: &C| (r.abs(), (-r.im).atan2(r.re));
+        roots.sort_by(|a, b| {
+            let ((r1, t1), (r2, t2)) = (key(a), key(b));
+            r1.total_cmp(&r2).then(t1.total_cmp(&t2))
+        });
+    }
 }
 
 /// Replaces the roots r by 1/conj(r), and gives the factor that is left:

@@ -940,7 +940,6 @@ fn zpk_display_of_complex_roots_and_zero_gains() {
 #[test]
 fn zpk_order_of_the_roots() {
     let lines = |expression: &str| shown(&format!("Z = zpk(-3,[-1 -2],4);\nG = {expression}"))[0].lines().skip(2).take(3).map(|l| l.trim().to_string()).collect::<Vec<_>>();
-    assert_eq!(lines("Z/Z"), ["(s+3) (s+2) (s+1)", "-----------------", "(s+1) (s+2) (s+3)"]);
     assert_eq!(lines("-Z'"), ["4 (s-3)", "-----------", "(s-2) (s-1)"]);
     assert_eq!(lines("inv(Z)"), ["0.25 (s+1) (s+2)", "----------------", "(s+3)"]);
 }
@@ -2027,4 +2026,20 @@ fn names_of_the_results_of_operations() {
     holds("T = tf(1,[1 2],'TimeUnit','minutes');\nR = T+tf(5);\nassert(strcmp(R.TimeUnit,'minutes'))\nid = '';\ntry, T+tf(1,[1 2],0.1); catch e, id = e.identifier; end\nassert(strcmp(id,'Control:combination:TimeUnitMismatch'))\n");
     // The display format stays too.
     holds("F = zpk(-1,-2,3,'DisplayFormat','frequency');\nfor R = {F*F, -F, inv(F), F(1,1), [F F]}\n  assert(strcmp(R{1}.DisplayFormat,'frequency'))\nend\n");
+}
+
+#[test]
+fn order_of_the_roots_after_operations() {
+    let models = "A = zpk([-1 -2 -3],[-4 -5 -6 -7],2); B = zpk([-8 -9 -10],[-11 -12 -13],3);\n";
+    for (result, zeros, poles) in [
+        ("A/B", "-1 -2 -3 -11 -12 -13", "-4 -5 -6 -7 -8 -9 -10"),
+        ("A\\B", "-4 -5 -6 -7 -8 -9 -10", "-1 -2 -3 -11 -12 -13"),
+        ("1/A", "-4 -5 -6 -7", "-1 -2 -3"),
+        ("A'", "3 2 1", "7 6 5 4"),
+        ("zpk([],[-1 -2+1i -3 -2-1i],1)'", "zeros(1,0)", "1 2+1i 2-1i 3"),
+    ] {
+        holds(&format!("{models}R = {result};\nassert(isequal(R.Z{{1}},[{zeros}].') && isequal(R.P{{1}},[{poles}].'))\n"));
+    }
+    // The roots next to a gain of 0 are not states.
+    holds("Z = zpk([1 2],3,0);\nassert(isstatic(Z) && order(Z) == 0 && isequal(Z.P,{3}))\n");
 }

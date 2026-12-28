@@ -8,7 +8,7 @@ use super::class::{cell_of, gains, is_model, model_from, model_value, props, roo
 use super::construct::{check_matrix, check_roots, check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
 use super::errors;
 use super::metadata;
-use super::model::{Model, Variable};
+use super::model::{is_zero, Model, Variable};
 use crate::ast::Expr;
 use crate::class::Object;
 use crate::display::{summary, NumFormat};
@@ -159,14 +159,14 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, o: &Object, m: &Model, r
     let (ny, nu) = m.size();
     let answer = match which {
         "ndims" => return Ok(vec![Value::num(2.0)]),
-        "order" => return Ok(vec![Value::num(m.order() as f64)]),
+        "order" => return Ok(vec![Value::num(states(m).1 as f64)]),
         // A gain without a sample time counts as both.
         "isct" => m.ts() == 0.0,
-        "isdt" => m.ts() != 0.0 || m.is_static(),
+        "isdt" => m.ts() != 0.0 || states(m).0,
         "isempty" => ny * nu == 0,
         "isproper" => return Ok(vec![Value::bool(m.is_proper()), Value::Object(o.clone())]),
         "issiso" => (ny, nu) == (1, 1),
-        "isstatic" => m.is_static(),
+        "isstatic" => states(m).0,
         "isreal" => m.is_real(),
         "isfinite" => m.is_finite(),
         _ => return rt(format!("Unrecognized method '{which}' for a model.")),
@@ -175,6 +175,21 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, o: &Object, m: &Model, r
 }
 
 /// `size(G)` shows a sentence; with outputs it gives the numbers of outputs and inputs.
+/// Whether a model is a gain, and its order. The roots next to a gain of 0 do not count.
+fn states(m: &Model) -> (bool, usize) {
+    match m {
+        Model::Zpk(m) if m.k.iter().any(is_zero) => {
+            let mut m = m.clone();
+            for k in (0..m.k.len()).filter(|&k| is_zero(&m.k[k])).collect::<Vec<_>>() {
+                m.z[k].clear();
+                m.p[k].clear();
+            }
+            (m.is_static(), m.order())
+        }
+        m => (m.is_static(), m.order()),
+    }
+}
+
 fn size(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (ny, nu) = m.size();
     let dim = |k: usize| [ny, nu].get(k).copied().unwrap_or(1) as f64;
