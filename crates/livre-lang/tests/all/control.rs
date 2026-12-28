@@ -753,6 +753,11 @@ fn zpkdata_reference_example() {
 }
 
 #[test]
+fn a_model_is_an_array_of_one() {
+    holds("G = zpk(1,2,3);\nassert(isequal(zpkdata(G,1),{1}))\n[z,p,k] = zpkdata(G,1,'v');\nassert(isequal([z p k],[1 2 3]))\nassert(isequal(tfdata(tf(1,[1 2]),1),{[0 1]}))\n");
+}
+
+#[test]
 fn zpk_and_tf_conversions() {
     // By hand: 2 (s-1) / ((s+3) (s^2 + 2 s + 5)).
     holds("G = tf(zpk(1,[-1+2i -3 -1-2i],2));\nassert(strcmp(class(G),'tf') && isequal(G.num,{[0 0 2 -2]}) && isequal(G.den,{[1 5 11 15]}))\n");
@@ -818,7 +823,8 @@ fn zpk_refuses_wrong_input() {
         ("G.P = NaN;", "without Inf or NaN"),
         ("G.foo", "class 'zpk'"),
         ("G.DisplayFormat", "not supported yet"),
-        ("zpkdata(G,1)", "'v'"),
+        ("zpkdata(G,2)", "Arrays of models"),
+        ("zpkdata(G,'w')", "'v'"),
         ("G+zpk(1,2,3,0.1)", "same sample time"),
         ("zpk(ones(2))+zpk(ones(3))", "same numbers"),
         ("zpk(ones(2))*zpk(ones(3))", "number of inputs"),

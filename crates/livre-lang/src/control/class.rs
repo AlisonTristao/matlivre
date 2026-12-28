@@ -253,11 +253,20 @@ fn zpkdata(m: &Zpk, options: &[Value]) -> R<Vec<Value>> {
     Ok(vec![roots_cell(m, &m.z), roots_cell(m, &m.p), gains(m), Value::num(m.ts)])
 }
 
-/// Whether the option 'v' is given.
+/// Whether the option 'v' is given. Numbers choose a model of an array, and a single model is the
+/// first one of an array of one.
 fn as_vectors(name: &str, options: &[Value]) -> R<bool> {
-    match options {
-        [] => Ok(false),
-        [v] if v.is_text() && v.text()?.eq_ignore_ascii_case("v") => Ok(true),
-        _ => rt(format!("The only option of {name} is 'v'.")),
+    let is_v = |v: &Value| v.is_text() && v.text().is_ok_and(|t| t.eq_ignore_ascii_case("v"));
+    let (vectors, numbers) = match options {
+        [numbers @ .., last] if is_v(last) => (true, numbers),
+        numbers => (false, numbers),
+    };
+    for v in numbers {
+        match v {
+            Value::Num(k) if k.kind != Kind::Char && k.is_scalar() && k.data[0] == 1.0 => {}
+            Value::Num(k) if k.kind != Kind::Char => return rt("Arrays of models are not supported yet, so the number of the model can only be 1."),
+            _ => return rt(format!("The options of {name} are the number of a model of an array and 'v'.")),
+        }
     }
+    Ok(vectors)
 }
