@@ -1883,3 +1883,10 @@ fn response_arguments_recorded() {
     // When one channel of an ss is infinite, all of them are.
     holds("G = ss(tf({[1 0] 1;0 [1 2]},{1 [1 1];1 [1 3]}));\nassert(isequal(evalfr(G,Inf),Inf(2)))\nlastwarn('');\nbandwidth(tf(1,[1 0]));\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:analysis:BandwidthNaN'))\n");
 }
+
+// Names, properties and display
+
+#[test]
+fn mat2str_of_empty_matrices() {
+    holds("assert(isequal({mat2str(zeros(0,2)),mat2str(zeros(1,0)),mat2str([])},{'zeros(0,2)','zeros(1,0)','[]'}))\n");
+}

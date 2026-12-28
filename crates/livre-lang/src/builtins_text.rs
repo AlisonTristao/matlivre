@@ -208,6 +208,9 @@ pub fn call(it: &mut Interpreter, name: &str, args: &[Value], nargout: usize) ->
                 return one(Value::chars(&f(0)));
             }
             let (rows, cols) = (m.rows(), m.cols());
+            if m.is_empty() && m.kind == Kind::Double && (rows, cols) != (0, 0) {
+                return one(Value::chars(&format!("zeros({rows},{cols})")));
+            }
             let body: Vec<String> = (0..rows).map(|r| (0..cols).map(|c| f(c * rows + r)).collect::<Vec<_>>().join(" ")).collect();
             let s = format!("[{}]", body.join(";"));
             one(Value::chars(&if m.kind.is_int() || m.kind == Kind::Single { format!("{}({s})", m.kind.name()) } else { s }))
