@@ -116,11 +116,10 @@ fn channel_sum((n1, d1): (&Poly, &Poly), (n2, d2): (&Poly, &Poly)) -> Channel {
         (n1.clone(), d1.clone())
     } else if is_null(n1) {
         (n2.clone(), d2.clone())
-    } else if d1 == d2 {
-        // A common denominator is kept, instead of being squared.
-        (added(n1, n2), d1.clone())
     } else {
-        (added(&conv_c(n1, d2), &conv_c(n2, d1)), conv_c(d1, d2))
+        // Equal denominators are multiplied too, as MATLAB does.
+        let n = added(&conv_c(n1, d2), &conv_c(n2, d1));
+        if is_null(&n) { (vec![ZERO], vec![ONE]) } else { (n, conv_c(d1, d2)) }
     }
 }
 

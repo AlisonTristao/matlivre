@@ -251,8 +251,8 @@ fn tf_arithmetic() {
     holds(&format!("G = tf(1,[1 2]);\nsame(3*G,[0 3],[1 2])\nsame(G/2,[0 1],[2 4])\nsame(G+1,[1 3],[1 2])\nsame(1-G,[1 1],[1 2])\nsame(-G,[0 -1],[1 2])\nsame(+G,[0 1],[1 2])\nsame(0*G,0,1)\nsame(1/G,[1 2],[0 1])\nsame(inv(G),[1 2],[0 1])\n{SAME}"));
     // Expressions in s and z.
     holds(&format!("s = tf('s');\nsame((s+1)/(s^2+3*s+1),[0 1 1],[1 3 1])\nsame(1/(s+1)^3,[0 0 0 1],[1 3 3 1])\nsame(s^0,1,1)\nsame((s+1)^-1,[0 1],[1 1])\nz = tf('z',0.1);\nG = z/(z-0.5);\nsame(G,[1 0],[1 -0.5])\nassert(G.Ts == 0.1)\n{SAME}"));
-    // A common denominator is kept.
-    holds(&format!("G = tf(1,[1 2]);\nsame(G+G,[0 2],[1 2])\n{SAME}"));
+    // Equal denominators are multiplied too, and a sum equal to zero is a static gain (MATLAB R2026b).
+    holds(&format!("G = tf(1,[1 1]);\nsame(G+tf(2,[1 1]),[0 3 3],[1 2 1])\nsame([1 2]*tf({{1;2}},[1 1]),[0 5 5],[1 2 1])\nsame(G-G,0,1)\nassert(isstatic(G-G))\n{SAME}"));
 }
 
 #[test]
