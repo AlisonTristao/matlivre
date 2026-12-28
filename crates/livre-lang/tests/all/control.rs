@@ -1844,3 +1844,9 @@ fn automatic_times_recorded() {
     // With a final time, the slowest mode does not choose the step.
     holds("R = {tf(1,[1 1]) 10 110;tf(1,[1 1]) 1000 10858;tf(1,[1 0.02 1]) 100 319;tf(1,[1 1001 1000]) 20 218;tf(1,[1 0]) 3 101;tf(3) 2 101;tf([1 5],[1 2 10]) 50 544};\nfor r = R'\n  [~,t] = step(r{1:2});\n  assert(numel(t) == r{3} && abs(t(end)/r{2}-1) < 1e-12)\nend\n");
 }
+
+#[test]
+fn stepinfo_corner_cases_recorded() {
+    holds("S = stepinfo(tf(1,[1 1]));\nassert(abs(S.SettlingMin-0.9045007413978059) < 1e-12 && abs(S.SettlingMax-0.99933930655199021) < 1e-12 && abs(S.PeakTime-7.3222205957194406) < 1e-10 && 1/S.Undershoot == -Inf)\nassert(isequaln(stepinfo(tf(1,[1 1]),1),S))\nS = stepinfo(tf(1,[1 1]),'SettlingTimeThreshold',1e-4);\nassert(isnan(S.SettlingTime) && isnan(S.TransientTime))\n");
+    holds("S = stepinfo(tf([1 0],[1 1]));\nassert(S.RiseTime == 0 && isnan(S.SettlingTime) && abs(S.SettlingMin-6.6069344800978591e-4) < 1e-12 && S.Overshoot == Inf && S.Undershoot == Inf)\nS = stepinfo('a');\nassert(S.Peak == 97 && S.SettlingTime == 0 && S.PeakTime == 1)\n");
+}

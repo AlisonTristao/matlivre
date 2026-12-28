@@ -738,13 +738,18 @@ struct Limits {
 
 /// `stepinfo(G)`, `stepinfo(y)`, `stepinfo(y,t)`, `stepinfo(y,t,yfinal)` and `stepinfo(y,t,yfinal,yinit)`.
 fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
-    let at = a.iter().position(|v| v.is_text()).unwrap_or(a.len());
+    if a.is_empty() {
+        return rt_id("Controllib:general:OneOrMoreInputsRequired", "The \"stepinfo\" command requires one or more input arguments. Type \"help stepinfo\" for more information.");
+    }
+    // Text in the first place is data.
+    let at = a.iter().skip(1).position(|v| v.is_text()).map_or(a.len(), |k| k + 1);
     let (data, options) = a.split_at(at);
     let limits = limits(options)?;
     let mut table = Vec::new();
     let (ny, nu);
     match data {
-        [Value::Object(o)] if is_model(o) => {
+        // Anything else before the options is ignored.
+        [Value::Object(o), ..] if is_model(o) => {
             let e = Entry::new(o)?;
             let m = &e.model;
             let ts = m.ts();
@@ -802,15 +807,17 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
 fn limits(options: &[Value]) -> R<Limits> {
     let mut l = Limits { settling: 0.02, rise: (0.1, 0.9) };
     if options.len() % 2 != 0 {
-        return rt("Options must come in pairs of name and value.");
+        return rt_id("Controllib:general:CompleteOptionsValuePairs2", "Options must be specified as name/value pairs.");
     }
     for p in options.chunks(2) {
         let v = p[1].to_matrix()?;
         match (p[0].text()?.to_lowercase().as_str(), v.data.as_slice()) {
             ("settlingtimethreshold", &[x]) if x > 0.0 && x < 1.0 => l.settling = x,
-            ("risetimelimits" | "risetimethreshold", &[low, high]) if 0.0 <= low && low < high && high <= 1.0 => l.rise = (low, high),
-            ("settlingtimethreshold", _) => return rt("The settling time threshold must be a number between 0 and 1."),
-            ("risetimelimits" | "risetimethreshold", _) => return rt("The rise time limits must be two increasing numbers between 0 and 1."),
+            ("risetimelimits" | "risetimethreshold", &[low, high]) if 0.0 <= low && low <= high && high <= 1.0 => l.rise = (low, high),
+            ("settlingtimethreshold", _) => return rt_id("Controllib:plots:RespInfoCheck1", "The settling time threshold must be a scalar between 0 and 1."),
+            ("risetimelimits" | "risetimethreshold", _) => {
+                return rt_id("Controllib:plots:RespInfoCheck2", "The rise time limits must be a real 1-by-2 vector with nondecreasing values between 0 and 1.")
+            }
             // MATLAB ignores the names that it does not know.
             _ => {}
         }
@@ -832,7 +839,7 @@ fn characteristics(t: &[f64], y: &[f64], from: f64, to: f64, l: &Limits, between
     // The time after which the error stays within `most`.
     let error = |i: usize| (y[i] - to).abs();
     let settles = |most: f64| match (0..y.len()).rev().find(|&i| !(error(i) <= most)) {
-        None => t[0],
+        None => 0.0,
         Some(i) if i + 1 == y.len() => f64::NAN,
         Some(i) => crossing(i + 1, error(i), error(i + 1), most),
     };
@@ -841,19 +848,27 @@ fn characteristics(t: &[f64], y: &[f64], from: f64, to: f64, l: &Limits, between
         (Some((_, a)), Some((_, b))) => b - a,
         _ => f64::NAN,
     };
-    let after = risen.map_or(&y[..0], |(i, _)| &y[i..]);
+    // A sample that reaches the level only by a rounding error comes before it.
+    let past = y.iter().position(|&v| part(v) >= l.rise.1 * (1.0 + 1e-12));
+    let after = past.or(risen.map(|r| r.0)).map_or(&y[..0], |i| &y[i..]);
     let extreme = |v: &[f64], f: fn(f64, f64) -> f64| v.iter().copied().reduce(f).unwrap_or(f64::NAN);
     let parts: Vec<f64> = y.iter().map(|&v| part(v)).collect();
     let peak = (0..y.len()).fold(0, |best, i| if (y[i] - from).abs() > (y[best] - from).abs() { i } else { best });
     let largest = (0..y.len()).map(error).fold(0.0, f64::max);
+    // A response that ends where it starts does not rise.
+    let (rise, after, over, under) = if to == from {
+        (0.0, y, f64::INFINITY, f64::INFINITY)
+    } else {
+        (rise, after, (100.0 * (extreme(&parts, f64::max) - 1.0)).max(0.0), if parts.iter().any(|p| *p < 0.0) { -100.0 * extreme(&parts, f64::min) } else { -0.0 })
+    };
     [
         rise,
         settles(l.settling * largest),
         settles(l.settling * (to - from).abs()),
         extreme(after, f64::min),
         extreme(after, f64::max),
-        (100.0 * (extreme(&parts, f64::max) - 1.0)).max(0.0),
-        (-100.0 * extreme(&parts, f64::min)).max(0.0),
+        over,
+        under,
         (y[peak] - from).abs(),
         t[peak],
     ]
