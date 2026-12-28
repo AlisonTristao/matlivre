@@ -1268,6 +1268,11 @@ fn ss_realizations_as_recorded() {
 }
 
 #[test]
+fn ss_channels_as_recorded() {
+    prints_as_recorded(include_str!("../data/control/ss_channels.m"), include_str!("../data/control/ss_channels.txt"));
+}
+
+#[test]
 fn ss_conversions_keep_the_function() {
     // Real and complex zeros and poles, repeated, at the origin, large and small.
     for z in ["zpk([-1 -2+3i -2-3i],[-1+1i -1-1i -4 -5],3)", "zpk([-1 -2],[1i -1i],-2)", "zpk([1+1i 1-1i],[-3 -3 0],5)", "zpk([],[-1e5 -2e5 -1e5+3e5i -1e5-3e5i],1e18)", "zpk(-1,[-0.5+2i -0.5-2i],7)", "zpk([2i -2i -4 -5],[-1 -2 -6+1i -6-1i],1)", "zpk([1 2i],[3i -1+1i],2-1i)"] {
@@ -1758,7 +1763,7 @@ fn channels_of_ss_can_be_assigned() {
     // As recorded from MATLAB in the difftest case `channels_assign`.
     holds("S = ss(-1,1,1,0);\nS(2,2) = ss(-3,1,1,0);\nassert(isequal(S.A,[-1 0;0 -3]) && isequal(S.B,eye(2)) && isequal(S.C,eye(2)) && isequal(S.D,zeros(2)))\nS(1,1) = 5;\nassert(isequal(S.A,-3) && isequal(S.B,[0 1]) && isequal(S.C,[0;1]) && isequal(S.D,[5 0;0 0]))\nS(:,2) = [];\nassert(isequal(S.A,-3) && isequal(S.B,0) && isequal(S.C,[0;1]) && isequal(S.D,[5;0]))\n");
     // A state is only repeated when the channels that stay need it.
-    holds("G = ss([-1 1;0 -2],eye(2),eye(2),0);\nP = G; P(1,2) = 7;\nassert(isequal(P.A,[-1 0;0 -2]) && isequal(P.D,[0 7;0 0]))\nP = G; P(1,:) = [1 2];\nassert(isequal(P.A,-2) && isequal(P.D,[1 2;0 0]))\nP = G; P(2,1) = ss(-9,1,1,0);\nassert(isequal(P.A,[-1 1 0;0 -2 0;0 0 -9]) && isequal(P.B,[1 0;0 1;1 0]) && isequal(P.C,[1 0 0;0 1 1]))\n");
+    holds("G = ss([-1 1;0 -2],eye(2),eye(2),0);\nP = G; P(1,2) = 7;\nassert(isequal(P.A,[-2 0;0 -1]) && isequal(P.D,[0 7;0 0]))\nP = G; P(1,1) = 5;\nassert(isequal(P.A,G.A) && isequal(P.B,[0 0;0 1]) && isequal(P.C,eye(2)))\nP = G; P(1,:) = [1 2];\nassert(isequal(P.A,-2) && isequal(P.D,[1 2;0 0]))\nP = G; P(2,1) = ss(-9,1,1,0);\nassert(isequal(P.A,[-1 1 0 0;0 -2 0 0;0 0 -2 0;0 0 0 -9]) && isequal(P.B,[1 0;0 1;0 1;1 0]) && isequal(P.C,[1 0 0 0;0 0 1 1]))\n");
     holds(&format!("{}for i = 1:2\n  for j = 1:3\n    P = G; P(i,j) = g;\n    assert(order(P) <= 8)\n    same(P,@(x) set_entry(G_(x),i,j,g_(x)))\n  end\nend\nP = G; P(1:2,[3 1]) = g;\nsame(P,@(x) set_entry(G_(x),1:2,[3 1],g_(x)))\nP = G; P(:,[1 3]) = F(:,2:3);\nsame(P,@(x) set_entry(G_(x),1:2,[1 3],subsref(F_(x),substruct('()',{{':',2:3}}))))\nfunction v = set_entry(v,i,j,w)\n  v(i,j) = w;\nend\n{SAME_FUNCTION}", RANDOM.replace("TS", "0")));
 }
 
@@ -1800,7 +1805,7 @@ fn changing_channels_refuses_wrong_input() {
         ("G(1,2) = []", "only one noncolon index"),
         ("G(3,:) = []", "out of range for deletion"),
         ("S(1,:) = [1 2 3]", "Unable to perform assignment"),
-        ("S(1,:) = [1;2]", "left side is 1-by-2 and the size of the right side is 2-by-1"),
+        ("S(1,:) = [1;2]", "the number of elements in I and the number of outputs in RHS must be the same"),
         ("S(1,1) = tf(1,[1 1],0.1)", "Sampling times must agree"),
         ("append(G,'a')", "Variables of type \"char\" cannot be combined"),
         ("append(G,{1})", "Variables of type \"cell\" cannot be combined"),

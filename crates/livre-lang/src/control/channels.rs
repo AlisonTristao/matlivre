@@ -171,11 +171,6 @@ fn no_channel() -> IndexArg {
     IndexArg::List { ix: Vec::new(), dims: vec![0, 0], from_mask: false }
 }
 
-fn different_blocks<T>(to: (usize, usize), from: (usize, usize)) -> R<T> {
-    let text = "Unable to perform assignment because the size of the left side is";
-    rt_id("MATLAB:subsassigndimmismatch", format!("{text} {}-by-{} and the size of the right side is {}-by-{}.", to.0, to.1, from.0, from.1))
-}
-
 fn removed(o: &Object, from: &[IndexArg; 2]) -> R<Value> {
     let [outputs, inputs] = from;
     if !matches!(outputs, IndexArg::All) && !matches!(inputs, IndexArg::All) {
@@ -231,17 +226,18 @@ fn zpk_assigned(mut m: Zpk, to: &[IndexArg; 2], new: Zpk) -> R<Zpk> {
 }
 
 /// The states of `new` follow those of `m`. The channels of `m` that stay are the sum of two parts:
-/// whole outputs, and the other outputs from the inputs that are not assigned, or the same with
-/// inputs and outputs exchanged. Each part only has the states that its channels use, and the
-/// parts with fewer states are taken.
+/// whole outputs, and the assigned outputs from the other inputs, or the same with inputs and
+/// outputs exchanged when that takes fewer states. Each part has its own copy of the states that
+/// its channels use, as in MATLAB.
 fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
     let (size, from) = ((m.d.rows(), m.d.cols()), (new.d.rows(), new.d.cols()));
     let ts = ss_domain([m, new].into_iter())?;
     let mut d = entries(&m.d);
     let (ny, nu) = place(&mut d, size, to, entries(&new.d), from, ZERO)?;
     let [outputs, inputs] = [to[0].positions(ny), to[1].positions(nu)];
-    if from != (1, 1) && from != (outputs.len(), inputs.len()) {
-        return different_blocks((outputs.len(), inputs.len()), from);
+    // `place` has seen that there are as many channels.
+    if from != (1, 1) && from.0 != outputs.len() {
+        return rt_id("Control:ltiobject:subsasgn5", "In the assignment sys(I,J) = RHS, the number of elements in I and the number of outputs in RHS must be the same.");
     }
     // The output or the input of `new` that takes each place. A single one takes all of them.
     let taker = |at: &[usize], count: usize, own: usize| -> Vec<Option<usize>> {
@@ -251,25 +247,14 @@ fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
     let marks = |v: &[Option<usize>], assigned: bool| v.iter().map(|k| k.is_some() == assigned).collect::<Vec<_>>();
     let [(new_rows, old_rows), (new_cols, old_cols)] = [&rows, &cols].map(|v| (marks(v, true), marks(v, false)));
     let (all_rows, all_cols) = (vec![true; ny], vec![true; nu]);
-    let splits = if used_states(m, &new_rows, &new_cols).is_empty() {
-        // Those channels were zero.
-        vec![[(all_rows, all_cols), (vec![false; ny], vec![false; nu])]]
-    } else {
-        vec![[(old_rows.clone(), all_cols), (new_rows, old_cols.clone())], [(all_rows, old_cols), (old_rows, new_cols)]]
-    };
+    let splits = [[(old_rows.clone(), all_cols), (new_rows, old_cols.clone())], [(all_rows, old_cols), (old_rows, new_cols)]];
     // Each state with the number of its part.
     let used = |parts: [(Vec<bool>, Vec<bool>); 2]| {
         let of = |k: usize| used_states(m, &parts[k].0, &parts[k].1).into_iter().map(move |s| (k, s));
         let states: Vec<(usize, usize)> = of(0).chain(of(1)).collect();
         (parts, states)
     };
-    let (parts, mut states) = splits.into_iter().map(used).min_by_key(|(_, s)| s.len()).expect("there is a split");
-    // Parts without states in common leave them in their order.
-    let mut sorted = states.clone();
-    sorted.sort_by_key(|s| s.1);
-    if sorted.windows(2).all(|w| w[0].1 != w[1].1) {
-        states = sorted;
-    }
+    let (parts, states) = splits.into_iter().map(used).min_by_key(|(_, s)| s.len()).expect("there is a split");
     let (kept, n) = (states.len(), states.len() + new.order());
     let square = |old: &Matrix, new: &Matrix| {
         built(n, n, |i, j| match (states.get(i), states.get(j)) {
