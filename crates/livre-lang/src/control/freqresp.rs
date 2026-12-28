@@ -307,14 +307,27 @@ fn roots<'a>(channels: &'a [Channel], ts: f64) -> impl Iterator<Item = C> + 'a {
     channels.iter().flat_map(|c| c.zeros.iter().chain(&c.poles)).filter(|r| !is_zero(r)).map(move |r| continuous(*r, ts))
 }
 
-/// Whole decades around the frequencies of the zeros and poles.
+/// Whether a zero or pole makes a narrow peak or dip.
+fn is_resonant(r: &C) -> bool {
+    r.re.abs() < 0.3 * r.im.abs()
+}
+
+/// Whole decades around the frequencies of the zeros and poles. The response still changes a
+/// decade away from a root, unless that is a resonance. The factors 10 and 15 are the simplest ones
+/// that give all the ranges recorded from MATLAB R2026b; for a real root, 10 to 20 would do.
 fn usual_range(channels: &[Channel], ts: f64) -> (f64, f64) {
-    let natural = roots(channels, ts).map(|r| r.abs()).filter(|w| *w > 1e-10);
-    let (low, high) = natural.fold((f64::INFINITY, 0.0f64), |(l, h), w| (l.min(w), h.max(w)));
+    let (mut low, mut high) = (f64::INFINITY, 0.0f64);
+    for r in roots(channels, ts).filter(|r| r.abs() > 1e-10) {
+        let reach = if is_resonant(&r) { 10.0 } else { 15.0 };
+        (low, high) = (low.min(r.abs() / reach), high.max(r.abs() * reach));
+    }
     let end = nyquist_frequency(ts);
-    let (low, high) = if high > 0.0 { (low, high) } else if end.is_finite() { (end, end) } else { (1.0, 1.0) };
-    let low = 10f64.powf((low.min(end).log10() - 1.5).floor());
-    (low, 10f64.powf((high.log10() + 1.5).ceil()).min(end))
+    if high == 0.0 {
+        (low, high) = if end.is_finite() { (end / 10.0, end) } else { (0.1, 10.0) };
+    }
+    // A rounding error must not add a decade.
+    let low = 10f64.powf((low.min(end / 10.0).log10() + 1e-9).floor());
+    (low, 10f64.powf((high.log10() - 1e-9).ceil()).min(end))
 }
 
 /// Logarithmically spaced frequencies with both ends, closer together around the resonances.
@@ -328,7 +341,7 @@ fn grid(channels: &[Channel], ts: f64, (low, high): (f64, f64)) -> Vec<f64> {
     let mut w: Vec<f64> = (0..=count as usize).map(|k| low * 10f64.powf(decades * k as f64 / count)).collect();
     w[count as usize] = high;
     let spacing = 10f64.powf(1.0 / PER_DECADE) - 1.0;
-    for r in roots(channels, ts).filter(|r| r.im > 0.0 && r.re.abs() < 0.3 * r.im) {
+    for r in roots(channels, ts).filter(|r| r.im > 0.0 && is_resonant(r)) {
         // From a small part of the width of the resonance to the usual spacing.
         let mut away = (r.re.abs() / 10.0).max(1e-6 * r.im);
         while away < 3.0 * spacing * r.im {

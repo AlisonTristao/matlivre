@@ -508,7 +508,9 @@ fn bode_against_formulas() {
 fn bode_frequencies() {
     holds("H = tf([1 0.1 7.5],[1 0.12 9 0 0]);\n[mag,phase,w] = bode(H);\nassert(issorted(w) && w(1) <= 0.3 && w(end) >= 30 && isequal(size(mag),[1 1 numel(w)]) && all(isfinite(phase(:))))\n[~,~,w] = bode(H,{1,100});\nassert(w(1) == 1 && w(end) == 100)\n");
     // The resonance of 1/(s^2+2*z*s+1) is on the grid: its peak is 1/(2 z sqrt(1-z^2)).
-    holds("z = 1e-3;\nm = bode(tf(1,[1 2*z 1]));\nassert(abs(max(m(:))*2*z*sqrt(1-z^2)-1) < 1e-3)\n");
+    holds("for z = [1e-3 1e-2]\n  m = bode(tf(1,[1 2*z 1]));\n  assert(abs(max(m(:))*2*z*sqrt(1-z^2)-1) < 1e-3)\nend\n");
+    // Ranges recorded from MATLAB R2026b.
+    holds("R = {tf(1,[1 1]) [0.01 100];tf([1 5],[1 2 10]) [0.1 100];tf(1,[1 0.02 1]) [0.1 10];tf([0.06 0.05],[1 -1.56 0.67],0.05) [0.1 20*pi];tf(1,[1 2 1 0]) [0.01 100];ss([-1 2;0 -3],[0;1],[1 0],0) [0.01 100];tf(3) [0.1 10]};\nfor r = R'\n  [~,~,w] = bode(r{1});\n  assert(max(abs([w(1) w(end)]./r{2}-1)) < 1e-12)\nend\n");
     holds("M = tf({1 2 3;4 5 6},[1 1]);\nw = logspace(0,1,20);\n[mag,phase] = bode(M,w);\nassert(isequal(size(mag),[2 3 20]) && isequal(size(phase),[2 3 20]) && abs(mag(2,3,1)-6/sqrt(2)) < 1e-14)\n");
 }
 
