@@ -11,7 +11,7 @@ use super::model::{is_zero, leading, period, Model, ONE, ZERO};
 use super::plots;
 use super::ss_responses::Sampler;
 use super::statespace;
-use super::timeresp::{systems, Entry};
+use super::timeresp::{is_line_style, systems, Entry};
 use crate::builtins_funfun::warn;
 use crate::cplx::C;
 use crate::error::{rt, rt_id, LangError};
@@ -49,7 +49,12 @@ pub(crate) struct Locus<'a> {
 }
 
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
-    let (entries, rest) = systems(a, true)?;
+    let (mut entries, rest) = systems(a, true)?;
+    // Text that is no line style is taken for the name of an option.
+    for style in entries.iter_mut().filter_map(|e| e.style.take_if(|s| which == "bode" && !is_line_style(s))) {
+        let text = format!("The name-value pair \"{}\" will be removed in a future release. Type \"help DynamicSystem/bode\" for available syntaxes.", style.text()?);
+        warn(it, &text);
+    }
     if which == "bandwidth" {
         return match (entries.as_slice(), rest) {
             ([e], []) => Ok(vec![Value::num(bandwidth(it, e, -3.0)?)]),
@@ -95,13 +100,18 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
 /// A vector of frequencies, or the range `{wmin,wmax}`.
 pub(crate) fn sweep(v: &Value) -> R<Sweep> {
     match v {
-        Value::Cell(c) if c.data.len() == 2 => {
-            let (low, high) = (c.data[0].scalar()?, c.data[1].scalar()?);
-            if !(low > 0.0 && high > low && high.is_finite()) {
-                let text = "The frequency interval must be specified as {WMIN,WMAX} where WMIN and WMAX are real frequencies satisfying 0<=WMIN<WMAX<=Inf.";
-                return rt_id("Control:analysis:rfinputs11", text);
+        Value::Cell(c) => {
+            let end = |v: &Value| match v {
+                Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && m.is_scalar() => m.data[0],
+                _ => f64::NAN,
+            };
+            match c.data.iter().map(end).collect::<Vec<_>>()[..] {
+                [low, high] if low >= 0.0 && high > low => Ok(Sweep::Range(low, high)),
+                _ => {
+                    let text = "The frequency interval must be specified as {WMIN,WMAX} where WMIN and WMAX are real frequencies satisfying 0<=WMIN<WMAX<=Inf.";
+                    rt_id("Control:analysis:rfinputs11", text)
+                }
             }
-            Ok(Sweep::Range(low, high))
         }
         Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && m.is_vector() && m.data.iter().all(|x| !x.is_nan()) => Ok(Sweep::Points(m.data.clone())),
         _ => rt_id("Control:analysis:rfinputs22", "The frequency grid must be specified as a vector of real numbers."),
@@ -116,10 +126,18 @@ pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool, purpose
         channels.push(Channel::all(e)?);
     }
     let range = match sweep {
-        Sweep::Range(low, high) => Some((*low, *high)),
-        Sweep::Auto => {
+        Sweep::Range(low, high) if *low > 0.0 && high.is_finite() => Some((*low, *high)),
+        // An end at 0 or Inf is replaced by the one of the automatic range.
+        sweep @ (Sweep::Auto | Sweep::Range(..)) => {
             let each = channels.iter().zip(entries).map(|(c, e)| usual_range(c, e.model.ts())).collect::<R<Vec<_>>>()?;
-            each.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            let all = each.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+            match *sweep {
+                Sweep::Range(low, high) => all.map(|(a, b)| {
+                    let low = if low > 0.0 { low } else { a.min(high / 10.0) };
+                    (low, if high.is_finite() { high } else { b.max(low * 10.0) })
+                }),
+                _ => all,
+            }
         }
         Sweep::Points(_) => None,
     };
@@ -750,7 +768,7 @@ fn bandwidth(it: &mut Interpreter, e: &Entry, drop: f64) -> R<f64> {
     }
     let level = e.dc_gains()?[0].abs() * 10f64.powf(drop / 20.0);
     if !level.is_finite() {
-        warn(it, "The \"bandwidth\" command returns NaN for models with infinite DC gain.");
+        it.emit_warning("The \"bandwidth\" command returns NaN for models with infinite DC gain.".to_string(), "Control:analysis:BandwidthNaN".to_string());
         return Ok(f64::NAN);
     }
     let c = Channel::all(e)?.swap_remove(0);

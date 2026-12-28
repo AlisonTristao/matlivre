@@ -5,9 +5,10 @@
 //! A discrete-time channel is run as its difference equation. An ss is simulated as a whole, by
 //! `ss_responses`.
 
-use super::analysis::{all_poles, continuous, dc_gain, factored_dc_gain, is_stable};
+use super::analysis::{continuous, dc_gain, factored_dc_gain, is_stable};
 use super::class::{entries, is_model, model_from};
 use super::convert::to_tf;
+use super::descriptor::without_e;
 use super::errors;
 use super::freqresp::Channel;
 use super::model::{is_zero, period, Model, Ss, Tf, ONE, ZERO};
@@ -44,10 +45,6 @@ impl Entry {
         Ok(Entry { model: model_from(o)?, style: None })
     }
 
-    pub fn poles(&self) -> R<Vec<C>> {
-        all_poles(&self.model)
-    }
-
     /// The gain of every channel for a constant input.
     pub fn dc_gains(&self) -> R<Vec<C>> {
         Ok(match &self.model {
@@ -75,8 +72,15 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
 
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (entries, rest) = systems(a, which != "initial")?;
+    if let Some(style) = entries.iter().filter_map(|e| e.style.as_ref()).find(|s| !is_line_style(s)) {
+        return rt_id("Control:analysis:rfinputs02", format!("\"{}\" is not a valid plot style.", style.text()?));
+    }
     if nargout > 0 && entries.len() > 1 {
         return errors::one_model(which);
+    }
+    // The states that an algebraic equation gives are not simulated.
+    if nargout > 2 && matches!(&entries[0].model, Model::Ss(m) if without_e(m).map_or(true, |x| x.order() < m.order())) {
+        return rt_id("Control:analysis:NotSupportedSimulationSingularE", "Cannot simulate state trajectory when E matrix is singular. Use DSS2SS to extract an equivalent explicit representation.");
     }
     if which == "lsim" {
         return lsim(it, &entries, rest, nargout);
@@ -143,6 +147,16 @@ fn states_of(e: &Entry, x: Vec<f64>, count: usize, pages: usize) -> Value {
     }
 }
 
+/// A zpk as an ss, and any other model as it is.
+fn with_states(e: &Entry) -> R<Entry> {
+    let model = match &e.model {
+        Model::Zpk(m) => Model::Ss(statespace::from_zpk(m)?),
+        Model::Ss(m) => Model::Ss(m.clone()),
+        Model::Tf(m) => Model::Tf(m.clone()),
+    };
+    Ok(Entry { model, style: None })
+}
+
 /// The initial state that is given for all the models.
 fn initial_state(v: &Value, entries: &[Entry]) -> R<Vec<f64>> {
     if entries.iter().any(|e| !matches!(e.model, Model::Ss(_))) {
@@ -152,6 +166,10 @@ fn initial_state(v: &Value, entries: &[Entry]) -> R<Vec<f64>> {
         Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && (m.is_empty() || m.is_vector()) && entries.iter().all(|e| e.model.order() == m.numel()) => Ok(m.data.clone()),
         _ => rt_id("Control:analysis:timeresp1", "The length of the initial condition XINIT must match the number of states."),
     }
+}
+
+pub(crate) fn is_line_style(v: &Value) -> bool {
+    v.text().is_ok_and(|s| crate::graphics::parse_line_spec(&s).is_some())
 }
 
 /// The models, each with an optional line style, at the start of the arguments. They must have the
@@ -198,12 +216,18 @@ enum Span {
 }
 
 fn span(v: &Value) -> R<Span> {
+    match v {
+        Value::Num(m) if m.kind != Kind::Char && m.is_scalar() && m.data[0].is_nan() => return Ok(Span::Auto),
+        Value::Num(m) if m.kind != Kind::Char && !(m.is_scalar() && m.is_complex()) => {}
+        _ => return wrong_final_time(),
+    }
     let t = times(v)?;
     match t.as_slice() {
         [] => Ok(Span::Auto),
         [last] if *last > 0.0 => Ok(Span::To(0.0, *last)),
         [first, last] if *first >= 0.0 && last > first => Ok(Span::To(*first, *last)),
-        [_] | [_, _] => rt_id("Control:analysis:rfinputs13", "In time response commands, the final time must be a positive scalar."),
+        [_] => wrong_final_time(),
+        [_, _] => wrong_times(),
         t if t[0] < 0.0 => wrong_times(),
         t => Ok(Span::Samples(t[0], spacing(t)?, t.len())),
     }
@@ -214,6 +238,10 @@ fn times(v: &Value) -> R<Vec<f64>> {
         Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && (m.is_empty() || m.is_vector()) && m.data.iter().all(|x| x.is_finite()) => Ok(m.data.clone()),
         _ => wrong_times(),
     }
+}
+
+fn wrong_final_time<T>() -> R<T> {
+    rt_id("Control:analysis:rfinputs13", "In time response commands, the final time must be a positive scalar.")
 }
 
 fn wrong_times<T>() -> R<T> {
@@ -656,7 +684,16 @@ fn forced_response(it: &mut Interpreter, b: &[f64], a: &[f64], u: &[f64], dt: f6
 /// The states need an ss, and their initial values `x0` only matter for one.
 fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (u, t, options) = match rest {
-        [Value::Num(u), t, options @ ..] => (u, times(t)?, options),
+        [Value::Num(u), t, options @ ..] if !matches!(t, Value::Num(t) if t.is_empty()) => (u, times(t)?, options),
+        [Value::Num(u), rest @ ..] if !u.is_empty() => {
+            // The samples of a discrete-time model have their own times.
+            let ts = entries[0].model.ts();
+            if ts == 0.0 {
+                return rt_id("Control:analysis:rfinputs05", "When simulating the response to a specific input signal, the time vector must be specified for continuous-time models.");
+            }
+            let count = if u.is_vector() { u.numel() } else { u.rows() };
+            (u, (0..count).map(|k| k as f64 * period(ts)).collect(), rest.get(1..).unwrap_or(&[]))
+        }
         _ => return rt_id("Control:analysis:rfinputs20", "In \"lsim(SYS,U,T)\", T must be specified and nonempty when U is empty."),
     };
     let (mut lines, mut x0) = (None, None);
@@ -668,9 +705,9 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
                 other => return rt(format!("'{other}' is not a method of lsim. Use 'zoh' or 'foh'.")),
             },
             Value::Num(x0) if x0.is_empty() => {}
-            // MATLAB accepts a state for the other classes too, whose states are not known.
-            Value::Num(x0) if x0.is_vector() && entries.iter().all(|e| !matches!(e.model, Model::Ss(_))) => {}
-            _ => x0 = Some(initial_state(o, entries)?),
+            // MATLAB accepts a state for a tf too, but does not use it.
+            Value::Num(x0) if x0.is_vector() && entries.iter().all(|e| matches!(e.model, Model::Tf(_))) => {}
+            _ => x0 = Some(initial_state(o, &entries.iter().map(with_states).collect::<R<Vec<_>>>()?)?),
         }
     }
     let nu = entries[0].model.size().1;
@@ -690,6 +727,12 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
         check_period(model.ts(), dt)?;
         let (y, x) = match model {
             Model::Tf(m) => (each_forced(it, m, &inputs, (dt, count), lines)?, Vec::new()),
+            // The initial state is the one of the ss that a zpk converts to.
+            Model::Zpk(m) if x0.is_some() => {
+                let x0 = x0.clone().unwrap_or_default();
+                let r = forced(it, &statespace::from_zpk(m)?, &inputs, &x0, lines, &Samples { first: 0.0, dt, count, keep: false })?;
+                (r.y, Vec::new())
+            }
             Model::Zpk(m) => (each_forced(it, &to_tf(m)?, &inputs, (dt, count), lines)?, Vec::new()),
             Model::Ss(m) => {
                 let x0 = x0.clone().unwrap_or_else(|| vec![0.0; m.order()]);

@@ -1850,3 +1850,36 @@ fn stepinfo_corner_cases_recorded() {
     holds("S = stepinfo(tf(1,[1 1]));\nassert(abs(S.SettlingMin-0.9045007413978059) < 1e-12 && abs(S.SettlingMax-0.99933930655199021) < 1e-12 && abs(S.PeakTime-7.3222205957194406) < 1e-10 && 1/S.Undershoot == -Inf)\nassert(isequaln(stepinfo(tf(1,[1 1]),1),S))\nS = stepinfo(tf(1,[1 1]),'SettlingTimeThreshold',1e-4);\nassert(isnan(S.SettlingTime) && isnan(S.TransientTime))\n");
     holds("S = stepinfo(tf([1 0],[1 1]));\nassert(S.RiseTime == 0 && isnan(S.SettlingTime) && abs(S.SettlingMin-6.6069344800978591e-4) < 1e-12 && S.Overshoot == Inf && S.Undershoot == Inf)\nS = stepinfo('a');\nassert(S.Peak == 97 && S.SettlingTime == 0 && S.PeakTime == 1)\n");
 }
+
+#[test]
+fn response_arguments_recorded() {
+    let time = "In time response commands, the final time must be a positive scalar.";
+    let vector = "In time response commands, the time vector must be real, finite, and must contain monotonically increasing and evenly spaced time samples.";
+    let range = "The frequency interval must be specified as {WMIN,WMAX} where WMIN and WMAX are real frequencies satisfying 0<=WMIN<WMAX<=Inf.";
+    let state = "Cannot simulate state trajectory when E matrix is singular. Use DSS2SS to extract an equivalent explicit representation.";
+    let margin = "Invalid syntax. Use [...]=MARGIN(SYS) or [...]=MARGIN(SYS,Focus=[FMIN,FMAX]).";
+    for (src, id, message) in [
+        ("step(G,'a')", "Control:analysis:rfinputs02", "\"a\" is not a valid plot style."),
+        ("step(G,[2 1])", "Control:analysis:rfinputs14", vector),
+        ("step(G,1i)", "Control:analysis:rfinputs13", time),
+        ("impulse(G,{1})", "Control:analysis:rfinputs13", time),
+        ("lsim(G,1:3)", "Control:analysis:rfinputs05", "When simulating the response to a specific input signal, the time vector must be specified for continuous-time models."),
+        ("bode(G,{1})", "Control:analysis:rfinputs11", range),
+        ("nyquist(G,{1,2,3})", "Control:analysis:rfinputs11", range),
+        ("evalfr(G,'a')", "MATLAB:polyval:InvalidX", "Query points must be a floating-point vector."),
+        ("evalfr(G,[1 2])", "Control:analysis:evalfr1", "The second input argument of the \"evalfr\" command must be a scalar.  Use the \"freqresp\" command to compute the response over a frequency grid."),
+        ("a = margin(G,2)", "Control:analysis:margin5", margin),
+        ("margin(2)", "MATLAB:narginchk:notEnoughInputs", "Not enough input arguments."),
+        ("stepinfo(G,'Foo')", "Controllib:general:CompleteOptionsValuePairs2", "Options must be specified as name/value pairs."),
+        ("stepinfo(G,'RiseTimeLimits',5)", "Controllib:plots:RespInfoCheck2", "The rise time limits must be a real 1-by-2 vector with nondecreasing values between 0 and 1."),
+        ("[y,t,x] = step(P,0:2)", "Control:analysis:NotSupportedSimulationSingularE", state),
+    ] {
+        let message = message.replace('\'', "''");
+        holds(&format!("G = tf(1,[1 1]); P = ss([1 2;3 4],[1;0],[1 1],0); P.E = [1 0;0 0];\ntry\n  {src};\n  error('none');\ncatch err\nend\nassert(strcmp(err.identifier,'{id}') && strcmp(err.message,'{message}'))\n"));
+    }
+    holds("G = tf(1,[1 1]);\n[~,t] = step(G,NaN); [~,v] = step(G);\nassert(isequal(t,v))\n[~,~,w] = bode(G,{0,1});\nassert(w(1) > 0 && w(end) == 1)\n");
+    // A zpk starts from the state that is given, and a discrete model has its own times.
+    holds("y = lsim(zpk([],-2,1),1:3,0:2,5);\nassert(max(abs(y-[5;1.3928425953739101;1.3369992847214873])) < 1e-12)\nH = tf(1,[1 -0.5],0.1);\nassert(isequal(lsim(H,1:3),lsim(H,1:3,0:0.1:0.2)))\n");
+    // When one channel of an ss is infinite, all of them are.
+    holds("G = ss(tf({[1 0] 1;0 [1 2]},{1 [1 1];1 [1 3]}));\nassert(isequal(evalfr(G,Inf),Inf(2)))\nlastwarn('');\nbandwidth(tf(1,[1 0]));\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:analysis:BandwidthNaN'))\n");
+}
