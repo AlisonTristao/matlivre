@@ -8,9 +8,9 @@ use super::class::entries;
 use super::descriptor::explicit;
 use super::model::{Ss, ONE, ZERO};
 use super::statespace::{balance, reflect, reflect_rows, reflector, value_at, Num};
-use super::timeresp::{apply, dot, is_smooth, transition, Input};
+use super::timeresp::{apply, dot, improper, is_smooth, transition, Input};
 use crate::cplx::C;
-use crate::error::{rt, rt_id, LangError};
+use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
 use std::borrow::Cow;
 
@@ -85,7 +85,7 @@ fn simulated(m: &Ss) -> R<Cow<'_, Ss>> {
     }
     let x = explicit(m)?;
     if !x.derivatives.is_empty() {
-        return rt_id("Control:analysis:NotSupportedSimulationImproperSys", "Cannot simulate the time response of improper (non-causal) models.");
+        return improper();
     }
     Ok(x.model)
 }

@@ -14,6 +14,7 @@ pub mod construct;
 pub mod convert;
 pub mod descriptor;
 pub mod display;
+pub mod errors;
 pub mod freqresp;
 pub mod interconnect;
 pub mod margins;
@@ -29,6 +30,7 @@ pub mod transmission;
 pub mod zpk_interconnect;
 
 use crate::builtins::Ret;
+use crate::error::rt;
 use crate::interp::Interpreter;
 use crate::value::*;
 
@@ -52,5 +54,12 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
     if class::NAMES.contains(&name) {
         return class::call(it, name, a, nargout);
     }
-    Ok(None)
+    let is_model = |v: &Value| matches!(v, Value::Object(o) if class::is_model(o));
+    match a.first() {
+        Some(v) if name == "abs" && is_model(v) => errors::not_numeric(),
+        Some(Value::Num(_)) if name == "dcgain" && a.len() == 1 => rt("Wrong number of input arguments."),
+        // The methods of a model, called without one.
+        Some(v) if !is_model(v) && class::is_method(name) && !crate::builtins::exists(name) => rt(format!("Undefined function '{name}' for input arguments of type '{}'.", v.class_name())),
+        _ => Ok(None),
+    }
 }

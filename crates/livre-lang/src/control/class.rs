@@ -30,6 +30,11 @@ fn all_methods() -> impl Iterator<Item = &'static &'static str> {
     [METHODS, access::METHODS, analysis::METHODS, channels::METHODS, freqresp::METHODS, interconnect::METHODS, statespace::METHODS, timeresp::METHODS].into_iter().flatten()
 }
 
+/// Whether the classes have a method with this name.
+pub(crate) fn is_method(name: &str) -> bool {
+    all_methods().any(|m| *m == name)
+}
+
 fn tf_class() -> Rc<ClassDef> {
     thread_local! {
         static DEF: Rc<ClassDef> = build_class("tf");

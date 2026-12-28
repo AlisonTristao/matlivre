@@ -9,6 +9,7 @@ use super::class::{is_model, model_from, ss_value};
 use super::construct::from_matrices;
 use super::convert::ss_of;
 use super::descriptor::{explicit, joined_e};
+use super::errors;
 use super::interconnect::{connected, domain, feedback_sign, shared_channels, warn_if_infinite};
 use super::model::{Ss, Variable, Zpk, ZERO};
 use super::statespace::{at, built, is_finite, to_zpk};
@@ -35,7 +36,7 @@ const MOST_STATES: usize = 10_000;
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Value>> {
     let arg = |i: usize| match a.get(i) {
         Some(v) => operand(v),
-        None => rt("Not enough input arguments."),
+        None => errors::too_few_inputs(),
     };
     let m = match which {
         "uplus" => arg(0)?,
@@ -68,7 +69,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
-            _ => return rt("The exponent of a model must be an integer."),
+            _ => return errors::wrong_exponent(),
         },
         "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
         "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
@@ -94,7 +95,7 @@ pub(crate) fn operand(v: &Value) -> R<Ss> {
     match v {
         Value::Object(o) if is_model(o) => ss_of(model_from(o)?),
         Value::Num(k) if k.kind != Kind::Char => from_matrices(&none, &none, &none, v, 0.0),
-        _ => rt("An ss model can only be combined with another model or a numeric matrix."),
+        _ => errors::wrong_operand(v),
     }
 }
 
@@ -189,7 +190,7 @@ fn sum(a: &Ss, b: &Ss) -> R<Ss> {
     };
     let [a, b] = [a, b].map(|m| if size(m) == (1, 1) && to != (1, 1) { Cow::Owned(filled(m)) } else { Cow::Borrowed(m) });
     if size(&a) != size(&b) {
-        return rt("The models to add must have the same numbers of outputs and inputs.");
+        return errors::different_sizes();
     }
     let (n1, n) = (a.order(), a.order() + b.order());
     Ok(Ss {
@@ -214,7 +215,7 @@ pub(super) fn product(a: &Ss, b: &Ss) -> R<Ss> {
         return if b.order() == 0 || au <= ay { product(a, &repeated(b, au)) } else { product(&repeated(b, ay), a) };
     }
     if au != by {
-        return rt("The number of inputs of the first model must be the number of outputs of the second one.");
+        return errors::different_sizes();
     }
     let (n1, n) = (a.order(), a.order() + b.order());
     Ok(Ss {
@@ -289,7 +290,7 @@ fn with_algebraic(e: Option<&Matrix>, n: usize, more: usize) -> Matrix {
 fn power(m: &Ss, k: f64) -> R<Ss> {
     let (ny, nu) = size(m);
     if ny != nu {
-        return rt("Only a model with as many inputs as outputs can be raised to a power.");
+        return errors::power_not_square();
     }
     let inverted;
     let m = if k < 0.0 {
@@ -397,7 +398,7 @@ fn parallel(a: &Ss, b: &Ss, channels: &[Value]) -> R<Ss> {
 pub(crate) fn feedback(g: &Ss, k: &Ss, sign: f64) -> R<Option<Ss>> {
     let (ny, nu) = size(g);
     if size(k) != (nu, ny) {
-        return rt("The second model of a feedback loop must have as many inputs as the first one has outputs, and as many outputs as it has inputs.");
+        return errors::wrong_loop_sizes();
     }
     let ts = sample_time(g, k)?;
     let (n1, n) = (g.order(), g.order() + k.order());

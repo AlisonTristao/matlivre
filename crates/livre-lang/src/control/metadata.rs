@@ -58,6 +58,15 @@ pub(crate) fn names(o: &Object, name: &str) -> Vec<String> {
     }
 }
 
+/// The outputs (`side` 0) or the inputs (1) that have this name, or that are in the group with it.
+pub(crate) fn channels_named(o: &Object, side: usize, name: &str) -> Option<Vec<usize>> {
+    if let Some(k) = names(o, &format!("{}Name", SIDES[side])).iter().position(|n| n == name) {
+        return Some(vec![k]);
+    }
+    let groups = Side::of(&of(o)?, SIDES[side], size(o)[side]).groups;
+    groups.into_iter().find(|(n, _)| n == name).map(|(_, at)| at)
+}
+
 /// The unit of time.
 pub(crate) fn time_unit(o: &Object) -> String {
     value(o, "TimeUnit").text().unwrap_or_default()

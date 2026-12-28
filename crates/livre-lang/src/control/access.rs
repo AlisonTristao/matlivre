@@ -5,7 +5,7 @@
 //! are left alone. `class::call` runs them.
 
 use super::class::{cell_of, gains, is_model, model_from, model_value, props, roots_cell};
-use super::construct::{check_roots, check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
+use super::construct::{check_matrix, check_roots, check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
 use super::metadata;
 use super::model::{Model, Variable};
 use crate::ast::Expr;
@@ -259,6 +259,7 @@ fn with_data(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
         Model::Tf(m) => m.variable,
         Model::Zpk(m) => m.variable,
         Model::Ss(m) => {
+            pairs.iter().filter(|(name, _)| *name != "Ts").try_for_each(|(name, v)| check_matrix(name, v))?;
             let of = |p: &str, m: &Matrix| new(p, &|| Value::Num(m.clone()));
             let e = new("E", &|| m.e.clone().map_or_else(Value::empty, Value::Num));
             return Ok(Model::Ss(from_matrices(&of("A", &m.a), &of("B", &m.b), &of("C", &m.c), &of("D", &m.d), ts)?.with_e(&e)?));

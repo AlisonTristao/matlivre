@@ -3,7 +3,7 @@
 
 use crate::builtins::{arg, m_arg, none, num2str_scalar, one, Ret};
 use crate::display::fmt_g;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::format::{process_escapes, sprintf};
 use crate::interp::Interpreter;
 use crate::nd::{self, Dims};
@@ -512,6 +512,9 @@ pub fn call(it: &mut Interpreter, name: &str, args: &[Value], nargout: usize) ->
             one(Value::chars(&s))
         }
         "append" => {
+            if a.is_empty() {
+                return rt_id("MATLAB:narginchk:notEnoughInputs", "Not enough input arguments.");
+            }
             let mut acc = arg(a, 0, name)?.clone();
             for v in &a[1..] {
                 acc = if matches!(acc, Value::Str(_)) || matches!(v, Value::Str(_)) {

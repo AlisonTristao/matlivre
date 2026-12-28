@@ -3,9 +3,11 @@
 use super::access::{changed, named_values};
 use super::class::{channels, entries, is_model, model_from, ss_value, to_value, zpk_value};
 use super::convert::{ss_of, tf_of, to_zpk, zpk_of};
+use super::errors;
 use super::metadata;
 use super::model::{Ss, Tf, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::identity;
+use super::statespace::is_finite;
 use crate::builtins::{one, Ret};
 use crate::cplx::C;
 use crate::error::{rt, rt_id, LangError};
@@ -134,11 +136,13 @@ fn ss(a: &[Value], others: &mut Others) -> R<Ss> {
         [] => from_matrices(&none, &none, &none, &none, 0.0),
         [Value::Object(o)] if is_model(o) => ss_of(model_from(o)?),
         [Value::Object(o), ..] if is_model(o) => rt("The options of the conversion to ss are not supported yet."),
-        [d @ Value::Num(_)] => from_matrices(&none, &none, &none, d, 0.0),
-        [_] => rt("The input of ss must be a numeric matrix or a model."),
-        [_, _] | [_, _, _] => rt("The A, B, C and D matrices of an ss model must all be given."),
+        [d @ Value::Num(_)] if is_finite_matrix(d) => from_matrices(&none, &none, &none, d, 0.0),
+        [_] => errors::wrong_matrix("D"),
+        [_, _] | [_, _, _] => invalid_syntax("ss"),
+        [first, ..] if first.is_text() => invalid_syntax("ss"),
         [a, b, c, d, rest @ ..] => {
             let (_, ts) = options("ss", rest, others)?;
+            [("A", a), ("B", b), ("C", c), ("D", d)].into_iter().try_for_each(|(name, v)| check_matrix(name, v))?;
             from_matrices(a, b, c, d, ts)
         }
     }
@@ -150,7 +154,7 @@ pub(crate) fn from_matrices(a: &Value, b: &Value, c: &Value, d: &Value, ts: f64)
     let (a, mut b, mut c, mut d) = (matrix(a)?, matrix(b)?, matrix(c)?, matrix(d)?);
     let n = a.rows();
     if a.cols() != n {
-        return rt("The A matrix must be square.");
+        return rt_id("Controllib:general:ssProperties4", "The \"A\" matrix must be square.");
     }
     if n == 0 && b.is_empty() && c.is_empty() {
         let (ny, nu) = (c.rows().max(d.rows()), b.cols().max(d.cols()));
@@ -164,22 +168,39 @@ pub(crate) fn from_matrices(a: &Value, b: &Value, c: &Value, d: &Value, ts: f64)
         }
     }
     if b.rows() != n {
-        return rt("The A and B matrices must have the same number of rows.");
+        return different_rows("A", "B");
     }
     if c.cols() != n {
-        return rt("The A and C matrices must have the same number of columns.");
+        return different_columns("A", "C");
     }
     let (ny, nu) = (c.rows(), b.cols());
     if (d.rows(), d.cols()) != (ny, nu) && (d.is_empty() || (d.is_scalar() && d.data[0] == 0.0 && d.im_at(0) == 0.0)) {
         d = Matrix::zeros(ny, nu);
     }
     if d.cols() != nu {
-        return rt("The B and D matrices must have the same number of columns.");
+        return different_columns("B", "D");
     }
     if d.rows() != ny {
-        return rt("The C and D matrices must have the same number of rows.");
+        return different_rows("C", "D");
     }
     Ok(Ss { a, b, c, d, e: None, ts })
+}
+
+fn different_rows<T>(one: &str, other: &str) -> R<T> {
+    rt_id("Controllib:general:ssProperties1", format!("The \"{one}\" and \"{other}\" matrices must have the same number of rows."))
+}
+
+fn different_columns<T>(one: &str, other: &str) -> R<T> {
+    rt_id("Controllib:general:ssProperties2", format!("The \"{one}\" and \"{other}\" matrices must have the same number of columns."))
+}
+
+fn is_finite_matrix(v: &Value) -> bool {
+    matches!(v, Value::Num(m) if m.kind != Kind::Char && m.is_2d() && is_finite(m))
+}
+
+/// Refuses a matrix, given by the user, that is not of finite numbers.
+pub(crate) fn check_matrix(name: &str, v: &Value) -> R<()> {
+    if is_finite_matrix(v) { Ok(()) } else { errors::wrong_matrix(name) }
 }
 
 /// A matrix of a state-space model.

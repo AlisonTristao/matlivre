@@ -6,6 +6,7 @@
 use super::class::{is_model, model_from, zpk_value};
 use super::construct::gain;
 use super::convert::{expand, to_zpk, zpk_of};
+use super::errors;
 use super::interconnect::{connected, domain, product_size, shared_channels, warn_if_infinite};
 use super::model::{is_zero, leading, real_factors, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::{inverse_factors, ALGEBRAIC};
@@ -22,7 +23,7 @@ type R<T> = Result<T, LangError>;
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Value>> {
     let arg = |i: usize| match a.get(i) {
         Some(v) => operand(v),
-        None => rt("Not enough input arguments."),
+        None => errors::too_few_inputs(),
     };
     let m = match which {
         "uplus" => arg(0)?,
@@ -51,7 +52,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(arg(0)?, k.data[0])?,
-            _ => return rt("The exponent of a model must be an integer."),
+            _ => return errors::wrong_exponent(),
         },
         "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
         "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
@@ -71,8 +72,8 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
 pub(crate) fn operand(v: &Value) -> R<Zpk> {
     match v {
         Value::Object(o) if is_model(o) => zpk_of(model_from(o)?),
-        Value::Num(k) => to_zpk(&gain(k)?),
-        _ => rt("A zpk model can only be combined with another model or a numeric matrix."),
+        Value::Num(k) if k.kind != Kind::Char => to_zpk(&gain(k)?),
+        _ => errors::wrong_operand(v),
     }
 }
 
@@ -187,7 +188,7 @@ fn negated(mut m: Zpk) -> Zpk {
 fn sum(a: &Zpk, b: &Zpk) -> R<Zpk> {
     let (ny, nu) = if a.is_siso() { (b.ny, b.nu) } else { (a.ny, a.nu) };
     if !b.is_siso() && (b.ny, b.nu) != (ny, nu) {
-        return rt("The models to add must have the same numbers of outputs and inputs.");
+        return errors::different_sizes();
     }
     build(ny, nu, domain(a.setting(), b.setting())?, |i, j| channel_sum(&[a.at(i, j), b.at(i, j)]))
 }
@@ -199,7 +200,7 @@ fn product(a: &Zpk, b: &Zpk) -> R<Zpk> {
         return build(ny, nu, on, |i, j| Ok(channel_product(a.at(i, j), b.at(i, j))));
     }
     if a.nu != b.ny {
-        return rt("The number of inputs of the first model must be the number of outputs of the second one.");
+        return errors::different_sizes();
     }
     build(a.ny, b.nu, on, |i, j| {
         let terms: Vec<Channel> = (0..a.nu).map(|k| channel_product(a.at(i, k), b.at(k, j))).collect();
@@ -227,7 +228,7 @@ fn infinite((ny, nu): (usize, usize), (variable, ts): (Variable, f64)) -> Zpk {
 
 fn power(m: Zpk, k: f64) -> R<Zpk> {
     if m.ny != m.nu {
-        return rt("Only a model with as many inputs as outputs can be raised to a power.");
+        return errors::power_not_square();
     }
     let base = if k < 0.0 { inverse(m)? } else { m };
     let times = k.abs() as usize;
@@ -319,7 +320,10 @@ fn parallel(a: &Zpk, b: &Zpk, channels: &[Value]) -> R<Zpk> {
 /// G / (1 + G K), whose zeros are the zeros of G and the poles of K.
 fn feedback(g: &Zpk, k: &Zpk, rest: &[Value]) -> R<Zpk> {
     let sign = super::interconnect::feedback_sign(rest)?;
-    if !g.is_siso() || !k.is_siso() {
+    if (k.ny, k.nu) != (g.nu, g.ny) {
+        return errors::wrong_loop_sizes();
+    }
+    if !g.is_siso() {
         return rt("Feedback with several inputs or outputs is not supported yet.");
     }
     let (variable, ts) = domain(g.setting(), k.setting())?;

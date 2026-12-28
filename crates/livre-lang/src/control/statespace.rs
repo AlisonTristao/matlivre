@@ -10,10 +10,11 @@ use super::analysis::{factored_at, factored_dc_gain};
 use super::class::{matrix_of, ss_value};
 use super::convert::{expand, ss_of};
 use super::descriptor::{explicit, without_e, Explicit};
+use super::errors;
 use super::model::{is_zero, leading, real_factors, shared_states, Model, Poly, Sharing, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use crate::builtins_matfun::{eig_pencil, eig_values};
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::ops::{matmul_any, solve_any, take_warnings};
 use crate::signal::lapack_eig;
 use crate::value::*;
@@ -31,16 +32,21 @@ pub(crate) fn method(which: &str, m: Model, rest: &[Value]) -> R<Vec<Value>> {
         }
         ("ssdata", ..) => rt("The options of ssdata are not supported yet."),
         (_, Model::Ss(m), [Value::Num(t)]) => Ok(vec![ss_value(&transformed(&m, t)?)]),
-        (_, Model::Ss(_), _) => rt("ss2ss needs a model and the matrix of the state transformation."),
-        _ => rt("ss2ss needs a state-space model."),
+        (_, Model::Ss(_), []) => errors::too_few_inputs(),
+        (_, Model::Ss(_), _) => wrong_transformation(),
+        (_, m, _) => errors::wrong_class(which, if matches!(m, Model::Zpk(_)) { "zpk" } else { "tf" }),
     }
+}
+
+fn wrong_transformation<T>() -> R<T> {
+    rt_id("Control:transformation:ss2ss1", "The second input argument of the \"ss2ss\" command must be a square invertible matrix with as many rows as states.")
 }
 
 /// The same model in the states T x.
 fn transformed(m: &Ss, t: &Matrix) -> R<Ss> {
     let n = m.order();
     if !t.is_2d() || t.kind == Kind::Char || (t.rows(), t.cols()) != (n, n) {
-        return rt("The state transformation must be a square matrix with as many rows as the model has states.");
+        return wrong_transformation();
     }
     // T A, C and T E are divided by T together, with one factorization.
     let (ta, ny) = (matmul_any(t, &m.a)?, m.c.rows());
@@ -53,7 +59,7 @@ fn transformed(m: &Ss, t: &Matrix) -> R<Ss> {
     });
     let x = solve_any(&t.transpose(), &stacked)?;
     if !take_warnings().is_empty() || !is_finite(&x) {
-        return rt("The state transformation must be an invertible matrix.");
+        return rt_id("Control:transformation:ss2ss2", "The similarity transformation T is singular to working precision.");
     }
     let e = te.map(|_| built(n, n, |i, j| at(&x, j, n + ny + i)));
     Ok(Ss { a: built(n, n, |i, j| at(&x, j, i)), b: matmul_any(t, &m.b)?, c: built(ny, n, |i, j| at(&x, j, n + i)), d: m.d.clone(), e, ts: m.ts })

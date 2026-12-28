@@ -2,6 +2,7 @@
 //! `zero`, `dcgain`, `evalfr`, `isstable` and `damp`.
 
 use super::class::matrix_of;
+use super::errors;
 use super::model::{is_zero, leading, period, real_factors, Model, Tf, Zpk, ONE, ZERO};
 use super::statespace;
 use super::transmission::transmission_zeros;
@@ -20,7 +21,7 @@ pub const NAMES: &[&str] = &["dsort", "esort"];
 
 pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
     if a.is_empty() {
-        return rt("Not enough input arguments.");
+        return errors::too_few_inputs();
     }
     if a.len() > 1 {
         return rt("Too many input arguments.");
@@ -28,9 +29,10 @@ pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> R
     if nargout > 2 {
         return rt("Too many output arguments.");
     }
-    let p = m_arg(a, 0, name)?;
+    let mut p = m_arg(a, 0, name)?;
     if !p.is_empty() && !p.is_vector() {
-        return rt("The poles must be a vector.");
+        // Every entry of a matrix is a pole.
+        p.dims = vec![p.numel(), 1];
     }
     match name {
         // Discrete time: the farther from the origin, the less stable.
@@ -69,6 +71,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
             m => Ok(vec![each_channel(m, |n, d, ts| dc_gain(n, d, ts), factored_dc_gain)]),
         },
         "evalfr" => match rest {
+            [] => errors::too_few_inputs(),
             [Value::Num(x)] if x.is_scalar() => {
                 let x = C::new(x.data[0], x.im_at(0));
                 if let Model::Ss(m) = m {

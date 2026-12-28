@@ -1670,7 +1670,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 }
                 Value::Str(s) if kind == Kind::Double => mat(Matrix::from_dims(s.dims.clone(), s.data.iter().map(|x| x.as_deref().and_then(|t| t.trim().parse().ok()).unwrap_or(f64::NAN)).collect())),
                 Value::Time(t) if kind == Kind::Double => mat(crate::time::to_numeric(t)),
-                other => rt(format!("Conversion to {name} from {} is not possible.", other.class_name())),
+                other => rt_id("MATLAB:invalidConversion", format!("Conversion to {name} from {} is not possible.", other.class_name())),
             }
         }
         "cast" => {

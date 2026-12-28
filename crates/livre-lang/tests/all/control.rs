@@ -48,7 +48,9 @@ fn pole_sorting_keeps_shape_and_pairs() {
 
 #[test]
 fn pole_sorting_refuses_wrong_input() {
-    assert_eq!(shown("dsort(magic(3))"), ["Error: The poles must be a vector."]);
+    // The entries of a matrix are taken as a column.
+    holds("assert(isequal(dsort(magic(3)),(9:-1:1)'))\n");
+    assert_eq!(shown("pole(1)"), ["Error: Undefined function 'pole' for input arguments of type 'double'."]);
     assert_eq!(shown("esort()"), ["Error: Not enough input arguments."]);
     assert_eq!(shown("esort(1,2)"), ["Error: Too many input arguments."]);
 }
@@ -73,9 +75,9 @@ fn ctrb_and_obsv_by_hand() {
 
 #[test]
 fn ctrb_and_obsv_refuse_wrong_input() {
-    assert_eq!(shown("ctrb([1 2],[1;2])"), ["Error: The A matrix must be square."]);
-    assert_eq!(shown("ctrb(eye(2),[1 2 3])"), ["Error: The A and B matrices must have the same number of rows."]);
-    assert_eq!(shown("obsv(eye(2),[1 2 3])"), ["Error: The A and C matrices must have the same number of columns."]);
+    assert_eq!(shown("ctrb([1 2],[1;2])"), ["Error: In the \"ctrb(A,B)\" command, the A matrix must be square with as many rows as B."]);
+    assert_eq!(shown("ctrb(eye(2),[1 2 3])"), ["Error: In the \"ctrb(A,B)\" command, the A matrix must be square with as many rows as B."]);
+    assert_eq!(shown("obsv(eye(2),[1 2 3])"), ["Error: In the \"obsv(A,C)\" command, the A matrix must be square with as many columns as C."]);
     assert_eq!(shown("ctrb(eye(2))"), ["Error: Not enough input arguments."]);
     assert_eq!(shown("obsv(1,2,3)"), ["Error: Too many input arguments."]);
 }
@@ -526,16 +528,16 @@ fn series_parallel_and_feedback() {
 #[test]
 fn tf_arithmetic_refuses_wrong_input() {
     for (src, part) in [
-        ("G*tf(1,[1 2],0.1);", "sample time"),
-        ("G+tf(ones(2))+tf(ones(3));", "numbers of outputs"),
-        ("tf(ones(2))*tf(ones(3));", "number of outputs"),
+        ("G*tf(1,[1 2],0.1);", "Sampling times must agree"),
+        ("G+tf(ones(2))+tf(ones(3));", "I/O dimensions must agree"),
+        ("tf(ones(2))*tf(ones(3));", "I/O dimensions must agree"),
         ("inv(tf(ones(2,3)));", "as many inputs as outputs"),
-        ("G^0.5;", "integer"),
-        ("G*'a';", "numeric matrix"),
-        ("G*{1};", "numeric matrix"),
+        ("G^0.5;", "must be a scalar integer"),
+        ("G*'a';", "Variables of type \"char\" cannot be combined"),
+        ("G*{1};", "Variables of type \"cell\" cannot be combined"),
         ("feedback(tf(-1),1);", "singular algebraic loops"),
-        ("feedback(tf(ones(2)),1);", "not supported yet"),
-        ("series(G,G,2,1);", "from 1 to 1"),
+        ("feedback(tf(ones(2)),1);", "compatible I/O sizes"),
+        ("series(G,G,2,1);", "some index in OUTPUTS1 is out of range"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -730,16 +732,15 @@ fn response_plots() {
 #[test]
 fn responses_refuse_wrong_input() {
     for (src, part) in [
-        ("step(tf([1 0 0],[1 1]));", "more zeros than poles"),
+        ("step(tf([1 0 0],[1 1]));", "improper (non-causal)"),
         ("step(G,[0 1 3]);", "evenly spaced"),
-        ("step(G,-1);", "positive"),
-        ("step(tf(1,[1 2],0.1),0:0.2:1);", "sample time"),
-        ("y = step(G,G);", "only one model"),
+        ("step(G,-1);", "positive scalar"),
+        ("step(tf(1,[1 2],0.1),0:0.2:1);", "must match the sample time"),
+        ("y = step(G,G);", "operates on a single model"),
         ("step(tf([1i 1],[1 2]));", "complex"),
-        ("lsim(G,1:3,0:3);", "one row per time"),
-        ("lsim(G);", "input signal"),
+        ("lsim(G,1:3,0:3);", "as many rows as samples"),
+        ("lsim(G);", "T must be specified"),
         ("stepinfo({1});", "needs"),
-        ("stepinfo(G,'Foo',1);", "no option"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -843,15 +844,15 @@ fn frequency_plots() {
 #[test]
 fn frequency_functions_refuse_wrong_input() {
     for (src, part) in [
-        ("bode(G,{10,1});", "increasing"),
-        ("bode(G,'r',1i);", "real vector"),
-        ("m = bode(G,G);", "only one model"),
+        ("bode(G,{10,1});", "0<=WMIN<WMAX<=Inf"),
+        ("bode(G,'r',1i);", "vector of real numbers"),
+        ("m = bode(G,G);", "operates on a single model"),
         ("bode(G,1,2);", "Only one frequency"),
-        ("bandwidth(G,3);", "negative"),
-        ("bandwidth(tf(ones(2)));", "one input"),
-        ("margin(tf(ones(2)));", "one input"),
+        ("bandwidth(G,3);", "negative value expressed in dB"),
+        ("bandwidth(tf(ones(2)));", "must be a SISO model"),
+        ("margin(tf(ones(2)));", "requires a SISO model"),
         ("margin('a');", "needs"),
-        ("margin([1 2],[1 2],1);", "same number"),
+        ("margin([1 2],[1 2],1);", "same number of entries"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -1045,18 +1046,18 @@ fn zpk_refuses_wrong_input() {
         ("G = zpk(1,2,3,0.1,'Variable','z^-1','DisplayFormat','frequency');", "'roots'"),
         ("zpkdata(G,2)", "Arrays of models"),
         ("zpkdata(G,'w')", "'v'"),
-        ("G+zpk(1,2,3,0.1)", "same sample time"),
-        ("zpk(ones(2))+zpk(ones(3))", "same numbers"),
-        ("zpk(ones(2))*zpk(ones(3))", "number of inputs"),
-        ("G^0.5", "integer"),
+        ("G+zpk(1,2,3,0.1)", "Sampling times must agree"),
+        ("zpk(ones(2))+zpk(ones(3))", "I/O dimensions must agree"),
+        ("zpk(ones(2))*zpk(ones(3))", "I/O dimensions must agree"),
+        ("G^0.5", "must be a scalar integer"),
         ("inv(zpk(ones(2,3)))", "as many inputs as outputs"),
-        ("feedback(G,zpk(ones(2)))", "not supported yet"),
-        ("series(G,G,1)", "outputs of the first"),
-        ("G+'a'", "numeric matrix"),
-        ("step(zpk([1 2],3,1))", "more zeros than poles"),
+        ("feedback(G,zpk(ones(2)))", "compatible I/O sizes"),
+        ("series(G,G,1)", "all I/O names of all systems"),
+        ("G+'a'", "Variables of type \"char\" cannot be combined"),
+        ("step(zpk([1 2],3,1))", "improper (non-causal)"),
         ("step(zpk([],1i,1))", "complex coefficients"),
-        ("bandwidth(zpk(ones(2)))", "one input"),
-        ("margin(zpk(ones(2)))", "one input"),
+        ("bandwidth(zpk(ones(2)))", "must be a SISO model"),
+        ("margin(zpk(ones(2)))", "requires a SISO model"),
     ] {
         let out = shown(&format!("G = zpk(1,2,3);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -1206,7 +1207,7 @@ fn ss_class_and_properties() {
     // The number of states can change when all the matrices are given together.
     holds("G = set(ss(-1,1,1,0),'A',-eye(2),'B',[1;1],'C',[1 1]);\nassert(order(G) == 2)\n");
     holds("G = ss(ones(2,3));\nassert(isstatic(G) && isequal(size(G),[2 3]) && isequal(size(G.A),[0 0]) && isequal(size(G.B),[0 3]) && isequal(size(G.C),[2 0]))\n");
-    holds("G = ss(-1,1,1,0);\nassert(isproper(G) && issiso(G) && isreal(G) && isfinite(G) && isct(G) && ~isdt(G) && ~isstatic(G) && ~isempty(G) && isempty(ss()))\nassert(~isreal(ss(1i,1,1,0)) && ~isfinite(ss(Inf,1,1,0)))\n");
+    holds("G = ss(-1,1,1,0);\nassert(isproper(G) && issiso(G) && isreal(G) && isfinite(G) && isct(G) && ~isdt(G) && ~isstatic(G) && ~isempty(G) && isempty(ss()))\nassert(~isreal(ss(1i,1,1,0)) && ~isfinite(inv(ss(0))))\n");
     assert_eq!(shown("size(ss(-eye(5),ones(5,1),ones(2,5),0))"), ["State-space model with 2 outputs, 1 inputs, and 5 states.\n"]);
 }
 
@@ -1295,14 +1296,14 @@ fn ctrb_and_obsv_of_ss() {
 #[test]
 fn ss_refuses_wrong_input() {
     for (src, part) in [
-        ("ss(1,2)", "must all be given"),
-        ("ss([1 2],1,1,0)", "must be square"),
-        ("ss(eye(2),1,[1 1],0)", "A and B matrices"),
-        ("ss(eye(2),[1;1],1,0)", "A and C matrices"),
-        ("ss(1,1,1,[1 2])", "B and D matrices"),
-        ("ss(1,1,1,[1;2])", "C and D matrices"),
-        ("ss('a',1,1,0)", "numeric matri"),
-        ("ss({1})", "numeric matrix or a model"),
+        ("ss(1,2)", "Type \"help ss\""),
+        ("ss([1 2],1,1,0)", "The \"A\" matrix must be square"),
+        ("ss(eye(2),1,[1 1],0)", "\"A\" and \"B\" matrices must have the same number of rows"),
+        ("ss(eye(2),[1;1],1,0)", "\"A\" and \"C\" matrices must have the same number of columns"),
+        ("ss(1,1,1,[1 2])", "\"B\" and \"D\" matrices must have the same number of columns"),
+        ("ss(1,1,1,[1;2])", "\"C\" and \"D\" matrices must have the same number of rows"),
+        ("ss('a',1,1,0)", "Type \"help ss\""),
+        ("ss({1})", "The \"D\" matrix must be a numeric array"),
         ("ss(1,1,1,0,-2)", "\"Ts\" property"),
         ("ss(1,1,1,0,'Variable','s')", "matches the identifier \"Variable\""),
         ("ss(1,1,1,0,'StateName',{'x','v'})", "one text for each"),
@@ -1313,12 +1314,13 @@ fn ss_refuses_wrong_input() {
         ("ssdata(ss(tf([1 0],1)))", "E matrix is invertible"),
         ("ctrb(ss(tf([1 0],1)))", "E matrix is invertible"),
         ("G.A = [1 2]", "must be square"),
-        ("ss2ss(G,0)", "invertible"),
-        ("ss2ss(G,[1 2])", "square matrix"),
-        ("ss2ss(tf(1,[1 1]),1)", "state-space model"),
-        ("ctrb(tf(1,[1 1]))", "state-space model"),
+        ("ss2ss(G,0)", "singular to working precision"),
+        ("ss2ss(G,[1 2])", "square invertible matrix"),
+        ("ss2ss(tf(1,[1 1]),1)", "cannot be used for models of class \"tf\""),
+        ("ctrb(tf(1,[1 1]))", "cannot be used for models of class \"tf\""),
         ("ssdata(G,'cell')", "not supported yet"),
-        ("pole(ss(NaN,1,1,0))", "NaN or Inf"),
+        ("ss(NaN,1,1,0)", "The \"A\" matrix must be a numeric array without Inf or NaN"),
+        ("G.B = Inf", "The \"B\" matrix must be a numeric array without Inf or NaN"),
     ] {
         let out = shown(&format!("G = ss(-1,1,1,0);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -1466,30 +1468,30 @@ fn ss_plots() {
 #[test]
 fn ss_arithmetic_and_responses_refuse_wrong_input() {
     for (src, part) in [
-        ("G+ss(ones(2))+ss(ones(3))", "same numbers"),
-        ("ss(ones(2,3))*ss(ones(2,3))", "number of inputs"),
-        ("G+ss(1,1,1,0,0.1)", "same sample time"),
-        ("G+'a'", "numeric matrix"),
+        ("G+ss(ones(2))+ss(ones(3))", "I/O dimensions must agree"),
+        ("ss(ones(2,3))*ss(ones(2,3))", "I/O dimensions must agree"),
+        ("G+ss(1,1,1,0,0.1)", "Sampling times must agree"),
+        ("G+'a'", "Variables of type \"char\" cannot be combined"),
         ("inv(ss([1 2]))", "as many inputs as outputs"),
-        ("G^0.5", "integer"),
+        ("G^0.5", "must be a scalar integer"),
         ("G^1e6", "too large"),
-        ("ss([1 2])^2", "as many inputs as outputs"),
+        ("ss([1 2])^2", "same number of inputs and outputs"),
         ("step(G+tf([1 0 0],[1 1]),1)", "improper (non-causal)"),
         ("lsim(ss(tf([1 0],1)),0:2,0:2)", "improper (non-causal)"),
         ("initial(ss(tf([1 0],1))*G*G,[1 2 3 4],1)", "E matrix is invertible"),
-        ("feedback(G,ss(ones(2)))", "as many inputs"),
+        ("feedback(G,ss(ones(2)))", "compatible I/O sizes"),
         ("feedback(G,1,1,1)", "not supported yet"),
-        ("initial(G)", "initial state"),
-        ("initial(G,[1 2])", "one entry per state"),
-        ("initial(tf(1,[1 1]),1)", "state-space model"),
-        ("lsim(G,0:2,0:2,[1 2])", "one entry per state"),
+        ("initial(G)", "XINIT is required"),
+        ("initial(G,[1 2])", "match the number of states"),
+        ("initial(tf(1,[1 1]),1)", "state-space models"),
+        ("lsim(G,0:2,0:2,[1 2])", "match the number of states"),
         ("step(ss(1i,1,1,0))", "complex"),
-        ("step(ss(NaN,1,1,0),1)", "NaN or Inf"),
-        ("bode(ss(NaN,1,1,0))", "NaN or Inf"),
-        ("step(ss(0.5,1,1,0,0.1),0:0.2:1)", "sample time"),
-        ("bandwidth(ss(ones(2)))", "one input and one output"),
-        ("zero(ss(-1,[NaN 1],1,[0 0]))", "NaN or Inf"),
-        ("margin(ss(ones(2)))", "one input and one output"),
+        ("step(ss(NaN,1,1,0),1)", "without Inf or NaN"),
+        ("bode(ss(NaN,1,1,0))", "without Inf or NaN"),
+        ("step(ss(0.5,1,1,0,0.1),0:0.2:1)", "must match the sample time"),
+        ("bandwidth(ss(ones(2)))", "must be a SISO model"),
+        ("zero(ss(-1,[NaN 1],1,[0 0]))", "without Inf or NaN"),
+        ("margin(ss(ones(2)))", "requires a SISO model"),
     ] {
         let out = shown(&format!("G = ss(-1,1,1,0);\n{src};"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -1651,19 +1653,24 @@ fn concatenation_of_different_classes() {
 fn channels_refuse_wrong_input() {
     for model in ["M", "zpk(M)", "ss(M)"] {
         for (src, part) in [
-            ("G(3,1)", "position 1 exceeds"),
-            ("G(1,4)", "position 2 exceeds"),
-            ("G(0,1)", "must be positive integers"),
-            ("G(1)", "two subscripts"),
-            ("G(:)", "two subscripts"),
-            ("G(1,1,2)", "Arrays of models"),
-            ("[G G(1,:)]", "same number of outputs"),
-            ("[G; G(:,1)]", "same number of inputs"),
+            ("G(3,1)", "Subscript no. 1 is out of range"),
+            ("G(1,4)", "Subscript no. 2 is out of range"),
+            ("G(0,1)", "Subscript no. 1 is out of range"),
+            ("G(1.5,1)", "Index in position 1 is invalid"),
+            ("G('a',1)", "The name \"a\" does not match any channel or group"),
+            ("G{1}", "Brace indexing is not supported for variables of type"),
+            ("G==G", "Argument must be numeric, char, or logical"),
+            ("abs(G)", "Argument must be numeric, char, or logical"),
+            ("G(1)", "Use two or more subscripts to index into MIMO models"),
+            ("G(:)", "Use two or more subscripts to select or delete all elements"),
+            ("G(1,1,2)", "Subscript no. 3 is out of range"),
+            ("[G G(1,:)]", "same number of outputs/rows"),
+            ("[G; G(:,1)]", "same number of inputs/columns"),
             ("[G 1]", "same number of outputs"),
-            ("[G 'ab']", "numeric matrix"),
+            ("[G 'ab']", "Variables of type \"char\" cannot be combined"),
             ("[G {1}]", "Variables of type \"cell\" cannot be combined"),
             ("[{1}; G]", "Variables of type \"cell\" cannot be combined"),
-            ("[G [tf(1,[1 1],0.1); 1]]", "same sample time"),
+            ("[G [tf(1,[1 1],0.1); 1]]", "Sampling times must agree"),
             ("cat(3,G,G)", "Arrays of models"),
         ] {
             let out = shown(&format!("M = tf({{1 [1 3] 2;[1 0] 5 [2 1]}},{{[1 1] [1 0.5 4] 1;[1 2] [1 3 2] [1 2]}});\nG = {model};\nP = {src};"));
@@ -1752,23 +1759,23 @@ fn models_built_channel_by_channel() {
 #[test]
 fn changing_channels_refuses_wrong_input() {
     for (src, part) in [
-        ("G(1) = 5", "two subscripts"),
+        ("G(1) = 5", "Use two or more subscripts to index into MIMO models"),
         ("H(2) = 5", "Arrays of models"),
         ("E = []; E(1,2) = H", "value of type 'tf' is not convertible to 'double'"),
         ("G(1,1,2) = 5", "Arrays of models"),
-        ("G(1,1) = 'a'", "numeric matrix can be assigned"),
-        ("G(1,1) = {1}", "numeric matrix can be assigned"),
+        ("G(1,1) = 'a'", "model of class \"char\" into a model of class \"tf\""),
+        ("G(1,1) = {1}", "model of class \"cell\" into a model of class \"tf\""),
         ("G(1,:) = [1 2 3]", "Unable to perform assignment"),
-        ("G(1,1) = tf(1,[1 1],0.1)", "same sample time"),
-        ("G(1,1).Ts = 0.1", "same sample time"),
-        ("G(1,2) = []", "Only whole outputs"),
-        ("G(3,:) = []", "exceeds"),
+        ("G(1,1) = tf(1,[1 1],0.1)", "Sampling times must agree"),
+        ("G(1,1).Ts = 0.1", "Sampling times must agree"),
+        ("G(1,2) = []", "only one noncolon index"),
+        ("G(3,:) = []", "out of range for deletion"),
         ("S(1,:) = [1 2 3]", "Unable to perform assignment"),
         ("S(1,:) = [1;2]", "left side is 1-by-2 and the size of the right side is 2-by-1"),
-        ("S(1,1) = tf(1,[1 1],0.1)", "same sample time"),
-        ("append(G,'a')", "numeric matrix"),
-        ("append(G,{1})", "numeric matrix"),
-        ("append(G,tf(1,[1 1],0.1))", "same sample time"),
+        ("S(1,1) = tf(1,[1 1],0.1)", "Sampling times must agree"),
+        ("append(G,'a')", "Variables of type \"char\" cannot be combined"),
+        ("append(G,{1})", "Variables of type \"cell\" cannot be combined"),
+        ("append(G,tf(1,[1 1],0.1))", "Sampling times must agree"),
     ] {
         let out = shown(&format!("G = tf({{1 2;3 4}},[1 1]); H = tf(1,[1 1]); S = ss(G);\n{src};"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");

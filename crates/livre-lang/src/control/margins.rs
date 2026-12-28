@@ -11,7 +11,7 @@ use super::statespace;
 use super::timeresp::Entry;
 use crate::builtins::Ret;
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
 use crate::signal::poly::roots_matlab;
 use crate::value::*;
@@ -28,8 +28,8 @@ pub(crate) struct Margins {
     pub wcp: f64,
 }
 
-/// `[Gm,Pm,Wcg,Wcp] = margin(G)` or `margin(mag,phase,w)`, where w can be left out; without outputs, the Bode plot of G
-/// with its margins.
+/// `[Gm,Pm,Wcg,Wcp] = margin(G)` or `margin(mag,phase,w)`, where w can be left out; without
+/// outputs, the Bode plot of G with its margins.
 pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> Ret {
     if nargout > 4 {
         return rt("Too many output arguments.");
@@ -38,7 +38,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
         [Value::Object(o), rest @ ..] if is_model(o) => {
             let entry = Entry::new(o)?;
             if entry.model.size() != (1, 1) {
-                return rt("margin needs a model with one input and one output.");
+                return rt_id("Control:analysis:margin1", "MARGIN requires a SISO model.");
             }
             let sweep = match rest {
                 [] => Sweep::Auto,
@@ -64,7 +64,8 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
                 _ => &Matrix::col((1..=mag.numel()).map(|k| k as f64).collect()),
             };
             if mag.numel() != w.numel() || phase.numel() != w.numel() || mag.is_complex() || phase.is_complex() || w.is_complex() {
-                return rt("The magnitude, the phase and the frequencies must be real and have the same number of elements.");
+                let text = "In the \"margin(MAG,PHASE,W)\" command, MAG, PHASE, and W must be vectors of real numbers with the same number of entries.";
+                return rt_id("Control:analysis:margin2", text);
             }
             of_data(&mag.data, &phase.data, &w.data)
         }

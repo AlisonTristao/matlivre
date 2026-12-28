@@ -8,6 +8,7 @@
 use super::class::{from_object, is_ss, is_tf, is_zpk, to_value};
 use super::construct::gain;
 use super::convert::to_tf;
+use super::errors;
 use super::model::{is_zero, Poly, Tf, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::{inverse_factors, SINGULAR};
 use super::statespace::from_tf;
@@ -30,7 +31,7 @@ type Size = (usize, usize);
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Value>> {
     let arg = |i: usize| match a.get(i) {
         Some(v) => operand(v),
-        None => rt("Not enough input arguments."),
+        None => errors::too_few_inputs(),
     };
     let most = match which {
         "uplus" | "uminus" | "inv" | "transpose" | "ctranspose" => 1,
@@ -71,7 +72,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         }
         "mpower" => match a.get(1) {
             Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
-            _ => return rt("The exponent of a model must be an integer."),
+            _ => return errors::wrong_exponent(),
         },
         "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
         "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
@@ -96,8 +97,8 @@ pub(crate) fn warn_if_infinite(it: &mut Interpreter, which: &str, is_finite: boo
 pub(crate) fn operand(v: &Value) -> R<Tf> {
     match v {
         Value::Object(o) if is_tf(o) => from_object(o),
-        Value::Num(k) => gain(k),
-        _ => rt("A tf model can only be combined with another tf model or a numeric matrix."),
+        Value::Num(k) if k.kind != Kind::Char => gain(k),
+        _ => errors::wrong_operand(v),
     }
 }
 
@@ -112,7 +113,7 @@ pub(crate) fn domain((a, a_ts, a_static): (Variable, f64, bool), (b, b_ts, b_sta
         if (b_ts == 0.0 && b_static) || (b_ts == -1.0 && a_ts > 0.0) {
             return Ok((a, a_ts));
         }
-        return rt("The models must have the same sample time.");
+        return errors::different_sample_times();
     }
     // The least usual of two variables was chosen on purpose.
     let rank = |v: Variable| match v {
@@ -183,7 +184,7 @@ fn negated(mut m: Tf) -> Tf {
 fn sum(a: &Tf, b: &Tf) -> R<Tf> {
     let (ny, nu) = if a.is_siso() { (b.ny, b.nu) } else { (a.ny, a.nu) };
     if !b.is_siso() && (b.ny, b.nu) != (ny, nu) {
-        return rt("The models to add must have the same numbers of outputs and inputs.");
+        return errors::different_sizes();
     }
     build(ny, nu, domain(a.setting(), b.setting())?, |i, j| channel_sum(a.at(i, j), b.at(i, j)))
 }
@@ -195,7 +196,7 @@ fn product(a: &Tf, b: &Tf) -> R<Tf> {
         return build(ny, nu, on, |i, j| channel_product(a.at(i, j), b.at(i, j)));
     }
     if a.nu != b.ny {
-        return rt("The number of inputs of the first model must be the number of outputs of the second one.");
+        return errors::different_sizes();
     }
     build(a.ny, b.nu, on, |i, j| {
         (0..a.nu).fold((vec![ZERO], vec![ONE]), |(n, d), k| {
@@ -226,13 +227,13 @@ pub(crate) fn product_size(a: Size, b: Size) -> R<Size> {
     match (a, b) {
         ((1, 1), size) | (size, (1, 1)) => Ok(size),
         ((ny, shared), (inner, nu)) if shared == inner => Ok((ny, nu)),
-        _ => rt("The number of inputs of the first model must be the number of outputs of the second one."),
+        _ => errors::different_sizes(),
     }
 }
 
 fn power(m: &Tf, k: f64) -> R<Tf> {
     if m.ny != m.nu {
-        return rt("Only a model with as many inputs as outputs can be raised to a power.");
+        return errors::power_not_square();
     }
     let base = if k < 0.0 { inverse(m)? } else { m.clone() };
     let mut out = build(m.ny, m.nu, (m.variable, m.ts), |i, j| (vec![if i == j { ONE } else { ZERO }], vec![ONE]))?;
@@ -290,6 +291,10 @@ fn positions(v: &Value, count: usize) -> R<Vec<usize>> {
     Ok(at)
 }
 
+fn outside(channels: &Matrix, count: usize) -> bool {
+    channels.data.iter().any(|&k| k < 1.0 || k > count as f64)
+}
+
 fn selected(m: &Tf, outputs: &[usize], inputs: &[usize]) -> R<Tf> {
     build(outputs.len(), inputs.len(), (m.variable, m.ts), |i, j| {
         let k = outputs[i] + inputs[j] * m.ny;
@@ -311,6 +316,10 @@ fn series(a: &Tf, b: &Tf, channels: &[Value]) -> R<Tf> {
 pub(crate) fn connected(a: Size, b: Size, channels: &[Value]) -> R<Option<(Vec<usize>, Vec<usize>)>> {
     match channels {
         [] => Ok(None),
+        [Value::Num(outputs), Value::Num(inputs)] if outside(outputs, a.0) || outside(inputs, b.1) => {
+            let list = if outside(outputs, a.0) { "OUTPUTS1" } else { "INPUTS2" };
+            rt_id("Control:general:IndexOutOfRange", format!("In the \"series(M1,M2,OUTPUTS1,INPUTS2)\" command, some index in {list} is out of range."))
+        }
         [outputs, inputs] => {
             let (o, i) = (positions(outputs, a.0)?, positions(inputs, b.1)?);
             if o.len() != i.len() {
@@ -318,7 +327,7 @@ pub(crate) fn connected(a: Size, b: Size, channels: &[Value]) -> R<Option<(Vec<u
             }
             Ok(Some((o, i)))
         }
-        _ => rt("Both the outputs of the first model and the inputs of the second one must be given."),
+        _ => rt_id("Control:combination:UndefinedIONames", "When using I/O names to connect systems, all I/O names of all systems must be defined."),
     }
 }
 
@@ -363,7 +372,10 @@ pub(crate) fn shared_channels(a: Size, b: Size, channels: &[Value]) -> R<Option<
 /// G / (1 + G K) with one common denominator, so the order does not grow as in `G/(1+G*K)`.
 fn feedback(g: &Tf, k: &Tf, rest: &[Value]) -> R<Tf> {
     let sign = feedback_sign(rest)?;
-    if !g.is_siso() || !k.is_siso() {
+    if (k.ny, k.nu) != (g.nu, g.ny) {
+        return errors::wrong_loop_sizes();
+    }
+    if !g.is_siso() {
         return rt("Feedback with several inputs or outputs is not supported yet.");
     }
     let (variable, ts) = domain(g.setting(), k.setting())?;

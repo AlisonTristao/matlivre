@@ -6,6 +6,7 @@
 //! in.
 
 use super::analysis::{continuous, factored_at, ratio_at};
+use super::errors;
 use super::model::{is_zero, leading, period, Model, ONE};
 use super::plots;
 use super::ss_responses::Sampler;
@@ -13,7 +14,7 @@ use super::statespace;
 use super::timeresp::{systems, Entry};
 use crate::builtins_funfun::warn;
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
 use crate::signal::poly::{real_col, roots_matlab};
 use crate::value::*;
@@ -57,7 +58,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         };
     }
     if nargout > 0 && entries.len() > 1 {
-        return rt("With output arguments, only one model can be evaluated.");
+        return errors::one_model(which);
     }
     let sweep = match rest {
         [] => Sweep::Auto,
@@ -92,12 +93,13 @@ pub(crate) fn sweep(v: &Value) -> R<Sweep> {
         Value::Cell(c) if c.data.len() == 2 => {
             let (low, high) = (c.data[0].scalar()?, c.data[1].scalar()?);
             if !(low > 0.0 && high > low && high.is_finite()) {
-                return rt("The range of frequencies must be two increasing positive numbers.");
+                let text = "The frequency interval must be specified as {WMIN,WMAX} where WMIN and WMAX are real frequencies satisfying 0<=WMIN<WMAX<=Inf.";
+                return rt_id("Control:analysis:rfinputs11", text);
             }
             Ok(Sweep::Range(low, high))
         }
         Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && m.is_vector() && m.data.iter().all(|x| !x.is_nan()) => Ok(Sweep::Points(m.data.clone())),
-        _ => rt("The frequencies must be a real vector or a range {wmin,wmax}."),
+        _ => rt_id("Control:analysis:rfinputs22", "The frequency grid must be specified as a vector of real numbers."),
     }
 }
 
@@ -403,10 +405,10 @@ pub(crate) fn crossing(f: impl Fn(f64) -> R<f64>, mut a: f64, mut b: f64) -> R<f
 /// falls so far.
 fn bandwidth(it: &mut Interpreter, e: &Entry, drop: f64) -> R<f64> {
     if e.model.size() != (1, 1) {
-        return rt("bandwidth needs a model with one input and one output.");
+        return rt_id("Control:general:FirstArgSISOModel", "The first input argument of the \"bandwidth\" command must be a SISO model.");
     }
     if !(drop < 0.0 && drop.is_finite()) {
-        return rt("The gain drop must be a negative number of dB.");
+        return rt_id("Control:analysis:bandwidth1", "The second input argument of the \"bandwidth\" command must be a real negative value expressed in dB.");
     }
     let level = e.dc_gains()?[0].abs() * 10f64.powf(drop / 20.0);
     if !level.is_finite() {

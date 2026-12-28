@@ -9,6 +9,7 @@ use super::class::{entries, is_model, is_ss, is_zpk, model_from, model_value, pr
 use super::construct::gain;
 use super::convert::{ss_of, tf_of, zpk_of};
 use super::descriptor::joined_e;
+use super::errors;
 use super::interconnect::{self, domain};
 use super::metadata;
 use super::model::{Model, Ss, Tf, Variable, Zpk, ONE, ZERO};
@@ -30,6 +31,9 @@ type R<T> = Result<T, LangError>;
 
 /// `append(G1,G2,...)` and `blkdiag(G1,G2,...)`: each model with its own inputs and outputs.
 pub(crate) fn method(a: &[Value]) -> R<Vec<Value>> {
+    if a.is_empty() {
+        return errors::too_few_inputs();
+    }
     Ok(vec![together(a, Layout::Diagonal)?])
 }
 
@@ -56,7 +60,7 @@ fn is_first(k: &IndexArg) -> bool {
 fn subscripts(o: &Object, idx: &[IndexArg]) -> R<[IndexArg; 2]> {
     match idx {
         [k] if size(o).iter().all(|&n| n <= 1) => Ok([k.clone(), IndexArg::scalar(0)]),
-        [_] => rt("A model with several channels needs two subscripts, the outputs and the inputs."),
+        [_] => rt_id("Control:ltiobject:subsref4", "Use two or more subscripts to index into MIMO models or model arrays, as in the \"sys(2,1)\" command."),
         [i, j, rest @ ..] if rest.iter().all(is_first) => Ok([i.clone(), j.clone()]),
         _ => rt("Arrays of models are not supported yet."),
     }
@@ -72,6 +76,40 @@ fn each_table(o: &Object, [outputs, inputs]: &[IndexArg; 2], f: impl Fn(&Value, 
         _ => Ok(v.clone()),
     });
     Ok(Value::Object(Object { class: o.class.clone(), props: Rc::new(RefCell::new(changed.collect::<R<_>>()?)) }))
+}
+
+/// `G(outputs,inputs)` with the subscripts as the user wrote them: numbers, or the names of
+/// channels or of groups of them.
+pub fn read(o: &Object, given: &[Value]) -> R<Value> {
+    let size = size(o);
+    let is_colon = |v: &Value| matches!(v, Value::Num(m) if m.kind == Kind::Char && m.to_string_lossy() == ":");
+    if given.len() == 1 && size.iter().any(|&n| n > 1) && is_colon(&given[0]) {
+        return rt_id("Control:ltiobject:subsref5", "Use two or more subscripts to select or delete all elements, as in the \"sys(:,:)\" command.");
+    }
+    let one = |(k, v): (usize, &Value)| match v {
+        Value::Num(m) if m.kind != Kind::Char => {
+            if m.data.iter().any(|x| x.fract() != 0.0) {
+                return rt(format!("Index in position {} is invalid. Array indices must be positive integers or logical values.", k + 1));
+            }
+            if given.len() > 1 && m.kind != Kind::Logical && m.data.iter().any(|&x| x < 1.0 || x > size.get(k).map_or(1.0, |&n| n as f64)) {
+                return out_of_range(k);
+            }
+            indexing::to_index_arg(v)
+        }
+        v if v.is_text() && !is_colon(v) => {
+            let name = v.text()?;
+            match (k < 2).then(|| metadata::channels_named(o, k, &name)).flatten() {
+                Some(ix) => Ok(IndexArg::List { dims: vec![1, ix.len()], ix, from_mask: false }),
+                None => rt_id("Control:ltiobject:subsref7", format!("The name \"{name}\" does not match any channel or group.")),
+            }
+        }
+        v => indexing::to_index_arg(v),
+    };
+    index(o, &given.iter().enumerate().map(one).collect::<R<Vec<_>>>()?)
+}
+
+fn out_of_range<T>(k: usize) -> R<T> {
+    rt_id("Control:ltiobject:subsref2", format!("Subscript no. {} is out of range.", k + 1))
 }
 
 /// `G(outputs,inputs)`. An ss keeps all its states.
@@ -118,7 +156,7 @@ pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
     let new = match rhs {
         Value::Object(o) if is_model(o) => model_from(o)?,
         Value::Num(k) if k.kind != Kind::Char => Model::Tf(gain(k)?),
-        _ => return rt("Only a model or a numeric matrix can be assigned to the channels of a model."),
+        v => return rt_id("Control:ltiobject:subsasgn3", format!("Cannot assign a model of class \"{}\" into a model of class \"{}\".", v.class_name(), base.class.name)),
     };
     let new = model_value(&match model_from(&base)? {
         Model::Tf(m) => Model::Tf(tf_assigned(m, &to, tf_of(new)?)?),
@@ -133,10 +171,19 @@ fn no_channel() -> IndexArg {
     IndexArg::List { ix: Vec::new(), dims: vec![0, 0], from_mask: false }
 }
 
+fn different_blocks<T>(to: (usize, usize), from: (usize, usize)) -> R<T> {
+    let text = "Unable to perform assignment because the size of the left side is";
+    rt_id("MATLAB:subsassigndimmismatch", format!("{text} {}-by-{} and the size of the right side is {}-by-{}.", to.0, to.1, from.0, from.1))
+}
+
 fn removed(o: &Object, from: &[IndexArg; 2]) -> R<Value> {
     let [outputs, inputs] = from;
     if !matches!(outputs, IndexArg::All) && !matches!(inputs, IndexArg::All) {
-        return rt("Only whole outputs, G(i,:) = [], or whole inputs, G(:,j) = [], can be removed from a model.");
+        return rt_id("Control:ltiobject:subsasgn1", "A null assignment can have only one noncolon index.");
+    }
+    let size = size(o);
+    if from.iter().zip(&size).any(|(k, &n)| matches!(k, IndexArg::List { ix, .. } if ix.iter().any(|&i| i >= n))) {
+        return rt_id("Control:ltiobject:subsasgn2", "Index is out of range for deletion.");
     }
     if matches!((outputs, inputs), (IndexArg::All, IndexArg::All)) {
         return index(o, &[no_channel(), IndexArg::All]);
@@ -146,7 +193,6 @@ fn removed(o: &Object, from: &[IndexArg; 2]) -> R<Value> {
         let at = k.positions(n);
         n > 0 && (0..n).all(|p| at.contains(&p))
     };
-    let size = size(o);
     if matches!(outputs, IndexArg::All) && is_all(inputs, size[1]) {
         return index(o, &[IndexArg::All, no_channel()]);
     }
@@ -162,7 +208,8 @@ fn removed(o: &Object, from: &[IndexArg; 2]) -> R<Value> {
 /// Writes the entries of one table over those of another one, which may grow.
 fn place<T: Clone>(table: &mut Vec<T>, (ny, nu): (usize, usize), to: &[IndexArg; 2], new: Vec<T>, (y, u): (usize, usize), fill: T) -> R<(usize, usize)> {
     let mut dims = vec![ny, nu];
-    nd::assign(&mut dims, table, to, &[y, u], new, fill)?;
+    let wrong_size = |e: LangError| if e.message.contains("size of the right side") { e.with_id("MATLAB:subsassigndimmismatch") } else { e };
+    nd::assign(&mut dims, table, to, &[y, u], new, fill).map_err(wrong_size)?;
     Ok((dims[0], dims[1]))
 }
 
@@ -194,8 +241,7 @@ fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
     let (ny, nu) = place(&mut d, size, to, entries(&new.d), from, ZERO)?;
     let [outputs, inputs] = [to[0].positions(ny), to[1].positions(nu)];
     if from != (1, 1) && from != (outputs.len(), inputs.len()) {
-        let text = "Unable to perform assignment because the size of the left side is";
-        return rt(format!("{text} {}-by-{} and the size of the right side is {}-by-{}.", outputs.len(), inputs.len(), from.0, from.1));
+        return different_blocks((outputs.len(), inputs.len()), from);
     }
     // The output or the input of `new` that takes each place. A single one takes all of them.
     let taker = |at: &[usize], count: usize, own: usize| -> Vec<Option<usize>> {
@@ -266,8 +312,8 @@ pub fn any_model(items: &[Value]) -> bool {
 
 /// `[G1 G2 ...]` (`dim` 1) or `[G1; G2; ...]` (`dim` 0).
 pub fn concat(items: &[Value], dim: usize) -> R<Value> {
-    if items.iter().any(|v| matches!(v, Value::Cell(_))) {
-        return rt_id("Control:general:InvalidOperand", "Invalid operand. Variables of type \"cell\" cannot be combined with other models.");
+    if let Some(cell) = items.iter().find(|v| matches!(v, Value::Cell(_))) {
+        return errors::wrong_operand(cell);
     }
     match dim {
         0 => together(items, Layout::Column),
@@ -299,10 +345,10 @@ fn joined_size(sizes: &[(usize, usize)], layout: Layout) -> R<(usize, usize)> {
     let sizes: Vec<_> = sizes.iter().copied().filter(|s| *s != (0, 0)).collect();
     let (ny, nu) = sizes.first().copied().unwrap_or((0, 0));
     if layout == Layout::Column && sizes.iter().any(|s| s.1 != nu) {
-        return rt("Models one above the other must have the same number of inputs.");
+        return rt_id("Control:combination:vertcat1", "In \"[M1;M2]\", M1 and M2 must have the same number of inputs/columns.");
     }
     if layout == Layout::Row && sizes.iter().any(|s| s.0 != ny) {
-        return rt("Models side by side must have the same number of outputs.");
+        return rt_id("Control:combination:horzcat1", "In \"[M1,M2]\", M1 and M2 must have the same number of outputs/rows.");
     }
     let (all_ny, all_nu) = sizes.iter().fold((0, 0), |(y, u), s| (y + s.0, u + s.1));
     Ok((if layout == Layout::Row { ny } else { all_ny }, if layout == Layout::Column { nu } else { all_nu }))

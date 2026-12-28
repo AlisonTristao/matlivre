@@ -8,6 +8,7 @@
 use super::analysis::{all_poles, continuous, dc_gain, factored_dc_gain, is_stable};
 use super::class::{entries, is_model, model_from};
 use super::convert::to_tf;
+use super::errors;
 use super::freqresp::Channel;
 use super::model::{is_zero, period, Model, Tf};
 use super::plots;
@@ -16,7 +17,7 @@ use super::statespace;
 use crate::builtins::{one, Ret};
 use crate::class::Object;
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
 use crate::signal::poly::real_col;
 use crate::value::*;
@@ -75,14 +76,14 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], nargout: usize) -> R
 pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (entries, rest) = systems(a, which != "initial")?;
     if nargout > 0 && entries.len() > 1 {
-        return rt("With output arguments, only one model can be simulated.");
+        return errors::one_model(which);
     }
     if which == "lsim" {
         return lsim(it, &entries, rest, nargout);
     }
     let (x0, rest) = match rest {
         [x0, rest @ ..] if which == "initial" => (initial_state(x0, &entries)?, rest),
-        [] if which == "initial" => return rt("initial needs the initial state after the models."),
+        [] if which == "initial" => return rt_id("Control:analysis:rfinputs04", "The initial condition XINIT is required for simulating the unforced response of a linear system."),
         rest => (Vec::new(), rest),
     };
     let input = match which {
@@ -138,11 +139,11 @@ fn states_of(e: &Entry, x: Vec<f64>, count: usize, pages: usize) -> Value {
 /// The initial state that is given for all the models.
 fn initial_state(v: &Value, entries: &[Entry]) -> R<Vec<f64>> {
     if entries.iter().any(|e| !matches!(e.model, Model::Ss(_))) {
-        return rt("Initial states need a state-space model.");
+        return rt_id("Control:analysis:utCheckComputability1", "Initial condition responses are only supported for state-space models.");
     }
     match v {
         Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && (m.is_empty() || m.is_vector()) && entries.iter().all(|e| e.model.order() == m.numel()) => Ok(m.data.clone()),
-        _ => rt("The initial state must be a real vector with one entry per state of the model."),
+        _ => rt_id("Control:analysis:timeresp1", "The length of the initial condition XINIT must match the number of states."),
     }
 }
 
@@ -195,8 +196,8 @@ fn span(v: &Value) -> R<Span> {
         [] => Ok(Span::Auto),
         [last] if *last > 0.0 => Ok(Span::To(0.0, *last)),
         [first, last] if *first >= 0.0 && last > first => Ok(Span::To(*first, *last)),
-        [_] | [_, _] => rt("The final time must be positive and after the initial one."),
-        t if t[0] < 0.0 => rt("The times must not be negative."),
+        [_] | [_, _] => rt_id("Control:analysis:rfinputs13", "In time response commands, the final time must be a positive scalar."),
+        t if t[0] < 0.0 => wrong_times(),
         t => Ok(Span::Samples(t[0], spacing(t)?, t.len())),
     }
 }
@@ -204,8 +205,13 @@ fn span(v: &Value) -> R<Span> {
 fn times(v: &Value) -> R<Vec<f64>> {
     match v {
         Value::Num(m) if m.kind != Kind::Char && !m.is_complex() && (m.is_empty() || m.is_vector()) && m.data.iter().all(|x| x.is_finite()) => Ok(m.data.clone()),
-        _ => rt("The time must be a real vector."),
+        _ => wrong_times(),
     }
+}
+
+fn wrong_times<T>() -> R<T> {
+    let text = "In time response commands, the time vector must be real, finite, and must contain monotonically increasing and evenly spaced time samples.";
+    rt_id("Control:analysis:rfinputs14", text)
 }
 
 /// The step of an evenly spaced time vector.
@@ -213,7 +219,7 @@ fn spacing(t: &[f64]) -> R<f64> {
     let dt = (t[t.len() - 1] - t[0]) / (t.len() - 1) as f64;
     let tolerance = 1e-3 * dt.abs() + 8.0 * f64::EPSILON * t[t.len() - 1].abs();
     if dt <= 0.0 || t.windows(2).any(|w| (w[1] - w[0] - dt).abs() > tolerance) {
-        return rt("The time vector must be increasing and evenly spaced.");
+        return wrong_times();
     }
     Ok(dt)
 }
@@ -351,15 +357,20 @@ fn respond(it: &mut Interpreter, input: Input, m: &Model, dt: f64, span: &Span, 
 
 fn check_period(ts: f64, dt: f64) -> R<()> {
     if ts > 0.0 && (dt - ts).abs() > 1e-6 * ts {
-        return rt("The step of the time vector must be the sample time of the discrete-time model.");
+        let text = "When specifying a time vector for time response simulations, the time step must match the sample time of discrete-time models.";
+        return rt_id("Control:analysis:rfinputs09", text);
     }
     Ok(())
+}
+
+pub(super) fn improper<T>() -> R<T> {
+    rt_id("Control:analysis:NotSupportedSimulationImproperSys", "Cannot simulate the time response of improper (non-causal) models.")
 }
 
 /// The real coefficients of a channel, with the denominator starting at 1.
 fn proper(n: &[C], d: &[C]) -> R<(Vec<f64>, Vec<f64>)> {
     if is_zero(&d[0]) {
-        return rt("The time response of a model with more zeros than poles cannot be simulated.");
+        return improper();
     }
     if n.iter().chain(d).any(|c| c.im != 0.0) {
         return rt("The time response of a model with complex coefficients is not supported yet.");
@@ -508,7 +519,7 @@ fn forced_response(it: &mut Interpreter, b: &[f64], a: &[f64], u: &[f64], dt: f6
 fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let (u, t, options) = match rest {
         [Value::Num(u), t, options @ ..] => (u, times(t)?, options),
-        _ => return rt("lsim needs the input signal and the time vector."),
+        _ => return rt_id("Control:analysis:rfinputs20", "In \"lsim(SYS,U,T)\", T must be specified and nonempty when U is empty."),
     };
     let (mut lines, mut x0) = (None, None);
     for o in options {
@@ -531,7 +542,8 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
         return rt("The time vector must have at least two samples.");
     }
     if u.is_complex() || !u.is_2d() || (u.rows(), u.cols()) != (count, nu) {
-        return rt("The input must be real, with one row per time and one column per input of the model.");
+        let text = "When simulating the response to a specific input signal, the input data U must be a matrix with as many rows as samples in the time vector T, and as many columns as input channels.";
+        return rt_id("Control:analysis:rfinputs19", text);
     }
     let dt = spacing(&t)?;
     let inputs: Vec<&[f64]> = u.data.chunks_exact(count).collect();
@@ -661,7 +673,8 @@ fn limits(options: &[Value]) -> R<Limits> {
             ("risetimelimits" | "risetimethreshold", &[low, high]) if 0.0 <= low && low < high && high <= 1.0 => l.rise = (low, high),
             ("settlingtimethreshold", _) => return rt("The settling time threshold must be a number between 0 and 1."),
             ("risetimelimits" | "risetimethreshold", _) => return rt("The rise time limits must be two increasing numbers between 0 and 1."),
-            _ => return rt(format!("stepinfo has no option '{}'.", p[0].text()?)),
+            // MATLAB ignores the names that it does not know.
+            _ => {}
         }
     }
     Ok(l)

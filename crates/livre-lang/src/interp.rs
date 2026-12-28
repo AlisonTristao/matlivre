@@ -1996,6 +1996,10 @@ If you want to design a new filter with different specifications, use the design
                     return Ok(Value::bool((Rc::ptr_eq(&a.props, &b.props)) == (op == BinOp::Eq)));
                 }
             }
+            let is_model = |v: &Value| matches!(v, Value::Object(o) if crate::control::class::is_model(o));
+            if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) && (is_model(&l) || is_model(&r)) {
+                return crate::control::errors::not_numeric();
+            }
             let cls = if let Value::Object(o) = &l { o.class.name.clone() } else if let Value::Object(o) = &r { o.class.name.clone() } else { String::new() };
             return rt(format!("Undefined function '{name}' for input arguments of type '{cls}'."));
         }
@@ -2120,6 +2124,9 @@ If you want to design a new filter with different specifications, use the design
                     return Ok(vec![t.brace(&vals)?]);
                 }
                 let Value::Cell(c) = &bv else {
+                    if matches!(&bv, Value::Object(o) if crate::control::class::is_model(o)) {
+                        return rt_id("MATLAB:cellRefFromNonCell", format!("Brace indexing is not supported for variables of type {}.", bv.class_name()));
+                    }
                     return rt(format!("Brace indexing is not supported for variables of this type ({}).", bv.class_name()));
                 };
                 let idx = self.eval_index_args(args, &c.dims)?;
@@ -2272,8 +2279,11 @@ If you want to design a new filter with different specifications, use the design
                     return self.call_method(&f, &class, vec![bv.clone(), Value::Struct(s)], nargout);
                 }
                 // The subscripts of a control model are its outputs and its inputs.
-                let dims = if crate::control::class::is_model(o) { crate::control::channels::size(o) } else { vec![1, 1] };
-                let idx = self.eval_index_args(args, &dims)?;
+                if crate::control::class::is_model(o) {
+                    let given = self.eval_raw_args(args, &crate::control::channels::size(o))?;
+                    return Ok(vec![crate::control::channels::read(o, &given)?]);
+                }
+                let idx = self.eval_index_args(args, &[1, 1])?;
                 Ok(vec![indexing::index(&bv, &idx)?])
             }
             _ => {
