@@ -72,6 +72,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
         },
         "evalfr" => match rest {
             [] => errors::too_few_inputs(),
+            [Value::Num(x)] if x.kind == Kind::Char => rt_id("MATLAB:polyval:InvalidX", "Query points must be a floating-point vector."),
             [Value::Num(x)] if x.is_scalar() => {
                 let x = C::new(x.data[0], x.im_at(0));
                 if let Model::Ss(m) = m {
@@ -79,7 +80,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
                 }
                 Ok(vec![each_channel(m, |n, d, _| ratio_at(n, d, x), |z, p, k, _| factored_at(z, p, k, x))])
             }
-            _ => rt("evalfr needs a model and one point of the complex plane."),
+            _ => rt_id("Control:analysis:evalfr1", "The second input argument of the \"evalfr\" command must be a scalar.  Use the \"freqresp\" command to compute the response over a frequency grid."),
         },
         "isstable" => Ok(vec![Value::bool(is_stable(&all_poles(m)?, m.ts()))]),
         "damp" => damp(it, m, nargout),
