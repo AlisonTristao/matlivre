@@ -10,7 +10,7 @@ use super::model::{Model, Variable};
 use crate::ast::Expr;
 use crate::class::Object;
 use crate::display::{summary, NumFormat};
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::value::*;
 
@@ -30,8 +30,9 @@ const SHARED_PROPS: &[&str] = &[
     "OutputGroup", "Notes", "UserData", "Name", "Ts", "TimeUnit", "SamplingGrid",
 ];
 
-/// The full name of a property of a model, given in any case or abbreviated (`num`, `den`).
-pub fn property(class: &str, name: &str) -> R<&'static str> {
+/// The full name of a property of a model, given in any case or abbreviated (`num`, `den`), if the
+/// class has it.
+fn find_property(class: &str, name: &str) -> R<Option<&'static str>> {
     let (data, shared) = match class {
         "zpk" => (ZPK_DATA, SHARED_PROPS),
         "ss" => (SS_DATA, &SHARED_PROPS[2..]),
@@ -45,12 +46,43 @@ pub fn property(class: &str, name: &str) -> R<&'static str> {
             let mut found = all().filter(|p| !lower.is_empty() && p.to_ascii_lowercase().starts_with(&lower));
             match (found.next(), found.next()) {
                 (Some(p), None) => p,
-                (Some(_), Some(_)) => return rt(format!("The property name '{name}' is ambiguous for class '{class}'.")),
-                _ => return rt(format!("Unrecognized method, property, or field '{name}' for class '{class}'.")),
+                (Some(_), Some(_)) => return rt_id("MATLAB:class:AmbiguousProperty", format!("Ambiguous {class} property: '{name}'.")),
+                _ => return Ok(None),
             }
         }
     };
-    if props(class).contains(full) { Ok(full) } else { rt(format!("The property '{full}' of {class} is not supported yet.")) }
+    if props(class).contains(full) { Ok(Some(full)) } else { rt(format!("The property '{full}' of {class} is not supported yet.")) }
+}
+
+/// The property that `G.name` reads.
+pub fn property(class: &str, name: &str) -> R<&'static str> {
+    match find_property(class, name)? {
+        Some(full) => Ok(full),
+        None => rt_id("MATLAB:noSuchMethodOrField", format!("Unrecognized method, property, or field '{name}' for class '{class}'.")),
+    }
+}
+
+/// The property that `G.name = value` changes.
+pub fn assigned_property(class: &str, name: &str) -> R<&'static str> {
+    match find_property(class, name)? {
+        Some(full) => Ok(full),
+        None => rt_id("MATLAB:noPublicFieldForClass", format!("Unrecognized property '{name}' for class '{class}'.")),
+    }
+}
+
+/// The names and values in `'Name',value,...`, the arguments of `set` and the options of `tf`, `zpk`
+/// and `ss`.
+pub(crate) fn named_values<'a>(class: &str, a: &'a [Value]) -> R<Vec<(&'static str, &'a Value)>> {
+    if a.len() % 2 != 0 || a.iter().step_by(2).any(|name| !name.is_text()) {
+        return rt_id("Control:general:OptionHelper1", "Invalid syntax. Use name/value pairs to specify options and property values.");
+    }
+    a.chunks(2).map(|p| {
+        let name = p[0].text()?;
+        match find_property(class, &name)? {
+            Some(full) => Ok((full, &p[1])),
+            None => rt_id("Control:utility:pnmatch4", format!("No property of the class \"{class}\" matches the identifier \"{name}\". Use PROPERTIES to get the list of properties for this class.")),
+        }
+    }).collect()
 }
 
 /// `G.name = value`, for a full property name.
@@ -73,7 +105,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
     // 'elem' asks about each model of an array, and a single model is an array of one.
     let elem = matches!(which, "isproper" | "isstatic" | "isreal" | "isfinite") && matches!(rest, [v] if v.is_text() && v.text()? == "elem");
     if !rest.is_empty() && !elem {
-        return rt("Too many input arguments.");
+        return rt_id("MATLAB:TooManyInputs", "Too many input arguments.");
     }
     let (ny, nu) = m.size();
     let answer = match which {
@@ -115,7 +147,7 @@ fn size(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Ve
         ([Value::Num(ks)], _) if ks.kind != Kind::Char && ks.data.iter().all(|&k| k >= 1.0 && k.fract() == 0.0) => {
             Ok(vec![Value::Num(Matrix::row(ks.data.iter().map(|&k| dim(k as usize - 1)).collect()))])
         }
-        ([_], _) => rt("The dimension must be a positive integer."),
+        ([_], _) => rt_id("Control:ltiobject:size2", "The second input argument of the \"size\" command must be a positive integer."),
         _ => rt("Too many input arguments."),
     }
 }
@@ -163,21 +195,15 @@ fn listed(v: &Value, f: NumFormat, in_cell: bool) -> String {
 /// changed.
 fn set(it: &mut Interpreter, m: &Model, rest: &[Value], nargout: usize) -> R<Vec<Value>> {
     let variable = std::mem::take(&mut it.arg_names).into_iter().next().flatten();
-    if rest.is_empty() || rest.len() % 2 != 0 {
-        return rt("The properties to set must come in pairs of name and value.");
+    if rest.is_empty() {
+        return rt("The properties to set and their values must be given.");
     }
     let class = match m {
         Model::Tf(_) => "tf",
         Model::Zpk(_) => "zpk",
         Model::Ss(_) => "ss",
     };
-    let mut pairs = Vec::new();
-    for p in rest.chunks(2) {
-        if !p[0].is_text() {
-            return rt("The name of a property must be text.");
-        }
-        pairs.push((property(class, &p[0].text()?)?, p[1].clone()));
-    }
+    let pairs: Vec<_> = named_values(class, rest)?.into_iter().map(|(name, v)| (name, v.clone())).collect();
     let new = model_value(&changed(m, &pairs)?);
     if nargout > 0 {
         return Ok(vec![new]);

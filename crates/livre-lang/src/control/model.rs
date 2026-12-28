@@ -6,7 +6,7 @@
 
 use super::descriptor::explicit;
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt_id, LangError};
 use crate::value::Matrix;
 
 type R<T> = Result<T, LangError>;
@@ -104,7 +104,7 @@ impl Tf {
         let mut tf = Tf { ny, nu, num, den, variable, ts };
         for (n, d) in tf.num.iter_mut().zip(tf.den.iter_mut()) {
             if d.iter().all(is_zero) {
-                return rt("The denominator of a transfer function cannot be zero.");
+                return rt_id("Control:ltiobject:tfProperties3", "The denominators specified in the \"Denominator\" property must be nonzero vectors.");
             }
             align(n, d, variable.is_inverse());
         }

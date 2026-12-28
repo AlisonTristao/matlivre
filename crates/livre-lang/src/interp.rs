@@ -1601,7 +1601,7 @@ impl Interpreter {
                     }
                     // A tf or a zpk accepts abbreviated names and checks the model as a whole.
                     if crate::control::class::is_model(&o) {
-                        let f = crate::control::access::property(&o.class.name, f)?;
+                        let f = crate::control::access::assigned_property(&o.class.name, f)?;
                         let new = self.apply_assign(o.get(f), rest, rhs)?;
                         return crate::control::access::assign_property(&o, f, new);
                     }

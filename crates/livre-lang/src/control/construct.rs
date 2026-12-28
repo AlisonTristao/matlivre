@@ -1,5 +1,6 @@
 //! Creating models: `tf`, `zpk` and `ss`.
 
+use super::access::named_values;
 use super::class::{channels, entries, is_model, model_from, ss_value, to_value, zpk_value};
 use super::convert::{ss_of, tf_of, to_zpk, zpk_of};
 use super::model::{Ss, Tf, Variable, Zpk, ONE, ZERO};
@@ -44,7 +45,7 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
 fn tf(a: &[Value]) -> R<Tf> {
     match a {
         [] => gain(&Matrix::empty()),
-        [first, rest @ ..] if first.is_text() => variable_model(&first.text()?, rest),
+        [first, rest @ ..] if first.is_text() => variable_model("tf", &first.text()?, rest),
         [Value::Object(o)] if is_model(o) => tf_of(model_from(o)?),
         [Value::Num(k)] => gain(k),
         [_] => rt("The input of tf must be a numeric matrix, a model or the name of a variable."),
@@ -60,11 +61,12 @@ fn tf(a: &[Value]) -> R<Tf> {
 fn zpk(a: &[Value]) -> R<Zpk> {
     match a {
         [] => to_zpk(&gain(&Matrix::empty())?),
-        [first, rest @ ..] if first.is_text() => to_zpk(&variable_model(&first.text()?, rest)?),
+        [first, rest @ ..] if first.is_text() => to_zpk(&variable_model("zpk", &first.text()?, rest)?),
         [Value::Object(o)] if is_model(o) => zpk_of(model_from(o)?),
         [Value::Num(k)] => to_zpk(&gain(k)?),
         [_] => rt("The input of zpk must be a numeric matrix, a model or the name of a variable."),
-        [_, _] => rt("The zeros, the poles and the gain of a zpk model must all be given."),
+        [_, _] => invalid_syntax("zpk"),
+        [_, _, k, ..] if !matches!(k, Value::Num(m) if m.kind != Kind::Char) => invalid_syntax("zpk"),
         [z, p, k, rest @ ..] => {
             let (variable, ts) = options("zpk", rest)?;
             check_roots(z)?;
@@ -74,6 +76,17 @@ fn zpk(a: &[Value]) -> R<Zpk> {
     }
 }
 
+fn invalid_syntax<T>(command: &str) -> R<T> {
+    rt_id("Control:general:InvalidSyntaxForCommand", format!("Invalid syntax for the \"{command}\" command. Type \"help {command}\" for more information."))
+}
+
+fn wrong_roots<T>() -> R<T> {
+    rt_id(
+        "Control:ltiobject:zpkProperties2",
+        "The values of the \"Z\" and \"P\" properties must be vectors or cell arrays of vectors containing numeric data without Inf or NaN.",
+    )
+}
+
 /// Refuses zeros or poles, given by the user, that are not finite.
 pub(crate) fn check_roots(v: &Value) -> R<()> {
     let all_finite = |v: &Value| !matches!(v, Value::Num(m) if m.data.iter().chain(m.im.iter().flatten()).any(|x| !x.is_finite()));
@@ -81,13 +94,7 @@ pub(crate) fn check_roots(v: &Value) -> R<()> {
         Value::Cell(c) => c.data.iter().all(all_finite),
         v => all_finite(v),
     };
-    if ok {
-        return Ok(());
-    }
-    rt_id(
-        "Control:ltiobject:zpkProperties2",
-        "The values of the \"Z\" and \"P\" properties must be vectors or cell arrays of vectors containing numeric data without Inf or NaN.",
-    )
+    if ok { Ok(()) } else { wrong_roots() }
 }
 
 /// The model with these zeros, poles and gains. A vector next to a cell array, or a scalar gain,
@@ -104,7 +111,7 @@ pub(crate) fn from_roots(z: &Value, p: &Value, k: &Value, variable: Variable, ts
     let mut sizes = [z_size, p_size, k_size].into_iter().flatten();
     let (ny, nu) = sizes.next().unwrap_or((1, 1));
     if sizes.any(|s| s != (ny, nu)) {
-        return rt("The zeros, the poles and the gains must have the same numbers of outputs and inputs.");
+        return rt_id("Control:ltiobject:zpkProperties4", "The values of the \"Z\", \"P\" and \"K\" properties must have compatible sizes.");
     }
     let n = ny * nu;
     Ok(Zpk { ny, nu, z: for_each(z, n), p: for_each(p, n), k: for_each(entries(gains), n), variable, ts })
@@ -205,7 +212,7 @@ fn root_lists(v: &Value) -> R<(Option<(usize, usize)>, Vec<Vec<C>>)> {
 fn roots_in(v: &Value) -> R<Vec<C>> {
     match v {
         Value::Num(m) if m.kind != Kind::Char && m.is_2d() && (m.is_empty() || m.rows() == 1 || m.cols() == 1) => Ok(entries(m)),
-        _ => rt("Zeros and poles must be numeric vectors, or cell arrays of them."),
+        _ => wrong_roots(),
     }
 }
 
@@ -214,13 +221,17 @@ pub(crate) fn from_coefficients(num: &Value, den: &Value, variable: Variable, ts
     let (dy, du, mut d) = channels(den)?;
     let (cell_n, cell_d) = (matches!(num, Value::Cell(_)), matches!(den, Value::Cell(_)));
     // A row vector next to a cell array stands for every channel.
+    let incompatible = || rt_id("Control:ltiobject:tfProperties2", "The values of the \"Numerator\" and \"Denominator\" properties must be arrays of compatible sizes.");
+    if cell_n != cell_d && (n.is_empty() || d.is_empty()) {
+        return incompatible();
+    }
     if cell_n && !cell_d {
         d = vec![d.swap_remove(0); n.len()];
     } else if cell_d && !cell_n {
         n = vec![n.swap_remove(0); d.len()];
         return Tf::new(dy, du, n, d, variable, ts);
     } else if (ny, nu) != (dy, du) {
-        return rt("The cell arrays of numerators and denominators must have the same size.");
+        return incompatible();
     }
     Tf::new(ny, nu, n, d, variable, ts)
 }
@@ -235,9 +246,12 @@ pub(crate) fn gain(k: &Matrix) -> R<Tf> {
 }
 
 /// `tf('s')` and `tf('z',Ts)`: the variable itself as a model.
-fn variable_model(text: &str, rest: &[Value]) -> R<Tf> {
+fn variable_model(class: &str, text: &str, rest: &[Value]) -> R<Tf> {
     let Some(variable) = Variable::parse(text) else {
-        return rt(format!("'{text}' is not a transfer function variable. Use 's', 'p', 'z', 'q', 'z^-1' or 'q^-1'."));
+        if !rest.is_empty() {
+            return invalid_syntax(class);
+        }
+        return rt_id("Control:ltiobject:construct3", format!("Invalid syntax. The first input argument of the \"{class}\" command cannot be a string."));
     };
     let ts = match rest {
         [] if variable.is_continuous() => 0.0,
@@ -256,15 +270,12 @@ fn options(class: &str, a: &[Value]) -> R<(Variable, f64)> {
         [first, rest @ ..] if !first.is_text() => (sample_time(first)?, rest),
         _ => (0.0, a),
     };
-    if pairs.len() % 2 != 0 {
-        return rt("Options must come in pairs of name and value.");
-    }
     let mut variable = None;
-    for p in pairs.chunks(2) {
-        match p[0].text()?.to_lowercase().as_str() {
-            "ts" => ts = sample_time(&p[1])?,
-            "variable" if class != "ss" => variable = Some(variable_named(&p[1])?),
-            _ => return rt(format!("The option '{}' of {class} is not supported yet.", p[0].text()?)),
+    for (name, v) in named_values(class, pairs)? {
+        match name {
+            "Ts" => ts = sample_time(v)?,
+            "Variable" => variable = Some(variable_named(v)?),
+            _ => return rt(format!("The option '{name}' of {class} is not supported yet.")),
         }
     }
     let variable = variable.unwrap_or(Variable::default_for(ts));
@@ -272,19 +283,22 @@ fn options(class: &str, a: &[Value]) -> R<(Variable, f64)> {
     Ok((variable, ts))
 }
 
+fn wrong_variable<T>() -> R<T> {
+    rt_id(
+        "Control:ltiobject:setVariableProperty",
+        "The \"Variable\" property must be set to 's' or 'p' for continuous-time systems, and to one of the following: 'z', 'q', 'z^-1', or 'q^-1' for discrete-time systems.",
+    )
+}
+
 pub(crate) fn variable_named(v: &Value) -> R<Variable> {
-    match Variable::parse(&v.text()?) {
+    match v.is_text().then(|| v.text()).transpose()?.and_then(|t| Variable::parse(&t)) {
         Some(variable) => Ok(variable),
-        None => rt("The variable must be 's', 'p', 'z', 'q', 'z^-1' or 'q^-1'."),
+        None => wrong_variable(),
     }
 }
 
 pub(crate) fn check_variable(variable: Variable, ts: f64) -> R<()> {
-    match (variable.is_continuous(), ts == 0.0) {
-        (true, false) => rt(format!("The variable '{}' needs a continuous-time model (sample time 0).", variable.text())),
-        (false, true) => rt(format!("The variable '{}' needs a discrete-time model (sample time other than 0).", variable.text())),
-        _ => Ok(()),
-    }
+    if variable.is_continuous() == (ts == 0.0) { Ok(()) } else { wrong_variable() }
 }
 
 /// A sample time: 0 or a positive number, or -1 (also written `[]`) when it is not specified.
@@ -293,6 +307,6 @@ pub(crate) fn sample_time(v: &Value) -> R<f64> {
         Value::Num(m) if m.kind != Kind::Char && m.is_empty() => Ok(-1.0),
         Value::Num(m) if m.is_scalar() && !m.is_complex() && m.data[0].is_finite() && (m.data[0] >= 0.0 || m.data[0] == -1.0) => Ok(m.data[0]),
         Value::Object(_) => rt("Copying the properties of another model is not supported yet."),
-        _ => rt("The sample time must be a nonnegative number, or -1 when it is not specified."),
+        _ => rt_id("Control:ltiobject:TsProperty2", "The value of the \"Ts\" property must be 0, a positive scalar, or -1 to mean unspecified."),
     }
 }

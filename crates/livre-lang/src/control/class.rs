@@ -6,7 +6,7 @@ use super::model::{Model, Poly, Ss, Tf, Variable, Zpk};
 use crate::builtins::{one, Ret};
 use crate::class::{ClassDef, Object};
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::signal::poly::col_value;
 use crate::value::*;
@@ -187,7 +187,10 @@ pub(crate) fn channels(v: &Value) -> R<(usize, usize, Vec<Poly>)> {
 fn poly_of(v: &Value) -> R<Poly> {
     match v {
         Value::Num(m) if m.kind != Kind::Char && m.is_2d() && m.rows() == 1 && !m.is_empty() => Ok(entries(m)),
-        _ => rt("Numerators and denominators must be nonempty numeric row vectors, or cell arrays of them."),
+        _ => rt_id(
+            "Control:ltiobject:tfProperties1",
+            "The values of the \"Numerator\" and \"Denominator\" properties must be row vectors or cell arrays of row vectors, where each vector is nonempty and contains numeric data.",
+        ),
     }
 }
 

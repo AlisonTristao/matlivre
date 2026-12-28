@@ -3,6 +3,7 @@
 //! `anynan`, `functions`.
 
 use crate::builtins::{arg, one, Ret};
+use crate::control::{access, class};
 use crate::error::{rt, LangError};
 use crate::indexing;
 use crate::interp::Interpreter;
@@ -247,6 +248,11 @@ fn set_path(base: Value, path: &[Value], value: Value) -> R<Value> {
             let n = name.text()?;
             let mut s = match base {
                 Value::Struct(s) => s,
+                Value::Object(o) if class::is_model(&o) => {
+                    let f = access::assigned_property(&o.class.name, &n)?;
+                    let new = set_path(o.get(f).unwrap_or_else(Value::empty), rest, value)?;
+                    return access::assign_property(&o, f, new);
+                }
                 Value::Num(m) if m.is_empty() => StructArray::scalar(),
                 _ => return rt("Field assignment to a non-structure array object."),
             };

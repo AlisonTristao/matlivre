@@ -181,14 +181,18 @@ fn tf_class_and_properties() {
 #[test]
 fn tf_refuses_wrong_input() {
     for (src, part) in [
-        ("tf(1,[0 0])", "cannot be zero"),
+        ("tf(1,[0 0])", "must be nonzero vectors"),
         ("tf(1,[])", "row vectors"),
         ("tf([1;2],[1 2])", "row vectors"),
-        ("tf({1 2},{1;2})", "same size"),
-        ("tf('w')", "not a transfer function variable"),
-        ("tf('s',0.1)", "continuous-time"),
-        ("tf(1,[1 2],'Variable','z')", "discrete-time"),
-        ("tf(1,[1 2],-3)", "sample time"),
+        ("tf({1 2},{1;2})", "arrays of compatible sizes"),
+        ("tf('w')", "cannot be a string"),
+        ("tf('a',1)", "Type \"help tf\""),
+        ("tf('s',0.1)", "\"Variable\" property"),
+        ("tf(1,[1 2],'Variable','z')", "\"Variable\" property"),
+        ("tf(1,[1 2],'Foo',1)", "matches the identifier \"Foo\""),
+        ("tf(1,[1 2],'Ts')", "name/value pairs"),
+        ("tf(1,{})", "arrays of compatible sizes"),
+        ("tf(1,[1 2],-3)", "\"Ts\" property"),
         ("tf(1,[1 2],'InputName','u')", "not supported yet"),
     ] {
         let out = shown(src);
@@ -221,6 +225,13 @@ fn tf_properties_by_dot() {
 fn tf_get() {
     assert_eq!(shown("h = tf(1,[1 2],0.1);\nget(h)"), ["       Numerator: {[0 1]}\n     Denominator: {[1 2]}\n        Variable: 'z'\n              Ts: 0.1000\n\n"]);
     holds("h = tf(1,[1 2],0.1);\ns = get(h);\nassert(isstruct(s) && s.Ts == 0.1 && isequal(get(h,'num'),{[0 1]}))\n");
+}
+
+#[test]
+fn setfield_changes_a_model() {
+    holds("G = tf(1,[1 1]);\nH = setfield(G,'num',2);\nassert(isequal(H.num,{[0 2]}) && isequal(G.num,{[0 1]}))\n");
+    let errors = shown("G = tf(1,[1 1]);\nsetfield(G,'foo',1)\n");
+    assert!(errors[0].contains("Unrecognized property 'foo' for class 'tf'."), "{errors:?}");
 }
 
 #[test]
@@ -258,13 +269,13 @@ fn tf_questions() {
 fn tf_access_refuses_wrong_input() {
     for (src, part) in [
         ("G.foo", "'foo'"),
-        ("G.foo = 1;", "'foo'"),
-        ("G.n", "ambiguous"),
+        ("G.foo = 1;", "Unrecognized property 'foo' for class 'tf'."),
+        ("G.n", "Ambiguous tf property: 'n'."),
         ("G.InputName", "not supported yet"),
-        ("G.Variable = 'z';", "discrete-time"),
-        ("G.Ts = -3;", "sample time"),
-        ("G.den = [0 0];", "cannot be zero"),
-        ("set(G,'Ts');", "pairs"),
+        ("G.Variable = 'z';", "\"Variable\" property"),
+        ("G.Ts = -3;", "\"Ts\" property"),
+        ("G.den = [0 0];", "must be nonzero vectors"),
+        ("set(G,'Ts');", "name/value pairs"),
         ("set(tf(1,[1 2]),'Ts',1);", "variable"),
         ("size(G,0)", "positive integer"),
         ("isct(G,1)", "Too many input"),
@@ -812,11 +823,11 @@ fn zpk_analysis() {
 #[test]
 fn zpk_refuses_wrong_input() {
     for (src, part) in [
-        ("zpk(1,2)", "must all be given"),
-        ("zpk({1},{1 2},1)", "same numbers"),
-        ("zpk(1,2,'a')", "numeric matrix"),
-        ("zpk(magic(3),1,1)", "numeric vectors"),
-        ("zpk('w')", "not a transfer function variable"),
+        ("zpk(1,2)", "Type \"help zpk\""),
+        ("zpk({1},{1 2},1)", "compatible sizes"),
+        ("zpk(1,2,'a')", "Type \"help zpk\""),
+        ("zpk(magic(3),1,1)", "must be vectors or cell arrays"),
+        ("zpk('w')", "cannot be a string"),
         ("zpk(1,2,3,'InputName','u')", "not supported yet"),
         ("zpk(NaN,1,1)", "without Inf or NaN"),
         ("zpk({1},{[2 Inf]},1)", "without Inf or NaN"),
@@ -1083,8 +1094,8 @@ fn ss_refuses_wrong_input() {
         ("ss(1,1,1,[1;2])", "C and D matrices"),
         ("ss('a',1,1,0)", "numeric matri"),
         ("ss({1})", "numeric matrix or a model"),
-        ("ss(1,1,1,0,-2)", "sample time"),
-        ("ss(1,1,1,0,'Variable','s')", "not supported yet"),
+        ("ss(1,1,1,0,-2)", "\"Ts\" property"),
+        ("ss(1,1,1,0,'Variable','s')", "matches the identifier \"Variable\""),
         ("ss(1,1,1,0,'StateName','x')", "not supported yet"),
         ("ss(tf(1,[1 1]),'min')", "not supported yet"),
         ("G.foo", "class 'ss'"),
