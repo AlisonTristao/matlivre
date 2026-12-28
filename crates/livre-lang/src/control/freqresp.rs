@@ -204,6 +204,19 @@ impl<'a> Channel<'a> {
         own + 360.0 * ((total.to_degrees() - own) / 360.0).round()
     }
 
+    /// Each pole with the logarithm of the size of its part of the step response, which is a term of
+    /// the partial fractions. A multiple pole, whose terms have no size of their own, counts as
+    /// poles that are a tenth of their size apart.
+    pub fn step_parts(&self) -> Vec<(C, f64)> {
+        let part = |(i, p): (usize, &C)| {
+            let zeros: f64 = self.zeros.iter().map(|z| p.sub(*z).abs().ln()).sum();
+            let others = self.poles.iter().enumerate().filter(|(j, _)| *j != i);
+            let poles: f64 = others.map(|(_, q)| p.sub(*q).abs().max(0.1 * p.abs()).ln()).sum();
+            (*p, self.k.abs().ln() + zeros - poles - p.abs().ln())
+        };
+        self.poles.iter().enumerate().filter(|(_, p)| !is_zero(p)).map(part).collect()
+    }
+
     /// For a response that grows without bound, its size between the slowest and the fastest zero
     /// or pole, to choose what part of the plane to show.
     pub fn size_when_unbounded(&self) -> R<Option<f64>> {

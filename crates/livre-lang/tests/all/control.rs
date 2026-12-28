@@ -390,6 +390,19 @@ fn step_automatic_time() {
 }
 
 #[test]
+fn time_step_follows_the_modes() {
+    // Recorded from MATLAB R2026b, except the last one: 92 steps are the PeakTime in the example of
+    // stepinfo in the documentation.
+    let step = "function dt = first(f,G)\n  [~,t] = f(G);\n  dt = t(2);\nend\n";
+    holds(&format!("a = log(100)/100;\nD = [first(@step,tf([1 5],[1 2 10])) first(@impulse,tf(1,[1 1])) first(@step,ss([-1 2;0 -3],[0;1],[1 0],0)) first(@step,tf(1,[1 0.02 1])) first(@step,tf([1 5 5],[1 1.65 5 6.5 2]))];\nassert(max(abs(D./[a a a/1.5 pi/10 8.0530/92]-1)) < 1e-5)\n{step}"));
+    // A fast mode counts for an impulse, but not for a step that hardly moves it.
+    holds(&format!("a = log(100)/100;\nfor G = {{zpk([],[-1 -100],100) tf(1,[1 101 100]) ss(tf(1,[1 101 100]))}}\n  assert(abs(first(@step,G{{1}})/a-1) < 1e-9 && abs(first(@impulse,G{{1}})/(a/50)-1) < 1e-9)\nend\n{step}"));
+    holds("[y,t] = impulse(tf(1,[1 1001 1000]));\nassert(abs(t(2)/9.21034e-05-1) < 1e-5 && y(1) == 0 && y(2) < 0.1*max(y) && abs(max(y)*1000*1000^(1/999)-1) < 1e-3)\n");
+    // Several systems share the final time, and a double pole has no part of its own.
+    holds("step(tf(1,[1 1]),tf(1,[1 200 10000]));\nx = get(findobj(gca,'Type','line'),'XData');\nassert(max(cellfun(@max,x)) == min(cellfun(@max,x)))\n");
+}
+
+#[test]
 fn discrete_responses() {
     holds("G = tf(1,[1 -0.5],0.1);\n[y,t] = step(G,1);\nk = (0:10)';\nassert(max(abs(t-0.1*k)) < 1e-12 && max(abs(y-2*(1-0.5.^k))) < 1e-14)\n");
     // A pulse of unit area: height 1/Ts.

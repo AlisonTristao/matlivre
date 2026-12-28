@@ -8,6 +8,7 @@
 use super::analysis::{all_poles, continuous, dc_gain, factored_dc_gain, is_stable};
 use super::class::{entries, is_model, model_from};
 use super::convert::to_tf;
+use super::freqresp::Channel;
 use super::model::{is_zero, period, Model, Tf};
 use super::plots;
 use super::ss_responses::{forced, response, Samples};
@@ -19,6 +20,7 @@ use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
 use crate::signal::poly::real_col;
 use crate::value::*;
+use std::f64::consts::PI;
 
 pub const NAMES: &[&str] = &["stepinfo"];
 /// The methods implemented here.
@@ -26,8 +28,8 @@ pub(crate) const METHODS: &[&str] = &["step", "impulse", "initial", "lsim"];
 
 type R<T> = Result<T, LangError>;
 
-/// The most samples an automatic time vector has.
-const MOST_SAMPLES: f64 = 10_000.0;
+/// The most samples a continuous response has at automatic times.
+const MOST_SAMPLES: f64 = 100_000.0;
 
 /// One system to simulate, with the line style it is drawn with.
 pub(crate) struct Entry {
@@ -96,14 +98,19 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     // The poles choose the times and tell a plot which responses settle.
     let needed = nargout == 0 || !matches!(span, Span::Samples(..));
     let poles = entries.iter().map(|e| if needed { e.poles() } else { Ok(Vec::new()) }).collect::<R<Vec<_>>>()?;
-    // Every system of a plot runs to the same final time.
+    let given = matches!(span, Span::Samples(..));
+    let steps = entries.iter().zip(&poles).map(|(e, p)| if given { Ok(0.0) } else { resolution(e, p, input) }).collect::<R<Vec<_>>>()?;
     let span = match span {
-        Span::Auto => Span::To(0.0, entries.iter().zip(&poles).map(|(e, p)| horizon(p, e.model.ts(), 0.005)).fold(0.0, f64::max)),
+        Span::Auto => {
+            let last = entries.iter().zip(&poles).map(|(e, p)| horizon(p, e.model.ts(), 0.005)).fold(0.0, f64::max);
+            // Every system of a plot runs to the same final time; one alone keeps its own step.
+            if let ([e], [dt]) = (entries.as_slice(), steps.as_slice()) { regular(last, *dt, e.model.ts()) } else { Span::To(0.0, last) }
+        }
         s => s,
     };
     let mut responses = Vec::with_capacity(entries.len());
-    for (e, p) in entries.iter().zip(&poles) {
-        responses.push(respond(it, input, &e.model, p, &span, nargout > 2)?);
+    for (e, dt) in entries.iter().zip(steps) {
+        responses.push(respond(it, input, &e.model, dt, &span, nargout > 2)?);
     }
     if nargout == 0 {
         plots::responses(it, input, &entries, &poles, &responses)?;
@@ -238,18 +245,57 @@ fn horizon(poles: &[C], ts: f64, level: f64) -> f64 {
     }
 }
 
-/// The step that shows the oscillations and the start of the response up to `last`.
-fn resolution(poles: &[C], last: f64) -> f64 {
-    let turns = poles.iter().map(|p| p.im.abs()).fold(0.0, f64::max);
-    let fine = if turns > 0.0 { std::f64::consts::TAU / turns / 40.0 } else { f64::INFINITY };
-    fine.min(last / 200.0).max(last / MOST_SAMPLES)
+/// The samples from 0 to about `last` with the step `dt`, or with a larger one when a continuous
+/// response would have too many of them.
+fn regular(last: f64, dt: f64, ts: f64) -> Span {
+    let dt = if ts == 0.0 { dt.max(last / MOST_SAMPLES) } else { dt };
+    Span::Samples(0.0, dt, (last / dt).round() as usize + 1)
+}
+
+/// The step that shows how the response of a model starts and turns.
+fn resolution(e: &Entry, poles: &[C], input: Input) -> R<f64> {
+    let ts = e.model.ts();
+    if ts != 0.0 {
+        return Ok(period(ts));
+    }
+    let sizes = || poles.iter().map(|p| p.abs()).filter(|r| *r > 0.0);
+    // A step may hardly move the fast modes, which then need no samples of their own.
+    let apart = sizes().fold(0.0, f64::max) > 2.0 * sizes().fold(f64::INFINITY, f64::min);
+    let visible = if input == Input::Step && apart { visible_poles(e)? } else { Vec::new() };
+    Ok(finest(if visible.is_empty() { poles } else { &visible }))
+}
+
+/// A hundredth of the time in which the slowest of the modes falls to 1 %, a fiftieth of that of
+/// the fastest one or a twentieth of a period, whichever is least. This rule gives all the steps
+/// recorded from MATLAB R2026b, and that of the example of `stepinfo` in the documentation.
+fn finest(poles: &[C]) -> f64 {
+    let size = poles.iter().map(|p| p.abs()).fold(0.0, f64::max);
+    let rates = || poles.iter().map(|p| p.re.abs()).filter(|r| *r > 1e-7 * size);
+    let (slowest, fastest) = (rates().fold(f64::INFINITY, f64::min), rates().fold(0.0, f64::max));
+    let decay = if fastest > 0.0 { 100f64.ln() / 100.0 / slowest.max(fastest / 2.0) } else { f64::INFINITY };
+    // Integrators and gains have no time scale of their own.
+    if size > 0.0 { decay.min(PI / 10.0 / size) } else { 0.01 }
+}
+
+/// The poles whose part of the step response of some channel is not small beside the largest one,
+/// or grows.
+fn visible_poles(e: &Entry) -> R<Vec<C>> {
+    let mut visible = Vec::new();
+    for c in Channel::all(e)? {
+        let parts = c.step_parts();
+        let largest = parts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        if largest.is_finite() {
+            visible.extend(parts.iter().filter(|p| p.1 >= largest + 0.03f64.ln() || p.0.re > 0.0).map(|p| p.0));
+        }
+    }
+    Ok(visible)
 }
 
 // ---- simulation ----------------------------------------------------------------------------
 
-/// The response of a model; its poles only matter when the step is automatic. `keep` asks for the
-/// states too.
-fn respond(it: &mut Interpreter, input: Input, m: &Model, poles: &[C], span: &Span, keep: bool) -> R<Response> {
+/// The response of a model, with the step `dt` or a smaller one when the times are automatic.
+/// `keep` asks for the states too.
+fn respond(it: &mut Interpreter, input: Input, m: &Model, dt: f64, span: &Span, keep: bool) -> R<Response> {
     let ts = m.ts();
     let (start, first, dt, count) = match *span {
         Span::Samples(first, dt, count) => {
@@ -257,10 +303,10 @@ fn respond(it: &mut Interpreter, input: Input, m: &Model, poles: &[C], span: &Sp
             (0.0, first, dt, count)
         }
         Span::To(start, last) => {
-            let dt = if ts == 0.0 { resolution(poles, last - start) } else { period(ts) };
-            let count = if ts == 0.0 { ((last - start) / dt).round() } else { ((last - start) / dt * (1.0 + 1e-12)).floor() };
+            let length = last - start;
+            let count = if ts == 0.0 { (length / dt * (1.0 - 1e-12)).ceil().clamp(100.0, MOST_SAMPLES) } else { (length / dt * (1.0 + 1e-12)).floor() };
             // A continuous response ends exactly at the final time.
-            (start, 0.0, if ts == 0.0 { (last - start) / count } else { dt }, count as usize + 1)
+            (start, 0.0, if ts == 0.0 { length / count } else { dt }, count as usize + 1)
         }
         Span::Auto => unreachable!("replaced by a final time"),
     };
@@ -547,14 +593,9 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
             if is_stable(&p, ts) {
                 // Far enough for the smallest error that is asked about.
                 let last = horizon(&p, ts, limits.settling.clamp(1e-10, 0.02) / 100.0);
-                let span = if ts == 0.0 {
-                    // Finer than a plot, because the peak is read off the samples.
-                    let dt = (resolution(&p, last) / 8.0).max(last / (2.0 * MOST_SAMPLES));
-                    Span::Samples(0.0, dt, (last / dt).ceil() as usize + 1)
-                } else {
-                    Span::To(0.0, last)
-                };
-                let r = respond(it, Input::Step, m, &p, &span, false)?;
+                // Finer than a plot, because the peak is read off the samples.
+                let dt = resolution(&e, &p, Input::Step)? / if ts == 0.0 { 8.0 } else { 1.0 };
+                let r = respond(it, Input::Step, m, dt, &regular(last, dt, ts), false)?;
                 for (y, last) in r.y.iter().zip(e.dc_gains()?) {
                     table.push(characteristics(&r.t, y, 0.0, last.re, &limits, ts == 0.0));
                 }
