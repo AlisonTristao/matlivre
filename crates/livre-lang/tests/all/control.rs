@@ -909,7 +909,7 @@ fn zpk_display_of_factors() {
     assert_eq!(first_lines("zpk(1.374,[0.8789 0.6958],-0.14256,0.04,'Variable','z^-1')")[0], "-0.14256 z^-1 (1-1.374z^-1)");
     assert_eq!(first_lines("zpk([],[0.0301+0.4482i 0.0301-0.4482i 0],1,1,'Variable','z^-1')")[2], "(1 - 0.0602z^-1 + 0.2018z^-2)");
     // A complex root without its conjugate.
-    assert_eq!(first_lines("zpk([],[1+2i -3],1)")[2], "(s-(1+2i)) (s+3)");
+    assert_eq!(first_lines("zpk([],[1+2i -3],1)")[2], "(s+3) (s-(1+2i))");
 }
 
 // The warnings of the cases `tf_display` and `zpk_display`, recorded in MATLAB R2026b.
@@ -2102,4 +2102,20 @@ fn display_of_whole_and_complex_coefficients() {
     // Rounding is not shown as a coefficient of 1.
     assert_eq!(body("tf([1+1e-13 -1-1e-13],[1 3])")[0], "  s - 1");
     assert_eq!(body("tf([-1i 1],[1 2])")[0], "  (-0-1i) s + 1");
+}
+
+#[test]
+fn display_of_complex_factors() {
+    let lines = |src: &str| body(src)[..3].iter().map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    // Real roots, conjugate pairs and then the others.
+    assert_eq!(lines("zpk([1i 1i],[-1i -1i -1],2)"), ["2 (s-i)^2", "-------------", "(s+1) (s+i)^2"]);
+    assert_eq!(lines("zpk([1+2i 1-2i 1+2i],0,1)")[0], "(s^2 - 2s + 5) (s-(1+2i))");
+    assert_eq!(lines("zpk(2i,1+1i,1,0.1,'Variable','z^-1')"), ["(1 - 2iz^-1)", "----------------", "(1 - (1+1i)z^-1)"]);
+    // A root that is zero but for rounding.
+    assert_eq!(lines("zpk(1e-10,1e10,-1e10)")[0], "-1e10 s");
+    assert_eq!(lines("zpk(1,-1e-5,1)")[2], "(s+1e-05)");
+    assert_eq!(lines("zpk(1i,-2,3,'DisplayFormat','time constant')"), ["(0-1.5i) (1+is)", "---------------", "(1+0.5s)"]);
+    // w stays in its place.
+    let text = body("zpk(0.5,[0.2 0.9 1],3,0.1,'DisplayFormat','frequency')");
+    assert_eq!(text[2..], ["  (1+w/8) (1+w) w", "", "with w = (z-1)/Ts", "", "Sample time: 0.1 seconds", "Discrete-time zero/pole/gain model."]);
 }

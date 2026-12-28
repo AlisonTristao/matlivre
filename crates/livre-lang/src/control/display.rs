@@ -3,7 +3,7 @@
 
 use super::class::{is_model, model_from};
 use super::metadata;
-use super::model::{is_zero, leading, period, real_factors, Model, Ss, Variable, Zpk, ONE, ZERO};
+use super::model::{is_zero, leading, period, Factors, Model, Ss, Variable, Zpk, ONE};
 use crate::class::Object;
 use crate::cplx::C;
 use crate::display::fmt_g;
@@ -90,9 +90,13 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
     for which in ["Input", "Output"] {
         group_table(which, &metadata::value(o, &format!("{which}Group")), &mut out);
     }
+    let has_roots = |m: &Zpk| (0..ny * nu).any(|k| !is_zero(&m.k[k]) && !(m.z[k].is_empty() && m.p[k].is_empty()));
     let own_name = metadata::value(o, "Name").text().unwrap_or_default();
     if !own_name.is_empty() {
         out.push(format!("Name: {own_name}"));
+    }
+    if format != "roots" && ts != 0.0 && matches!(m, Model::Zpk(m) if has_roots(m)) {
+        out.extend(["with w = (z-1)/Ts".into(), " ".into()]);
     }
     if ts < 0.0 {
         out.push("Sample time: unspecified".into());
@@ -101,7 +105,7 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
     }
     // The roots next to a gain of 0 are not shown and do not count.
     let is_static = match m {
-        Model::Zpk(m) => (0..ny * nu).all(|k| is_zero(&m.k[k]) || (m.z[k].is_empty() && m.p[k].is_empty())),
+        Model::Zpk(m) => !has_roots(m),
         m => m.is_static(),
     };
     out.push(match (is_static, ts == 0.0) {
@@ -317,12 +321,14 @@ fn complex_text(c: C, number: impl Fn(f64) -> String) -> String {
 
 /// The factors of the numerator and of the denominator of channel `k`, in a `DisplayFormat`.
 fn factored(m: &Zpk, k: usize, format: &str) -> (Vec<String>, Vec<String>) {
+    // Roots that are 0 but for the rounding of the largest one count as 0.
+    let small = m.z[k].iter().chain(&m.p[k]).fold(0.0, |most: f64, r| most.max(r.abs())) * f64::EPSILON;
     let (z, p, mut gain, variable) = (&m.z[k], &m.p[k], m.k[k], m.variable);
     if is_zero(&gain) {
         return (vec!["0".into()], vec!["1".into()]);
     }
     let (mut n, mut d) = if format == "roots" {
-        (factors(z, variable), factors(p, variable))
+        (factors(z, small, variable), factors(p, small, variable))
     } else {
         let ((n, above), (d, below)) = (scaled_factors(z, m, format), scaled_factors(p, m, format));
         gain = gain.mul(above).div(below);
@@ -350,43 +356,41 @@ fn factored(m: &Zpk, k: usize, format: &str) -> (Vec<String>, Vec<String>) {
     (n, d)
 }
 
-/// The factors of a polynomial with these roots: the powers of the variable, then the real roots
-/// and then the conjugate pairs, `s (s+1)^2 (s^2 + 2s + 5)`.
-fn factors(roots: &[C], variable: Variable) -> Vec<String> {
-    let others: Vec<C> = roots.iter().copied().filter(|r| !is_zero(r)).collect();
+/// The factors of a polynomial with these roots: the powers of the variable, the real roots, the
+/// conjugate pairs and then the other complex roots, `s (s+1)^2 (s^2 + 2s + 5) (s-i)`.
+fn factors(roots: &[C], small: f64, variable: Variable) -> Vec<String> {
+    let others: Vec<C> = roots.iter().copied().filter(|r| r.abs() > small).collect();
     let at_origin = (roots.len() - others.len()) as i64;
     let mut out = Vec::new();
     if at_origin > 0 && !variable.is_inverse() {
         out.push(power_text(variable, at_origin));
     }
-    match real_factors(&others) {
-        Some(f) => {
-            repeated(&mut out, &f.real, |r| short_text(&[1.0, -r], "", variable));
-            repeated(&mut out, &f.pairs, |r| short_text(&[1.0, -2.0 * r.re, r.re * r.re + r.im * r.im], " ", variable));
-        }
-        None => repeated(&mut out, &others, |r| {
-            let (negative, size) = root_text(*r);
-            let sign = if negative { '+' } else { '-' };
-            if variable.is_inverse() { format!("(1{sign}{size}{})", variable.text()) } else { format!("({}{sign}{size})", variable.letter()) }
-        }),
-    }
+    let Factors { real, pairs, single } = Factors::of(&others);
+    repeated(&mut out, &real, |r| short_text(&[1.0, -r], "", variable));
+    repeated(&mut out, &pairs, |r| short_text(&[1.0, -2.0 * r.re, r.re * r.re + r.im * r.im], " ", variable));
+    repeated(&mut out, &single, |r| {
+        let (negative, size) = root_text(*r);
+        let sign = if negative { '+' } else { '-' };
+        if variable.is_inverse() { format!("(1 {sign} {size}{})", variable.text()) } else { format!("({}{sign}{size})", variable.letter()) }
+    });
     out
 }
 
 /// The factors in terms of natural frequencies, `(1 + 0.2(s/3) + (s/3)^2)`, or of time constants,
 /// `(1+0.5s)`, and the number that multiplies them. In discrete time they are in w = (z-1)/Ts.
 fn scaled_factors(roots: &[C], m: &Zpk, format: &str) -> (Vec<String>, C) {
-    let (mut factor, mut others, mut at_origin) = (ONE, Vec::with_capacity(roots.len()), 0);
+    let (mut factor, mut others) = (ONE, Vec::with_capacity(roots.len()));
     let (x, ts) = if m.ts == 0.0 { (m.variable.letter(), 1.0) } else { ("w", period(m.ts)) };
     for r in roots {
         let r = if m.ts == 0.0 { *r } else { C::new((r.re - 1.0) / ts, r.im / ts) };
         // x - r = -r (1 - x/r)
         factor = factor.mul(if is_zero(&r) { C::new(ts, 0.0) } else { C::new(-r.re * ts, -r.im * ts) });
-        if is_zero(&r) { at_origin += 1 } else { others.push(r) }
+        others.push(r);
     }
     let mut out = Vec::new();
-    if at_origin > 0 {
-        out.push(if at_origin == 1 { x.into() } else { format!("{x}^{at_origin}") });
+    // The powers of s come first, but those of w stay in the order of the roots.
+    if m.ts == 0.0 {
+        others.sort_by_key(|r| !is_zero(r));
     }
     // The variable next to a frequency or to its inverse.
     let scaled = |frequency: f64| {
@@ -397,28 +401,32 @@ fn scaled_factors(roots: &[C], m: &Zpk, format: &str) -> (Vec<String>, C) {
             size => format!("{size}{x}"),
         }
     };
-    match real_factors(&others) {
-        Some(f) => {
-            factor.im = 0.0;
-            repeated(&mut out, &f.real, |r| format!("(1{}{})", if *r > 0.0 { '-' } else { '+' }, scaled(r.abs())));
-            repeated(&mut out, &f.pairs, |r| {
-                let frequency = r.abs();
-                let x = match scaled(frequency) {
-                    x if x.len() == 1 => x,
-                    x => format!("({x})"),
-                };
-                // Twice the damping ratio.
-                let middle = -2.0 * r.re / frequency;
-                let sign = if middle < 0.0 { '-' } else { '+' };
-                match number(middle.abs(), 4).as_str() {
-                    "0" => format!("(1 + {x}^2)"),
-                    "1" => format!("(1 {sign} {x} + {x}^2)"),
-                    size => format!("(1 {sign} {size}{x} + {x}^2)"),
-                }
-            });
-        }
-        None => repeated(&mut out, &others, |r| if format == "frequency" { format!("(1-{x}/{})", coefficient(*r, 4).1) } else { format!("(1-{}{x})", coefficient(ONE.div(*r), 4).1) }),
+    let Factors { real, pairs, single } = Factors::of(&others);
+    if single.is_empty() {
+        factor.im = 0.0;
     }
+    repeated(&mut out, &real, |r| if *r == 0.0 { x.to_string() } else { format!("(1{}{})", if *r > 0.0 { '-' } else { '+' }, scaled(r.abs())) });
+    repeated(&mut out, &pairs, |r| {
+        let frequency = r.abs();
+        let x = match scaled(frequency) {
+            x if x.len() == 1 => x,
+            x => format!("({x})"),
+        };
+        // Twice the damping ratio.
+        let middle = -2.0 * r.re / frequency;
+        let sign = if middle < 0.0 { '-' } else { '+' };
+        match number(middle.abs(), 4).as_str() {
+            "0" => format!("(1 + {x}^2)"),
+            "1" => format!("(1 {sign} {x} + {x}^2)"),
+            size => format!("(1 {sign} {size}{x} + {x}^2)"),
+        }
+    });
+    repeated(&mut out, &single, |r| {
+        let is_frequency = format == "frequency";
+        let (negative, size) = root_text(if is_frequency { *r } else { ONE.div(*r) });
+        let sign = if negative { '+' } else { '-' };
+        if is_frequency { format!("(1{sign}{x}/{size})") } else { format!("(1{sign}{size}{x})") }
+    });
     (out, factor)
 }
 

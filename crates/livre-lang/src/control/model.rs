@@ -259,25 +259,33 @@ pub(crate) struct Factors {
     pub real: Vec<f64>,
     /// One root of each conjugate pair, the one with a positive imaginary part.
     pub pairs: Vec<C>,
+    /// The complex roots that come without their conjugate.
+    pub single: Vec<C>,
+}
+
+impl Factors {
+    /// The factors of the polynomial with these roots, which keep their order.
+    pub fn of(roots: &[C]) -> Factors {
+        let mut f = Factors { real: Vec::with_capacity(roots.len()), pairs: Vec::new(), single: Vec::new() };
+        for r in roots {
+            if r.im == 0.0 {
+                f.real.push(r.re);
+            // Conjugates usually come together, so the list of single roots stays short.
+            } else if let Some(at) = f.single.iter().position(|s| s.re == r.re && s.im == -r.im) {
+                f.single.remove(at);
+                f.pairs.push(C::new(r.re, r.im.abs()));
+            } else {
+                f.single.push(*r);
+            }
+        }
+        f
+    }
 }
 
 /// The real factors of the polynomial with these roots, or `None` when a complex root comes
-/// without its conjugate. The roots keep their order.
+/// without its conjugate.
 pub(crate) fn real_factors(roots: &[C]) -> Option<Factors> {
-    let mut f = Factors { real: Vec::with_capacity(roots.len()), pairs: Vec::new() };
-    // Conjugates usually come together, so this list stays short.
-    let mut single: Vec<C> = Vec::new();
-    for r in roots {
-        if r.im == 0.0 {
-            f.real.push(r.re);
-        } else if let Some(at) = single.iter().position(|s| s.re == r.re && s.im == -r.im) {
-            single.swap_remove(at);
-            f.pairs.push(C::new(r.re, r.im.abs()));
-        } else {
-            single.push(*r);
-        }
-    }
-    single.is_empty().then_some(f)
+    Some(Factors::of(roots)).filter(|f| f.single.is_empty())
 }
 
 /// A model of any of the classes.
