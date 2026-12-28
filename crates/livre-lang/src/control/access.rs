@@ -5,7 +5,7 @@
 //! are left alone. `class::call` runs them.
 
 use super::class::{cell_of, gains, is_model, model_from, model_value, props, roots_cell};
-use super::construct::{check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
+use super::construct::{check_roots, check_variable, from_coefficients, from_matrices, from_roots, sample_time, variable_named};
 use super::model::{Model, Variable};
 use crate::ast::Expr;
 use crate::class::Object;
@@ -219,6 +219,9 @@ fn changed(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
             Model::Tf(from_coefficients(&num, &den, variable, ts)?)
         }
         Model::Zpk(m) => {
+            for v in ["Z", "P"].into_iter().filter_map(given) {
+                check_roots(v)?;
+            }
             let (z, p, k) = (new("Z", &|| roots_cell(m, &m.z)), new("P", &|| roots_cell(m, &m.p)), new("K", &|| gains(m)));
             Model::Zpk(from_roots(&z, &p, &k, variable, ts)?)
         }

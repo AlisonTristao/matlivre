@@ -5,7 +5,7 @@ use super::convert::{ss_of, tf_of, to_zpk, zpk_of};
 use super::model::{Ss, Tf, Variable, Zpk, ONE, ZERO};
 use crate::builtins::{one, Ret};
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
 use crate::value::*;
 
@@ -52,9 +52,27 @@ fn zpk(a: &[Value]) -> R<Zpk> {
         [_, _] => rt("The zeros, the poles and the gain of a zpk model must all be given."),
         [z, p, k, rest @ ..] => {
             let (variable, ts) = options("zpk", rest)?;
+            check_roots(z)?;
+            check_roots(p)?;
             from_roots(z, p, k, variable, ts)
         }
     }
+}
+
+/// Refuses zeros or poles, given by the user, that are not finite.
+pub(crate) fn check_roots(v: &Value) -> R<()> {
+    let all_finite = |v: &Value| !matches!(v, Value::Num(m) if m.data.iter().chain(m.im.iter().flatten()).any(|x| !x.is_finite()));
+    let ok = match v {
+        Value::Cell(c) => c.data.iter().all(all_finite),
+        v => all_finite(v),
+    };
+    if ok {
+        return Ok(());
+    }
+    rt_id(
+        "Control:ltiobject:zpkProperties2",
+        "The values of the \"Z\" and \"P\" properties must be vectors or cell arrays of vectors containing numeric data without Inf or NaN.",
+    )
 }
 
 /// The model with these zeros, poles and gains. A vector next to a cell array, or a scalar gain,

@@ -641,7 +641,7 @@ fn zpk_class_and_properties() {
 #[test]
 fn zpk_questions() {
     holds("H = zpk(1,[-2 -3],1);\nassert(isct(H) && ~isdt(H) && issiso(H) && ~isstatic(H) && isreal(H) && isfinite(H) && ~isempty(H) && isproper(H) && order(H) == 2 && ndims(H) == 2)\n");
-    holds("assert(~isreal(zpk(1i,-1,1)) && isreal(zpk([],[1i -1i],1)) && ~isreal(zpk([],-1,1i)) && ~isfinite(zpk([],Inf,1)) && isempty(zpk) && isstatic(zpk(4)) && isdt(zpk(4)))\n");
+    holds("assert(~isreal(zpk(1i,-1,1)) && isreal(zpk([],[1i -1i],1)) && ~isreal(zpk([],-1,1i)) && isempty(zpk) && isstatic(zpk(4)) && isdt(zpk(4)))\n");
     // Improper models count as the equal tf does.
     holds("H = zpk([-1 -2],-3,1);\nassert(~isproper(H) && order(H) == order(tf(H)))\n");
     assert_eq!(shown("size(zpk([1 2;3 4]))"), ["Zero/pole/gain model with 2 outputs and 2 inputs.\n"]);
@@ -671,6 +671,9 @@ fn zpk_refuses_wrong_input() {
         ("zpk(magic(3),1,1)", "numeric vectors"),
         ("zpk('w')", "not a transfer function variable"),
         ("zpk(1,2,3,'InputName','u')", "not supported yet"),
+        ("zpk(NaN,1,1)", "without Inf or NaN"),
+        ("zpk({1},{[2 Inf]},1)", "without Inf or NaN"),
+        ("G.P = NaN;", "without Inf or NaN"),
         ("G.foo", "class 'zpk'"),
         ("G.DisplayFormat", "not supported yet"),
         ("zpkdata(G,1)", "'v'"),
