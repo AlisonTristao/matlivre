@@ -286,7 +286,7 @@ fn models_describe_themselves() {
     // Changing the data, converting a model and taking one of its channels keep them.
     holds("G = tf({1 2},[1 1],'Name','motor','Notes','x');\nG.num{1} = 5;\nfor H = {G, zpk(G), ss(G), G(1,2)}\n  assert(strcmp(H{1}.Name,'motor') && strcmp(H{1}.Notes,'x'))\nend\n");
     // Operations between models only keep the unit of time.
-    holds("G = tf(1,[1 1],'Name','motor','TimeUnit','hours');\nfor H = {G*G, G+1, inv(G), feedback(G,1), [G G], append(G,2)}\n  assert(isempty(H{1}.Name) && strcmp(H{1}.TimeUnit,'hours'))\nend\n");
+    holds("G = tf(1,[1 1],'Name','motor','TimeUnit','hours');\nfor H = {G*G, G+1, feedback(G,1), [G G], append(G,2)}\n  assert(isempty(H{1}.Name) && strcmp(H{1}.TimeUnit,'hours'))\nend\n");
     assert!(body("tf(1,[1 1],0.1,'TimeUnit','minutes')").contains(&"Sample time: 0.1 minutes".to_string()));
     // The defaults have the size of the model.
     holds("M = tf(ones(2,3));\nassert(isequal(M.IODelay,zeros(2,3)) && isequal(M.InputDelay,zeros(3,1)) && isequal(M.OutputName,{'';''}) && isequal(ss(-eye(2),[1;1],[1 1],0).StateName,{'';''}))\n");
@@ -297,7 +297,7 @@ fn models_describe_themselves() {
         ("tf(1,[1 2],'IODelay',0.5);", "'IODelay' other than its default are not supported yet"),
         ("G.TimeUnit = 'fortnights';", "one of the following: 'nanoseconds'"),
         ("G.Name = 5;", "must be set to a character vector"),
-        ("G*tf(1,[1 1],'TimeUnit','hours');", "same unit of time"),
+        ("G*tf(1,[1 1],'TimeUnit','hours');", "Time units must agree"),
     ] {
         let out = shown(&format!("G = tf(1,[1 2]);\n{src}"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
@@ -417,7 +417,9 @@ fn states_have_names() {
         ("S(1,1)", "'a'"),
         ("ss(S)", "'a'"),
         ("ss2ss(S,3)", "''"),
-        ("S'", "''"),
+        ("S'", "'a'"),
+        ("T^2", "'b';'b'"),
+        ("inv(S)", "'a';''"),
         ("set(U,'A',-eye(2),'B',[1;1],'C',[1 1])", "'';''"),
     ] {
         holds(&format!("{models}R = {result};\nassert(isequal(R.StateName,{{{states}}}))\n"));
@@ -1986,4 +1988,37 @@ fn arguments_of_constructors_and_operators() {
     }
     // One argument gives no warning about complex numbers.
     assert!(warnings("G = tf(1i); H = zpk(1i);").is_empty());
+}
+
+#[test]
+fn names_of_the_results_of_operations() {
+    let models = "A = tf(1,[1 1],'InputName','ua','OutputName','ya','Name','A'); B = tf(1,[1 2],'InputName','ub','OutputName','yb');\nA.InputUnit = 'V'; B.InputUnit = 'W';\nM = tf({1 1;1 1},[1 1],'InputName',{'p','q'},'Name','M'); M.InputGroup.all = [1 2];\n";
+    for (result, inputs, outputs, name) in [
+        ("-A", "'ua'", "'ya'", "A"),
+        ("inv(A)", "'ya'", "'ua'", "inv(A)"),
+        ("A^2", "'ua'", "'ya'", ""),
+        ("2*A", "'ua'", "''", ""),
+        ("A/2", "''", "'ya'", ""),
+        ("1/A", "'ya'", "''", ""),
+        ("A*M", "'p';'q'", "'';''", "M"),
+        ("2*M", "'p';'q'", "'';''", "M"),
+        ("M+1", "'p';'q'", "'';''", ""),
+    ] {
+        holds(&format!("{models}R = {result};\nassert(isequal(R.InputName,{{{inputs}}}) && isequal(R.OutputName,{{{outputs}}}) && strcmp(R.Name,'{name}'))\n"));
+    }
+    // A selection has the channels of a group in the order of the group.
+    holds(&format!("{models}R = M(:,[2 1]);\nassert(isequal(R.InputGroup.all,[2 1]))\n"));
+    let conflicts = |src: &str| warnings(&format!("{models}R = {src};"));
+    assert_eq!(
+        conflicts("A+B"),
+        ["Ignoring all input names because of name conflicts.", "Ignoring all input units because of conflicting unit specifications.", "Ignoring all output names because of name conflicts."]
+    );
+    assert_eq!(conflicts("[A B]"), ["Ignoring all output names because of name conflicts."]);
+    assert_eq!(conflicts("[A;B]").len(), 2);
+    assert_eq!(conflicts("M(:,[1 1])"), ["Some I/O names have been duplicated."]);
+    assert!(conflicts("A+A").is_empty());
+    // Static gains have the unit of time of the other model.
+    holds("T = tf(1,[1 2],'TimeUnit','minutes');\nR = T+tf(5);\nassert(strcmp(R.TimeUnit,'minutes'))\nid = '';\ntry, T+tf(1,[1 2],0.1); catch e, id = e.identifier; end\nassert(strcmp(id,'Control:combination:TimeUnitMismatch'))\n");
+    // The display format stays too.
+    holds("F = zpk(-1,-2,3,'DisplayFormat','frequency');\nfor R = {F*F, -F, inv(F), F(1,1), [F F]}\n  assert(strcmp(R{1}.DisplayFormat,'frequency'))\nend\n");
 }

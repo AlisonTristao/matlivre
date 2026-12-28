@@ -2290,7 +2290,9 @@ If you want to design a new filter with different specifications, use the design
                 // The subscripts of a control model are its outputs and its inputs.
                 if crate::control::class::is_model(o) {
                     let given = self.eval_raw_args(args, &crate::control::channels::size(o))?;
-                    return Ok(vec![crate::control::channels::read(o, &given)?]);
+                    let part = crate::control::channels::read(o, &given);
+                    self.show_model_warnings();
+                    return Ok(vec![part?]);
                 }
                 let idx = self.eval_index_args(args, &[1, 1])?;
                 Ok(vec![indexing::index(&bv, &idx)?])
@@ -2548,6 +2550,14 @@ If you want to design a new filter with different specifications, use the design
     }
 
     fn eval_matrix(&mut self, rows: &[Vec<Expr>]) -> R<Value> {
+        let joined = self.joined_matrix(rows);
+        if matches!(&joined, Ok(Value::Object(_)) | Err(_)) {
+            self.show_model_warnings();
+        }
+        joined
+    }
+
+    fn joined_matrix(&mut self, rows: &[Vec<Expr>]) -> R<Value> {
         let mut row_vals = Vec::with_capacity(rows.len());
         for row in rows {
             let items = self.eval_list(row)?;

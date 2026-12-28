@@ -340,32 +340,56 @@ impl Side {
     fn picked(&self, at: &[Option<usize>]) -> Side {
         let list = |v: &Option<Vec<Value>>| v.as_ref().map(|v| at.iter().map(|k| k.map_or_else(|| Value::chars(""), |k| v[k].clone())).collect());
         let groups = self.groups.iter().map(|(name, members)| {
-            let now = (0..at.len()).filter(|&i| at[i].is_some_and(|k| members.contains(&k))).collect::<Vec<_>>();
+            let now = members.iter().flat_map(|&k| (0..at.len()).filter(move |&i| at[i] == Some(k))).collect::<Vec<_>>();
             (name.clone(), now)
         });
         Side { count: at.len(), names: list(&self.names), units: list(&self.units), paths: list(&self.paths), groups: groups.filter(|(_, now)| !now.is_empty()).collect() }
     }
 
-    /// The channels that two models share. Where one of them has no name the other gives it, and
-    /// names, units or groups that conflict are left out.
-    fn agreed(a: Side, b: Side) -> Side {
+    /// The channels that several models share, the outputs (`which` 0) or the inputs (1). Where one
+    /// of the models has no name another one gives it, and names, units or groups that conflict are
+    /// left out.
+    fn agreed(which: usize, all: Vec<Side>) -> Side {
         let is_none = |t: &Value| t.dims() == [0, 0];
-        let list = |a: Option<Vec<Value>>, b: Option<Vec<Value>>| match (a, b) {
-            (Some(a), Some(b)) => {
-                let clash = a.iter().zip(&b).any(|(x, y)| !is_none(x) && !is_none(y) && x != y);
-                (!clash).then(|| a.into_iter().zip(b).map(|(x, y)| if is_none(&x) { y } else { x }).collect())
+        // `None` when two of them are different.
+        let list = |of: fn(&Side) -> &Option<Vec<Value>>| -> Option<Option<Vec<Value>>> {
+            let mut found: Option<Vec<Value>> = None;
+            for one in all.iter().filter_map(|s| of(s).as_ref()) {
+                let Some(so_far) = &mut found else {
+                    found = Some(one.clone());
+                    continue;
+                };
+                for (x, y) in so_far.iter_mut().zip(one) {
+                    if is_none(x) {
+                        *x = y.clone();
+                    } else if !is_none(y) && x != y {
+                        return None;
+                    }
+                }
             }
-            (a, b) => a.or(b),
+            Some(found)
         };
-        let mut groups = a.groups;
-        for (name, at) in b.groups {
-            match groups.iter().position(|(n, _)| *n == name) {
+        let word = ["output", "input"][which];
+        let names = list(|s| &s.names).unwrap_or_else(|| {
+            warn(format!("Ignoring all {word} names because of name conflicts."));
+            None
+        });
+        let units = list(|s| &s.units).unwrap_or_else(|| {
+            warn(format!("Ignoring all {word} units because of conflicting unit specifications."));
+            None
+        });
+        let count = all.first().map_or(0, |s| s.count);
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut different: Vec<String> = Vec::new();
+        for (name, at) in all.into_iter().flat_map(|s| s.groups) {
+            match groups.iter().find(|(n, _)| *n == name) {
                 None => groups.push((name, at)),
-                Some(k) if groups[k].1 != at => { groups.remove(k); }
+                Some((_, other)) if *other != at => different.push(name),
                 Some(_) => {}
             }
         }
-        Side { count: a.count, names: list(a.names, b.names), units: list(a.units, b.units), paths: None, groups }
+        groups.retain(|(name, _)| !different.contains(name));
+        Side { count, names, units, paths: None, groups }
     }
 
     /// The channels of all the sides, one after the other.
@@ -399,8 +423,8 @@ fn sides(v: &Value) -> [Side; 2] {
     [0, 1].map(|k| Side::of(&info, SIDES[k], size[k]))
 }
 
-/// The states of an ss made from these models, whose states follow each other; `None` when their
-/// numbers do not add up.
+/// The states of an ss made from these models, whose states follow each other. The algebraic states
+/// that an operation adds come last and have no names. `None` when there are fewer states.
 fn states<'a>(models: impl Iterator<Item = &'a Value>, new: &Object) -> Option<Side> {
     let of_model = |v: &Value| match v {
         Value::Object(o) if is_ss(o) => Some(Side::of(&of(o).unwrap_or_default(), "State", order(o))),
@@ -410,11 +434,12 @@ fn states<'a>(models: impl Iterator<Item = &'a Value>, new: &Object) -> Option<S
     };
     let mut all: Vec<Option<Side>> = models.map(of_model).collect();
     let rest = order(new).checked_sub(all.iter().flatten().map(|s| s.count).sum())?;
-    if let Some(one) = all.iter_mut().find(|s| s.is_none()) {
-        *one = Some(Side { count: rest, ..Side::default() });
+    let unnamed = Some(Side { count: rest, ..Side::default() });
+    match all.iter().position(|s| s.is_none()) {
+        Some(at) => all[at] = unnamed,
+        None => all.push(unnamed),
     }
-    let joined = Side::joined(&all.into_iter().collect::<Option<Vec<_>>>()?);
-    (joined.count == order(new)).then_some(joined)
+    Some(Side::joined(&all.into_iter().collect::<Option<Vec<_>>>()?))
 }
 
 // ---- results of operations -----------------------------------------------------------------
@@ -435,6 +460,16 @@ pub(crate) fn with_new_states(from: &Object, new: Value) -> Value {
 
 /// `new`, the channels of the model `from` at these subscripts.
 pub(crate) fn selected(from: &Object, new: Value, at: &[IndexArg; 2]) -> Value {
+    let names_twice = |k: usize| match &at[k] {
+        IndexArg::List { ix, .. } if ix.len() > 1 => {
+            let names = names(from, &format!("{}Name", SIDES[k]));
+            repeats(ix.iter().enumerate().filter(|(i, at)| ix[..*i].contains(at)).flat_map(|(_, &k)| [names[k].as_str(); 2]))
+        }
+        _ => false,
+    };
+    if of(from).is_some() && (names_twice(0) || names_twice(1)) {
+        warn("Some I/O names have been duplicated.");
+    }
     with_channels(from, new, |k, _| match &at[k] {
         IndexArg::All => None,
         IndexArg::List { ix, .. } => Some(ix.iter().copied().map(Some).collect()),
@@ -477,60 +512,98 @@ fn with_channels(from: &Object, new: Value, at: impl Fn(usize, usize) -> Option<
 }
 
 /// `new`, the result of the operation `which` of `interconnect` on these arguments, with the names,
-/// units and groups that its inputs and outputs have there. Its name and notes are not taken from them.
+/// units and groups that its inputs and outputs have there. Only a change of sign or of scale keeps
+/// the name and the notes of a model.
 pub(crate) fn combined(which: &str, a: &[Value], new: Value) -> R<Value> {
     if !any_in(a) {
         return Ok(new);
     }
     let two = a.get(1).filter(|_| which != "mpower");
+    let whole = match (which, two) {
+        ("uplus" | "uminus" | "conj", _) => Some(&a[0]),
+        ("mtimes" | "times" | "mrdivide" | "mldivide", Some(b)) => scaled(which, &a[0], b),
+        _ => None,
+    };
+    let models = &a[..if two.is_some() { a.len().min(2) } else { 1 }];
+    if let Some(Value::Object(from)) = whole {
+        let Value::Object(o) = kept(from, new) else { unreachable!("a model stays an object") };
+        if !is_ss(&o) || models.len() == 1 {
+            return Ok(Value::Object(o));
+        }
+        let mut info = of(&o).unwrap_or_default();
+        states(models.iter(), &o).unwrap_or_default().store("State", &mut info);
+        return Ok(attached(&o, info));
+    }
     let [y1, u1] = sides(&a[0]);
     let [y2, u2] = two.map(sides).unwrap_or_default();
+    // The warnings about the inputs come first.
+    let agreed = |[y1, u1]: [Side; 2], [y2, u2]: [Side; 2]| {
+        let inputs = Side::agreed(1, vec![u1, u2]);
+        [Side::agreed(0, vec![y1, y2]), inputs]
+    };
     let ends = match which {
-        "uplus" | "uminus" | "feedback" => [y1, u1],
+        "feedback" => [y1, u1],
         "inv" => [u1, y1],
         "mpower" if a[1].scalar()? < 0.0 => [u1, y1],
         "mpower" => [y1, u1],
         "series" => [y2, u1],
-        "mtimes" => product([y1, u1], [y2, u2], &a[..2]),
-        "mrdivide" => product([y1, u1], [u2, y2], &a[..2]),
-        "mldivide" => product([u1, y1], [y2, u2], &a[..2]),
+        "mtimes" => product([y1, u1], [y2, u2]),
+        "mrdivide" => product([y1, u1], [u2, y2]),
+        "mldivide" => product([u1, y1], [y2, u2]),
         "parallel" if a.len() > 2 => match shared_channels((y1.count, u1.count), (y2.count, u2.count), &a[2..])? {
-            Some([rows1, cols1, rows2, cols2]) => [Side::agreed(y1.picked(&rows1), y2.picked(&rows2)), Side::agreed(u1.picked(&cols1), u2.picked(&cols2))],
+            Some([rows1, cols1, rows2, cols2]) => agreed([y1.picked(&rows1), u1.picked(&cols1)], [y2.picked(&rows2), u2.picked(&cols2)]),
             None => return Ok(new),
         },
         // One channel is added to all of the other model, whose names stay.
-        "plus" | "minus" | "parallel" => match ((y1.count, u1.count), (y2.count, u2.count)) {
-            (one, two) if one == two => [Side::agreed(y1, y2), Side::agreed(u1, u2)],
+        "plus" | "minus" | "parallel" | "times" => match ((y1.count, u1.count), (y2.count, u2.count)) {
+            (one, two) if one == two => agreed([y1, u1], [y2, u2]),
             ((1, 1), _) => [y2, u2],
             _ => [y1, u1],
         },
         // The names of a transpose are left out.
         _ => <[Side; 2]>::default(),
     };
-    let models = &a[..if two.is_some() { a.len().min(2) } else { 1 }];
     let Value::Object(o) = &new else { return Ok(new) };
-    // series(G1,G2) is G2*G1. A transpose has other states.
+    // series(G1,G2) is G2*G1, and G^3 is G*G*G.
     let states = match which {
         _ if !is_ss(o) => None,
-        "transpose" | "ctranspose" => None,
         "series" => states(models.iter().rev(), o),
+        "mpower" => states(std::iter::repeat_n(&a[0], a[1].scalar()?.abs() as usize), o),
         _ => states(models.iter(), o),
     };
-    finished(models, new, ends, states)
+    let new = finished(models, new, ends, states)?;
+    match (which, &a[0], &new) {
+        ("inv", Value::Object(from), Value::Object(o)) => {
+            let name = value(from, "Name").text()?;
+            if name.is_empty() {
+                return Ok(new);
+            }
+            let mut info = of(o).unwrap_or_default();
+            info.set("Name", Value::chars(&format!("inv({name})")));
+            Ok(attached(o, info))
+        }
+        _ => Ok(new),
+    }
 }
 
-/// The outputs of the first factor and the inputs of the second one. A number, or one channel next
-/// to several, scales the other factor and leaves its names.
-fn product([y1, u1]: [Side; 2], [y2, u2]: [Side; 2], factors: &[Value]) -> [Side; 2] {
+/// The factor with several channels of a product or a division by one channel, which only scales it.
+fn scaled<'a>(which: &str, a: &'a Value, b: &'a Value) -> Option<&'a Value> {
+    let is_one = |v: &Value| if let Value::Object(o) = v { size(o) == [1, 1] } else { v.dims() == [1, 1] };
+    match (which, is_one(a), is_one(b)) {
+        ("mtimes" | "times" | "mldivide", true, false) => Some(b),
+        ("mtimes" | "times" | "mrdivide", false, true) => Some(a),
+        _ => None,
+    }
+}
+
+/// The outputs of the first factor and the inputs of the second one. One channel next to several
+/// scales the other factor and leaves its names.
+fn product([y1, u1]: [Side; 2], [y2, u2]: [Side; 2]) -> [Side; 2] {
     let is_one = |y: &Side, u: &Side| (y.count, u.count) == (1, 1);
-    let is_number = |v: &Value| matches!(v, Value::Num(m) if m.is_scalar());
-    let (one1, one2) = (is_one(&y1, &u1), is_one(&y2, &u2));
-    if is_number(&factors[0]) || (one1 && !one2) {
-        [y2, u2]
-    } else if is_number(&factors[1]) || (one2 && !one1) {
-        [y1, u1]
-    } else {
-        [y1, u2]
+    match (is_one(&y1, &u1), is_one(&y2, &u2)) {
+        (true, false) => [y2, u2],
+        (false, true) => [y1, u1],
+        _ => [y1, u2],
     }
 }
 
@@ -540,10 +613,12 @@ pub(crate) fn together(models: &[Value], new: Value, joined: [bool; 2]) -> R<Val
         return Ok(new);
     }
     let all: Vec<_> = models.iter().map(sides).filter(|[y, u]| (y.count, u.count) != (0, 0)).collect();
-    let ends = [0, 1].map(|k| {
-        let mut sides = all.iter().map(|s| s[k].clone());
-        if joined[k] { Side::joined(&sides.collect::<Vec<_>>()) } else { sides.next().map_or_else(Side::default, |first| sides.fold(first, Side::agreed)) }
-    });
+    let side = |k: usize| {
+        let sides = all.iter().map(|s| s[k].clone()).collect::<Vec<_>>();
+        if joined[k] { Side::joined(&sides) } else { Side::agreed(k, sides) }
+    };
+    let inputs = side(1);
+    let ends = [side(0), inputs];
     let states = match &new {
         Value::Object(o) if is_ss(o) => states(models.iter(), o),
         _ => None,
@@ -551,13 +626,26 @@ pub(crate) fn together(models: &[Value], new: Value, joined: [bool; 2]) -> R<Val
     finished(models, new, ends, states)
 }
 
-/// `new` with these outputs, inputs and states, and the unit of time of the models it was made from.
-fn finished(models: &[Value], new: Value, ends: [Side; 2], states: Option<Side>) -> R<Value> {
-    let mut units = models.iter().filter_map(|v| if let Value::Object(o) = v { is_model(o).then(|| time_unit(o)) } else { None });
-    let unit = units.next().unwrap_or_default();
-    if units.any(|u| u != unit) {
-        return rt("The models must have the same unit of time (TimeUnit).");
+/// The unit of time of a combination of these models. A static gain takes that of the others.
+pub(crate) fn common_unit(models: &[Value]) -> R<String> {
+    let models: Vec<&Object> = models.iter().filter_map(|v| if let Value::Object(o) = v { is_model(o).then_some(o) } else { None }).collect();
+    let units: Vec<String> = models.iter().map(|o| time_unit(o)).collect();
+    if units.iter().all(|u| *u == units[0]) {
+        return Ok(units.into_iter().next().unwrap_or_else(|| DEFAULT_UNIT.into()));
     }
+    let mut unit = None;
+    for (o, own) in models.iter().zip(&units) {
+        if !model_from(o)?.is_static() && *unit.get_or_insert(own) != own {
+            return rt_id("Control:combination:TimeUnitMismatch", "Time units must agree.");
+        }
+    }
+    Ok(unit.unwrap_or(&units[0]).clone())
+}
+
+/// `new` with these outputs, inputs and states, and the unit of time and the display format of the
+/// models it was made from.
+fn finished(models: &[Value], new: Value, ends: [Side; 2], states: Option<Side>) -> R<Value> {
+    let unit = common_unit(models)?;
     let Value::Object(o) = &new else { return Ok(new) };
     let mut info = StructArray::scalar();
     for ((which, count), side) in SIDES.into_iter().zip(size(o)).zip(ends) {
@@ -570,6 +658,13 @@ fn finished(models: &[Value], new: Value, ends: [Side; 2], states: Option<Side>)
     }
     if unit != DEFAULT_UNIT {
         info.set("TimeUnit", Value::chars(&unit));
+    }
+    let mut formats = models.iter().filter_map(|v| if let Value::Object(o) = v { is_zpk(o).then(|| value(o, "DisplayFormat")) } else { None });
+    if let Some(format) = formats.next().filter(|_| is_zpk(o)) {
+        let in_z = o.get("Variable").is_some_and(|v| v.text().is_ok_and(|v| !v.ends_with("^-1")));
+        if in_z && format != default("DisplayFormat", &[0, 0], 0) && formats.all(|f| f == format) {
+            info.set("DisplayFormat", format);
+        }
     }
     Ok(attached(o, info))
 }
