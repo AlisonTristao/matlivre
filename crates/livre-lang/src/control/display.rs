@@ -3,7 +3,7 @@
 
 use super::class::{is_model, model_from};
 use super::metadata;
-use super::model::{is_zero, leading, real_factors, Model, Ss, Variable, ZERO};
+use super::model::{is_zero, leading, period, real_factors, Model, Ss, Variable, Zpk, ONE, ZERO};
 use crate::class::Object;
 use crate::cplx::C;
 use crate::display::fmt_g;
@@ -42,6 +42,7 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
     }
     let (inputs, outputs) = (metadata::names(o, "InputName"), metadata::names(o, "OutputName"));
     let is_named = |names: &[String]| names.iter().any(|n| !n.is_empty());
+    let format = metadata::value(o, "DisplayFormat").text().unwrap_or_default();
     let has_heads = ny * nu > 1 || is_named(&inputs) || is_named(&outputs);
     for j in 0..if matches!(m, Model::Ss(_)) { 0 } else { nu } {
         if has_heads {
@@ -66,7 +67,7 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
                     let minus = lead.im == 0.0 && lead.re < 0.0;
                     (terms(&m.num[k], minus, m.variable), terms(&m.den[k], minus, m.variable))
                 }
-                Model::Zpk(m) => factored(&m.z[k], &m.p[k], m.k[k], m.variable),
+                Model::Zpk(m) => factored(m, k, &format),
                 Model::Ss(_) => unreachable!("written above"),
             };
             // The name or the number of the output goes next to the fraction bar.
@@ -237,12 +238,19 @@ fn complex_text(c: C, number: impl Fn(f64) -> String) -> String {
     format!("{}{}{}i", number(c.re), if c.im < 0.0 { '-' } else { '+' }, number(c.im.abs()))
 }
 
-/// The factors of the numerator and of the denominator of a zero-pole-gain channel.
-fn factored(z: &[C], p: &[C], gain: C, variable: Variable) -> (Vec<String>, Vec<String>) {
+/// The factors of the numerator and of the denominator of channel `k`, in a `DisplayFormat`.
+fn factored(m: &Zpk, k: usize, format: &str) -> (Vec<String>, Vec<String>) {
+    let (z, p, mut gain, variable) = (&m.z[k], &m.p[k], m.k[k], m.variable);
     if is_zero(&gain) {
         return (vec!["0".into()], vec!["1".into()]);
     }
-    let (mut n, mut d) = (factors(z, variable), factors(p, variable));
+    let (mut n, mut d) = if format == "roots" {
+        (factors(z, variable), factors(p, variable))
+    } else {
+        let ((n, above), (d, below)) = (scaled_factors(z, m, format), scaled_factors(p, m, format));
+        gain = gain.mul(above).div(below);
+        (n, d)
+    };
     if variable.is_inverse() {
         // (z - a) / ((z - b) (z - c)) = z^-1 (1 - a z^-1) / ((1 - b z^-1) (1 - c z^-1))
         let extra = p.len() as i64 - z.len() as i64;
@@ -286,6 +294,55 @@ fn factors(roots: &[C], variable: Variable) -> Vec<String> {
         }),
     }
     out
+}
+
+/// The factors in terms of natural frequencies, `(1 + 0.2(s/3) + (s/3)^2)`, or of time constants,
+/// `(1+0.5s)`, and the number that multiplies them. In discrete time they are in w = (z-1)/Ts.
+fn scaled_factors(roots: &[C], m: &Zpk, format: &str) -> (Vec<String>, C) {
+    let (mut factor, mut others, mut at_origin) = (ONE, Vec::with_capacity(roots.len()), 0);
+    let (x, ts) = if m.ts == 0.0 { (m.variable.letter(), 1.0) } else { ("w", period(m.ts)) };
+    for r in roots {
+        let r = if m.ts == 0.0 { *r } else { C::new((r.re - 1.0) / ts, r.im / ts) };
+        // x - r = -r (1 - x/r)
+        factor = factor.mul(if is_zero(&r) { C::new(ts, 0.0) } else { C::new(-r.re * ts, -r.im * ts) });
+        if is_zero(&r) { at_origin += 1 } else { others.push(r) }
+    }
+    let mut out = Vec::new();
+    if at_origin > 0 {
+        out.push(if at_origin == 1 { x.into() } else { format!("{x}^{at_origin}") });
+    }
+    // The variable next to a frequency or to its inverse.
+    let scaled = |frequency: f64| {
+        let is_frequency = format == "frequency";
+        match number(if is_frequency { frequency } else { 1.0 / frequency }, 4).as_str() {
+            "1" => x.to_string(),
+            size if is_frequency => format!("{x}/{size}"),
+            size => format!("{size}{x}"),
+        }
+    };
+    match real_factors(&others) {
+        Some(f) => {
+            factor.im = 0.0;
+            repeated(&mut out, &f.real, |r| format!("(1{}{})", if *r > 0.0 { '-' } else { '+' }, scaled(r.abs())));
+            repeated(&mut out, &f.pairs, |r| {
+                let frequency = r.abs();
+                let x = match scaled(frequency) {
+                    x if x.len() == 1 => x,
+                    x => format!("({x})"),
+                };
+                // Twice the damping ratio.
+                let middle = -2.0 * r.re / frequency;
+                let sign = if middle < 0.0 { '-' } else { '+' };
+                match number(middle.abs(), 4).as_str() {
+                    "0" => format!("(1 + {x}^2)"),
+                    "1" => format!("(1 {sign} {x} + {x}^2)"),
+                    size => format!("(1 {sign} {size}{x} + {x}^2)"),
+                }
+            });
+        }
+        None => repeated(&mut out, &others, |r| if format == "frequency" { format!("(1-{x}/{})", coefficient(*r, 4).1) } else { format!("(1-{}{x})", coefficient(ONE.div(*r), 4).1) }),
+    }
+    (out, factor)
 }
 
 /// Like `coefficient`, but an imaginary number also has its sign outside: `i`, `2i`.

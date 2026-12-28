@@ -905,6 +905,23 @@ fn zpkdata_reference_example() {
     holds("[n,d,Ts] = tfdata(zpk(1,[-2 -3],2,0.5),'v');\nassert(isequal(n,[0 2 -2]) && isequal(d,[1 5 6]) && Ts == 0.5)\n");
 }
 
+// The forms of the reference page of zpk; how MATLAB writes them is not recorded.
+#[test]
+fn zpk_display_formats() {
+    let lines = |src: &str| body(src)[..3].iter().map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    // 3 (s+1) / (s (s+2) (s+5)) = 0.3 (1+s) / (s (1+s/2) (1+s/5))
+    let poles = "zpk(-1,[0 -2 -5],3,'DisplayFormat',";
+    assert_eq!(lines(&format!("{poles}'frequency')")), ["0.3 (1+s)", "-----------------", "s (1+s/2) (1+s/5)"]);
+    assert_eq!(lines(&format!("{poles}'time constant')")), ["0.3 (1+s)", "-------------------", "s (1+0.5s) (1+0.2s)"]);
+    // s^2 + 2 s + 4, with frequency 2 and damping 0.5, and s^2 + 9 without damping.
+    let pair = "zpk([],[-1+sqrt(3)*1i -1-sqrt(3)*1i 3i -3i],36,'DisplayFormat',";
+    assert_eq!(lines(&format!("{pair}'frequency')")), ["1", &"-".repeat(35), "(1 + (s/2) + (s/2)^2) (1 + (s/3)^2)"]);
+    // 2 (z-0.5) / (z-0.75) = 4 (1+w/4) / (1+w/2) with w = (z-1)/0.125
+    assert_eq!(lines("zpk(0.5,0.75,2,0.125,'DisplayFormat','frequency')"), ["4 (1+w/4)", "---------", "(1+w/2)"]);
+    // The model itself does not change.
+    holds("G = zpk(-1,[0 -2 -5],3);\nH = G;\nH.DisplayFormat = 'frequency';\nassert(H.K == 3 && isequal(H.P,G.P) && strcmp(H.DisplayFormat,'frequency') && strcmp(H(1,1).DisplayFormat,'frequency'))\n");
+}
+
 #[test]
 fn a_model_is_an_array_of_one() {
     holds("G = zpk(1,2,3);\nassert(isequal(zpkdata(G,1),{1}))\n[z,p,k] = zpkdata(G,1,'v');\nassert(isequal([z p k],[1 2 3]))\nassert(isequal(tfdata(tf(1,[1 2]),1),{[0 1]}))\n");
@@ -976,7 +993,8 @@ fn zpk_refuses_wrong_input() {
         ("zpk({1},{[2 Inf]},1)", "without Inf or NaN"),
         ("G.P = NaN;", "without Inf or NaN"),
         ("G.foo", "class 'zpk'"),
-        ("G.DisplayFormat = 'frequency';", "not supported yet"),
+        ("G.DisplayFormat = 'foo';", "one of these: roots, frequency, time constant"),
+        ("G = zpk(1,2,3,0.1,'Variable','z^-1','DisplayFormat','frequency');", "'roots'"),
         ("zpkdata(G,2)", "Arrays of models"),
         ("zpkdata(G,'w')", "'v'"),
         ("G+zpk(1,2,3,0.1)", "same sample time"),

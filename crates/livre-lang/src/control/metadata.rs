@@ -18,6 +18,7 @@ use crate::value::*;
 type R<T> = Result<T, LangError>;
 
 const DEFAULT_UNIT: &str = "seconds";
+const DISPLAY_FORMATS: &[&str] = &["roots", "frequency", "time constant"];
 const TIME_UNITS: &[&str] = &["nanoseconds", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks", "months", "years"];
 
 /// The properties of an object that are not at their defaults, if there are any.
@@ -117,12 +118,15 @@ pub(crate) fn changed(new: &Object, old: Option<&Object>, pairs: &[(&str, Value)
             info.set(name, v);
         }
     }
+    if info.get("DisplayFormat").is_some() && new.get("Variable").is_some_and(|v| v.text().is_ok_and(|v| v.ends_with("^-1"))) {
+        return rt("Models in z^-1 or q^-1 can only be displayed in the format 'roots'.");
+    }
     Ok(attached(new, info))
 }
 
 /// The other properties are listed, with the only value they can have.
 fn can_change(name: &str) -> bool {
-    matches!(name, "Name" | "Notes" | "UserData" | "TimeUnit") || SIDES.iter().any(|side| name.starts_with(side) && !name.ends_with("Delay"))
+    matches!(name, "Name" | "Notes" | "UserData" | "TimeUnit" | "DisplayFormat") || SIDES.iter().any(|side| name.starts_with(side) && !name.ends_with("Delay"))
 }
 
 /// The value of a property of a model with this size, as it is stored.
@@ -134,10 +138,13 @@ fn checked(name: &str, v: &Value, size: &[usize]) -> R<Value> {
         "Notes" if v.is_text() || matches!(v, Value::Str(_)) => Ok(v.clone()),
         "Notes" if matches!(v, Value::Cell(c) if c.data.iter().all(|t| t.is_text())) => Ok(v.clone()),
         "Notes" => rt("The notes of a model must be text or a cell array of text."),
-        "TimeUnit" => match v.is_text().then(|| v.text()).transpose()?.and_then(|t| TIME_UNITS.iter().find(|u| **u == t)) {
-            Some(unit) => Ok(Value::chars(unit)),
-            None => rt(format!("The unit of time must be one of these: {}.", TIME_UNITS.join(", "))),
-        },
+        "TimeUnit" | "DisplayFormat" => {
+            let choices = if name == "TimeUnit" { TIME_UNITS } else { DISPLAY_FORMATS };
+            match v.is_text().then(|| v.text()).transpose()?.and_then(|t| choices.iter().find(|c| **c == t)) {
+                Some(choice) => Ok(Value::chars(choice)),
+                None => rt(format!("The property '{name}' must be one of these: {}.", choices.join(", "))),
+            }
+        }
         "InputName" | "OutputName" | "InputUnit" | "OutputUnit" => one_each(name, v, count),
         "InputGroup" | "OutputGroup" => match v {
             Value::Struct(s) if s.elems.len() == 1 && s.elems[0].iter().all(|k| are_channels(k, count)) => Ok(v.clone()),
