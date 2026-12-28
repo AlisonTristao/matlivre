@@ -29,6 +29,9 @@ pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> R
     if nargout > 2 {
         return rt("Too many output arguments.");
     }
+    if !matches!(a[0], Value::Num(_)) {
+        return errors::not_numeric();
+    }
     let mut p = m_arg(a, 0, name)?;
     if !p.is_empty() && !p.is_vector() {
         // Every entry of a matrix is a pole.

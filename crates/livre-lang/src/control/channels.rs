@@ -88,11 +88,15 @@ pub fn read(o: &Object, given: &[Value]) -> R<Value> {
     }
     let one = |(k, v): (usize, &Value)| match v {
         Value::Num(m) if m.kind != Kind::Char => {
+            let outside = |x: f64| x < 1.0 || x > size.get(k).map_or(1.0, |&n| n as f64);
+            // One subscript for several channels is another error.
+            let checked = given.len() > 1 || size.iter().all(|&n| n <= 1);
+            if checked && m.kind != Kind::Logical && m.data.iter().any(|&x| outside(x)) {
+                // One subscript goes through the outputs and then through the inputs.
+                return out_of_range(if given.len() == 1 { 1 } else { k });
+            }
             if m.data.iter().any(|x| x.fract() != 0.0) {
                 return rt(format!("Index in position {} is invalid. Array indices must be positive integers or logical values.", k + 1));
-            }
-            if given.len() > 1 && m.kind != Kind::Logical && m.data.iter().any(|&x| x < 1.0 || x > size.get(k).map_or(1.0, |&n| n as f64)) {
-                return out_of_range(k);
             }
             indexing::to_index_arg(v)
         }
@@ -154,7 +158,10 @@ pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
         return rt("Arrays of models are not supported yet.");
     }
     let new = match rhs {
-        Value::Object(o) if is_model(o) => model_from(o)?,
+        Value::Object(o) if is_model(o) => {
+            metadata::warn_ignored_names(&base, o, &to);
+            model_from(o)?
+        }
         Value::Num(k) if k.kind != Kind::Char => Model::Tf(gain(k)?),
         v => return rt_id("Control:ltiobject:subsasgn3", format!("Cannot assign a model of class \"{}\" into a model of class \"{}\".", v.class_name(), base.class.name)),
     };

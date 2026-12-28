@@ -484,6 +484,19 @@ pub(crate) fn without(from: &Object, new: Value, at: &[IndexArg; 2]) -> Value {
     })
 }
 
+/// The names of the channels of `rhs` are ignored where those of the model that it goes into, at
+/// the subscripts `to`, are different.
+pub(crate) fn warn_ignored_names(into: &Object, rhs: &Object, to: &[IndexArg; 2]) {
+    for k in [1, 0] {
+        let name = format!("{}Name", SIDES[k]);
+        let (old, new) = (names(into, &name), names(rhs, &name));
+        let differ = |(at, new): (usize, &String)| old.get(at).is_some_and(|old| !old.is_empty() && !new.is_empty() && old != new);
+        if to[k].positions(size(into)[k]).into_iter().zip(&new).any(differ) {
+            warn(format!("In the assignment \"SYS(indices) = RHS,\" ignoring the {} names of RHS because of name conflicts with SYS.", ["output", "input"][k]));
+        }
+    }
+}
+
 /// `new`, the model `from` with some channels replaced, and perhaps new ones after the old ones.
 pub(crate) fn grown(from: &Object, new: Value) -> Value {
     let Value::Object(o) = &new else { return new };

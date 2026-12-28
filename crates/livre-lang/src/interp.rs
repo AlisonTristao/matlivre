@@ -1688,7 +1688,11 @@ If you want to design a new filter with different specifications, use the design
                     if cur.as_ref().map(crate::containers::is_categorical).unwrap_or(false) {
                         return crate::containers::cat_assign(cur.unwrap(), idx, rhs);
                     }
-                    return indexing::assign(cur, idx, rhs);
+                    let assigned = indexing::assign(cur, idx, rhs);
+                    if matches!(&assigned, Ok(Value::Object(_))) {
+                        self.show_model_warnings();
+                    }
+                    return assigned;
                 }
                 match cur {
                     // G(i,j).num = v changes a property of those channels.

@@ -233,7 +233,7 @@ pub fn call(it: &mut Interpreter, _name: &str, a: &[Value], _nargout: usize) -> 
         return one(Value::Cell(CellArray::row(freqresp::method(it, &which, args, wanted)?)));
     }
     let [Value::Object(o), rest @ ..] = args else {
-        return rt("The first argument must be a model.");
+        return if which == "evalfr" { errors::not_numeric() } else { rt("The first argument must be a model.") };
     };
     let m = model_from(o)?;
     let rest = without_array_index(&which, rest)?;

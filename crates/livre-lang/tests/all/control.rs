@@ -1248,8 +1248,9 @@ fn prints_as_recorded(script: &str, recorded: &str) {
         let (x, y) = (words(x), words(y));
         x.len() == y.len()
             && x.iter().zip(&y).all(|(x, y)| match (number(x), number(y)) {
-                (Some(x), Some(y)) => x == y || (x - y).abs() <= 1e-12 * (1.0 + x.abs().max(y.abs())),
-                _ => x == y,
+                _ if x == y => true,
+                (Some(x), Some(y)) => (x - y).abs() <= 1e-12 * (1.0 + x.abs().max(y.abs())),
+                _ => false,
             })
     };
     let printed = shown(script).concat();
@@ -2127,4 +2128,14 @@ fn multiple_roots_of_a_tf_are_equal() {
     // Worked out by hand: a double pair, and roots that are only close.
     assert_eq!(body("zpk(tf(1,poly([-1+2i -1-2i -1+2i -1-2i])))")[2], "  (s^2 + 2s + 5)^2");
     holds("p = sort(zpkdata(zpk(tf(poly([-1 -1.001]),1)),'v'));\nassert(norm(p-[-1.001;-1]) < 1e-11)\n");
+}
+
+#[test]
+fn names_that_an_assignment_ignores() {
+    let about = |side: &str| format!("In the assignment \"SYS(indices) = RHS,\" ignoring the {side} names of RHS because of name conflicts with SYS.");
+    let models = "M = tf({1 2;3 4},[1 1],'InputName',{'p','q'},'OutputName',{'r','s'}); A = tf(1,[1 2],'InputName','ua','OutputName','ya');\n";
+    let texts = warnings(&format!("{models}M(2,2) = A;"));
+    assert!(texts.len() == 2 && texts[0].contains(&about("input")) && texts[1].contains(&about("output")), "{texts:?}");
+    // New channels, and a model without names.
+    assert!(warnings(&format!("{models}M(3,3) = A; N = tf(3,[1 3]); N(1,1) = A;")).is_empty());
 }
