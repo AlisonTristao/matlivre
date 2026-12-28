@@ -11,6 +11,7 @@ use super::plots;
 use super::ss_responses::Sampler;
 use super::statespace;
 use super::timeresp::{systems, Entry};
+use crate::builtins_funfun::warn;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
@@ -50,8 +51,8 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     let (entries, rest) = systems(a, true)?;
     if which == "bandwidth" {
         return match (entries.as_slice(), rest) {
-            ([e], []) => Ok(vec![Value::num(bandwidth(e, -3.0)?)]),
-            ([e], [drop]) => Ok(vec![Value::num(bandwidth(e, drop.scalar()?)?)]),
+            ([e], []) => Ok(vec![Value::num(bandwidth(it, e, -3.0)?)]),
+            ([e], [drop]) => Ok(vec![Value::num(bandwidth(it, e, drop.scalar()?)?)]),
             _ => rt("bandwidth needs one model and, optionally, the gain drop."),
         };
     }
@@ -400,7 +401,7 @@ pub(crate) fn crossing(f: impl Fn(f64) -> R<f64>, mut a: f64, mut b: f64) -> R<f
 
 /// The first frequency where the gain is `drop` dB from its value at 0; infinite when it never
 /// falls so far.
-fn bandwidth(e: &Entry, drop: f64) -> R<f64> {
+fn bandwidth(it: &mut Interpreter, e: &Entry, drop: f64) -> R<f64> {
     if e.model.size() != (1, 1) {
         return rt("bandwidth needs a model with one input and one output.");
     }
@@ -409,6 +410,7 @@ fn bandwidth(e: &Entry, drop: f64) -> R<f64> {
     }
     let level = e.dc_gains()?[0].abs() * 10f64.powf(drop / 20.0);
     if !level.is_finite() {
+        warn(it, "The \"bandwidth\" command returns NaN for models with infinite DC gain.");
         return Ok(f64::NAN);
     }
     let c = Channel::all(e)?.swap_remove(0);

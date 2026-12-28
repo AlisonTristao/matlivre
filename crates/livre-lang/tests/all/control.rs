@@ -550,6 +550,12 @@ fn bandwidth_reference_examples() {
 }
 
 #[test]
+fn bandwidth_warns_of_an_infinite_gain() {
+    // The text recorded from MATLAB R2026b.
+    holds("bandwidth(tf(1,[1 0]));\nassert(strcmp(lastwarn,'The \"bandwidth\" command returns NaN for models with infinite DC gain.'))\n");
+}
+
+#[test]
 fn margin_reference_example() {
     // The numbers of the page are up to 0.06 % away from the exact margins of these coefficients,
     // which the second part checks on the response itself.
