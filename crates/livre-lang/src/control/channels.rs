@@ -86,7 +86,8 @@ pub fn assigns_channels(base: Option<&Value>, rhs: &Value) -> bool {
     let is_model = |v: &Value| matches!(v, Value::Object(o) if is_model(o));
     match base {
         None => is_model(rhs),
-        Some(Value::Num(m)) => m.is_empty() && is_model(rhs),
+        // An error, also for `[]`: a numeric array does not become a model.
+        Some(Value::Num(_)) => is_model(rhs),
         Some(v) => is_model(v),
     }
 }
@@ -96,7 +97,8 @@ pub fn assigns_channels(base: Option<&Value>, rhs: &Value) -> bool {
 pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
     let base = match (base, rhs) {
         (Some(Value::Object(o)), _) => o,
-        (_, Value::Object(o)) => match index(o, &[no_channel(), no_channel()])? {
+        (Some(v), _) => return rt(format!("Unable to perform assignment because value of type '{}' is not convertible to '{}'.", rhs.class_name(), v.class_name())),
+        (None, Value::Object(o)) => match index(o, &[no_channel(), no_channel()])? {
             Value::Object(o) => o,
             _ => unreachable!("a part of a model is a model"),
         },

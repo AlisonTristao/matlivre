@@ -1257,7 +1257,7 @@ fn channels_of_ss_can_be_removed() {
 #[test]
 fn models_built_channel_by_channel() {
     holds("H(2,1) = tf(1,[1 2]);\nH(1,2) = tf(3,[1 4],'Variable','p');\nassert(isa(H,'tf') && isequal(H.num,{0 [0 3];[0 1] 0}) && isequal(H.den,{1 [1 4];[1 2] 1}) && strcmp(H.Variable,'p'))\n");
-    holds("H = [];\nH(1,2) = zpk(1,2,3);\nassert(isa(H,'zpk') && isequal(H.K,[0 3]) && isequal(H.P,{zeros(0,1) 2}))\n");
+    holds("H(1,2) = zpk(1,2,3);\nassert(isa(H,'zpk') && isequal(H.K,[0 3]) && isequal(H.P,{zeros(0,1) 2}))\n");
     holds("H(1,1) = tf(1,[1 0.5],0.1);\nH(2,2) = 7;\nassert(H.Ts == 0.1 && isequal(H.num{2,2},7))\nK(1) = ss(-1,1,1,0);\nK(1,1) = tf(2);\nassert(isa(K,'ss') && K.D == 2)\n");
     // Inside a structure and a cell array, and each copy on its own.
     holds("s.G = tf({1 2},[1 1]); c = {s.G};\ns.G(1,2) = 5; c{1}(1,1) = 6;\nassert(isequal(dcgain(s.G),[1 5]) && isequal(dcgain(c{1}),[6 2]))\n");
@@ -1270,6 +1270,7 @@ fn changing_channels_refuses_wrong_input() {
     for (src, part) in [
         ("G(1) = 5", "two subscripts"),
         ("H(2) = 5", "Arrays of models"),
+        ("E = []; E(1,2) = H", "value of type 'tf' is not convertible to 'double'"),
         ("G(1,1,2) = 5", "Arrays of models"),
         ("G(1,1) = 'a'", "numeric matrix can be assigned"),
         ("G(1,1) = {1}", "numeric matrix can be assigned"),
