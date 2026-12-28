@@ -1238,6 +1238,35 @@ fn ss_from_tf_and_zpk_as_recorded() {
     }
 }
 
+/// Compares what a script prints with what MATLAB R2026b printed for it: both files are in
+/// `tests/data/control`. Numbers may differ by rounding errors.
+fn prints_as_recorded(script: &str, recorded: &str) {
+    let words = |line: &str| line.split_inclusive([' ', ',', ';', '[', ']', '(', ')']).map(str::to_string).collect::<Vec<_>>();
+    let number = |word: &str| word.trim_end_matches([' ', ',', ';', '[', ']', '(', ')']).parse::<f64>().ok();
+    let same = |x: &str, y: &str| {
+        let (x, y) = (words(x), words(y));
+        x.len() == y.len()
+            && x.iter().zip(&y).all(|(x, y)| match (number(x), number(y)) {
+                (Some(x), Some(y)) => x == y || (x - y).abs() <= 1e-12 * (1.0 + x.abs().max(y.abs())),
+                _ => x == y,
+            })
+    };
+    let printed = shown(script).concat();
+    let (ours, theirs): (Vec<&str>, Vec<&str>) = (printed.lines().collect(), recorded.lines().collect());
+    let mut block = "";
+    for (ours, theirs) in ours.iter().zip(&theirs) {
+        block = if theirs.starts_with("===") { theirs } else { block };
+        assert!(same(ours, theirs), "{block}\n  MatLivre {ours}\n  MATLAB   {theirs}");
+    }
+    assert_eq!(ours.len(), theirs.len());
+}
+
+#[test]
+fn ss_realizations_as_recorded() {
+    // Not there: zpk(-1,-1,1), where MATLAB gives B = C = 2^-27 instead of an exact zero.
+    prints_as_recorded(include_str!("../data/control/ss_realizations.m"), include_str!("../data/control/ss_realizations.txt"));
+}
+
 #[test]
 fn ss_conversions_keep_the_function() {
     // Real and complex zeros and poles, repeated, at the origin, large and small.

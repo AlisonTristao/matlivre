@@ -17,6 +17,10 @@ pub(crate) type Poly = Vec<C>;
 pub(crate) const ZERO: C = C::new(0.0, 0.0);
 pub(crate) const ONE: C = C::new(1.0, 0.0);
 
+pub(super) fn without_leading_zeros(p: &[C]) -> &[C] {
+    &p[p.iter().position(|v| !is_zero(v)).unwrap_or(p.len())..]
+}
+
 pub(crate) fn is_zero(c: &C) -> bool {
     c.re == 0.0 && c.im == 0.0
 }
@@ -130,7 +134,7 @@ impl Tf {
     /// with a numerator of degree n counts the n + 1 states of its descriptor realization.
     pub fn order(&self) -> usize {
         let states = |k: usize| if is_zero(&self.den[k][0]) { self.den[k].len() } else { self.den[k].len() - 1 };
-        shared_states((self.ny, self.nu), states, |k, l| self.den[k] == self.den[l]).states
+        shared_states((self.ny, self.nu), states, |k, l| without_leading_zeros(&self.den[k]) == without_leading_zeros(&self.den[l])).states
     }
 
     pub fn is_real(&self) -> bool {
@@ -242,7 +246,7 @@ pub(crate) fn shared_states((ny, nu): (usize, usize), states: impl Fn(usize) -> 
                 }
             }
         }
-        (groups.iter().map(|g| states(g[0])).sum::<usize>(), groups)
+        (groups.iter().map(|g| g.iter().map(|&k| states(k)).max().unwrap_or(0)).sum::<usize>(), groups)
     };
     let (columns, rows) = (grouped(nu, ny, &|j, i| i + j * ny), grouped(ny, nu, &|i, j| i + j * ny));
     let by_rows = rows.0 < columns.0;

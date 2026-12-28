@@ -11,7 +11,7 @@ use super::class::{matrix_of, ss_value};
 use super::convert::{expand, ss_of};
 use super::descriptor::{explicit, without_e, Explicit};
 use super::errors;
-use super::model::{is_zero, leading, real_factors, shared_states, Model, Poly, Sharing, Ss, Tf, Variable, Zpk, ONE, ZERO};
+use super::model::{is_zero, real_factors, shared_states, without_leading_zeros, Model, Poly, Sharing, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use crate::builtins_matfun::{eig_pencil, eig_values};
 use crate::cplx::C;
 use crate::error::{rt, rt_id, LangError};
@@ -121,6 +121,10 @@ pub(crate) fn value_at(m: &Ss, x: C) -> R<Matrix> {
 
 /// The value at s = 0 or z = 1, without the zeros and poles of a channel that cancel there.
 pub(crate) fn dc_gain(m: &Ss) -> R<Matrix> {
+    if m.order() == 0 && m.d.data.iter().any(|v| v.is_nan()) {
+        // The inverse of a singular model.
+        return Ok(built(m.d.rows(), m.d.cols(), |_, _| C::new(f64::INFINITY, 0.0)));
+    }
     let x = if m.ts == 0.0 { ZERO } else { ONE };
     match resolvent(m, x)? {
         Some(v) => Ok(v),
@@ -136,8 +140,9 @@ fn resolvent(m: &Ss, x: C) -> R<Option<Matrix>> {
     }
     if !x.abs().is_finite() {
         let Explicit { model, derivatives } = explicit(m)?;
-        let grows = |i: usize, j: usize| derivatives.iter().any(|d| !is_zero(&at(d, i, j)));
-        return Ok(Some(built(m.d.rows(), m.d.cols(), |i, j| if grows(i, j) { C::new(f64::INFINITY, 0.0) } else { at(&model.d, i, j) })));
+        // As in MATLAB, every channel is infinite when one of them is.
+        let d = if derivatives.is_empty() { model.d.clone() } else { built(m.d.rows(), m.d.cols(), |_, _| C::new(f64::INFINITY, 0.0)) };
+        return Ok(Some(d));
     }
     let states = solve_any(&shifted(m, x), &m.b)?;
     if !take_warnings().is_empty() || !is_finite(&states) {
@@ -568,21 +573,27 @@ pub(super) fn reflect_rows<T: Num>(m: &mut [T], ld: usize, rows: usize, v: &[T],
 
 // ---- from transfer functions and factors ---------------------------------------------------
 
-/// States that one input drives and several outputs see, by columns: x' = A x + b u, y = C x.
+/// States that one input drives and several outputs see, by columns: E x' = A x + b u, y = C x.
 struct Block {
     a: Vec<C>,
     b: Vec<C>,
     /// One row for each output.
     c: Vec<Vec<C>>,
-    /// Whether the equation of the first state is algebraic, 0 = A x + b u.
-    improper: bool,
+    /// The E of outputs that have derivatives of the input. They have no gain of their own.
+    e: Option<Vec<C>>,
 }
 
 pub(crate) fn from_tf(m: &Tf) -> R<Ss> {
     let improper = |k: usize| is_zero(&m.den[k][0]);
     let d: Vec<C> = m.num.iter().zip(&m.den).map(|(n, d)| if is_zero(&d[0]) { ZERO } else { n[0].div(d[0]) }).collect();
     let order = |k: usize| if m.num[k].iter().all(is_zero) { 0 } else { m.den[k].len() - usize::from(!improper(k)) };
-    realized((m.ny, m.nu), m.ts, &d, order, |k, l| m.den[k] == m.den[l], |ks| companion(&m.den[ks[0]], ks.iter().map(|&k| &m.num[k])))
+    // Improper channels have zeros before the coefficients of the denominator.
+    let same = |k: usize, l: usize| without_leading_zeros(&m.den[k]) == without_leading_zeros(&m.den[l]);
+    realized((m.ny, m.nu), m.ts, &d, order, same, |ks| {
+        let nums: Vec<&[C]> = ks.iter().map(|&k| &m.num[k][..]).collect();
+        let den = without_leading_zeros(&m.den[ks[0]]);
+        if ks.iter().any(|&k| improper(k)) { derivatives(den, &nums) } else { companion(den, &nums) }
+    })
 }
 
 pub(crate) fn from_zpk(m: &Zpk) -> R<Ss> {
@@ -596,13 +607,21 @@ pub(crate) fn from_zpk(m: &Zpk) -> R<Ss> {
     // Channels share their states when these are as many too.
     let same = |k: usize, l: usize| m.p[k] == m.p[l] && order(k) == order(l);
     realized((m.ny, m.nu), m.ts, &d, order, same, |ks| match ks {
-        [k] if !improper(*k) => chain(&m.z[*k], &m.p[*k], m.k[*k]),
-        // Outputs with the same poles share the states, which takes the coefficients. So does a
-        // derivative.
+        [k] => chain(&m.z[*k], &m.p[*k], m.k[*k]),
+        // Outputs with the same poles share the states, which takes the coefficients.
         ks => {
-            let len = m.z[ks[0]].len().max(m.p[ks[0]].len()) + 1;
+            let p = &m.p[ks[0]];
+            let len = m.z[ks[0]].len().max(p.len()) + 1;
             let nums: Vec<Poly> = ks.iter().map(|&k| expand(&m.z[k], m.k[k], len)).collect();
-            companion(&expand(&m.p[ks[0]], ONE, len), nums.iter())
+            let den = expand(p, ONE, p.len() + 1);
+            let nums: Vec<&[C]> = nums.iter().map(|n| &n[..]).collect();
+            if improper(ks[0]) {
+                derivatives(&den, &nums)
+            } else if p.iter().all(|p| p.im == 0.0) {
+                shared_chain(p, &nums)
+            } else {
+                companion(&den, &nums)
+            }
         }
     })
 }
@@ -618,44 +637,53 @@ fn realized(
     block: impl Fn(&[usize]) -> Block,
 ) -> R<Ss> {
     let Sharing { by_rows, states: n, groups } = shared_states((ny, nu), order, same);
-    let (mut a, mut b, mut c) = (vec![ZERO; n * n], vec![ZERO; n * nu], vec![ZERO; ny * n]);
-    let mut algebraic = Vec::new();
+    let (mut a, mut b, mut c, mut d) = (vec![ZERO; n * n], vec![ZERO; n * nu], vec![ZERO; ny * n], d.to_vec());
+    let mut e: Vec<C> = (0..n * n).map(|k| if k % n == k / n { ONE } else { ZERO }).collect();
+    let mut singular = false;
     let mut at = 0;
     for ks in &groups {
         let own = shared_gain(block(ks));
         let size = own.b.len();
-        if own.improper {
-            algebraic.push(at);
-        }
+        // Along a row, the transpose of the block that would serve a column, from its last state to
+        // the first one, which keeps a triangular A as it is.
+        let place = |k: usize| at + if by_rows { size - 1 - k } else { k };
         for q in 0..size {
             for p in 0..size {
-                // Along a row, the transpose of the block that would serve a column.
                 let (row, col) = if by_rows { (q, p) } else { (p, q) };
-                a[at + row + (at + col) * n] = own.a[p + q * size];
+                let to = place(row) + place(col) * n;
+                a[to] = own.a[p + q * size];
+                if let Some(own) = &own.e {
+                    e[to] = own[p + q * size];
+                }
             }
-            let (i, j) = (ks[0] % ny, ks[0] / ny);
+            let (i, j, s) = (ks[0] % ny, ks[0] / ny, place(q));
             if by_rows {
-                c[i + (at + q) * ny] = own.b[q];
-                ks.iter().zip(&own.c).for_each(|(k, row)| b[at + q + k / ny * n] = row[q]);
+                c[i + s * ny] = own.b[q];
+                ks.iter().zip(&own.c).for_each(|(k, row)| b[s + k / ny * n] = row[q]);
             } else {
-                b[at + q + j * n] = own.b[q];
-                ks.iter().zip(&own.c).for_each(|(k, row)| c[k % ny + (at + q) * ny] = row[q]);
+                b[s + j * n] = own.b[q];
+                ks.iter().zip(&own.c).for_each(|(k, row)| c[k % ny + s * ny] = row[q]);
             }
+        }
+        if own.e.is_some() {
+            singular = true;
+            ks.iter().for_each(|&k| d[k] = ZERO);
         }
         at += size;
     }
-    let e = (!algebraic.is_empty()).then(|| built(n, n, |i, j| if i == j && !algebraic.contains(&i) { ONE } else { ZERO }));
-    Ok(Ss { a: full(n, n, &a), b: full(n, nu, &b), c: full(ny, n, &c), d: full(ny, nu, d), e, ts })
+    Ok(Ss { a: full(n, n, &a), b: full(n, nu, &b), c: full(ny, n, &c), d: full(ny, nu, &d), e: singular.then(|| full(n, n, &e)), ts })
 }
 
-/// Splits the gain of a block between b and C: b takes the smallest power of two that leaves no
-/// entry of C larger than the one of b.
+/// Splits the gain of a block between b and C with a power of two that gives them similar sizes.
 fn shared_gain(mut m: Block) -> Block {
-    let largest = |v: &mut dyn Iterator<Item = &C>| v.fold(0.0, |s: f64, x| s.max(x.abs()));
-    let ratio = largest(&mut m.c.iter().flatten()) / largest(&mut m.b.iter());
+    let sum = |v: &mut dyn Iterator<Item = &C>| v.map(|x| x.abs()).sum::<f64>();
+    let rows = m.c.iter().map(|row| sum(&mut row.iter()));
+    let cols = (0..m.b.len()).map(|q| m.c.iter().map(|row| row[q].abs()).sum());
+    let ratio = rows.chain(cols).fold(0.0, f64::max) / sum(&mut m.b.iter());
     if ratio > 0.0 && ratio.is_finite() {
-        // A rounding error in the ratio does not count as larger.
-        let g = 2f64.powi((ratio.log2() * 0.5 - 1e-12).ceil() as i32);
+        // Halves go away from zero, also with a rounding error in the ratio.
+        let half = ratio.log2() * 0.5;
+        let g = 2f64.powi((half + 1e-12f64.copysign(half)).round() as i32);
         m.b.iter_mut().for_each(|v| *v = v.times(g));
         m.c.iter_mut().flatten().for_each(|v| *v = v.times(1.0 / g));
     }
@@ -663,16 +691,7 @@ fn shared_gain(mut m: Block) -> Block {
 }
 
 /// The controllable companion form of numerators over one denominator, with scaled states.
-///
-/// With numerators of a higher degree n, which start further left than the denominator, the states
-/// are the derivatives of w from the n-th to w itself, where den(s) w = u. That is the equation
-/// without a derivative.
-fn companion<'a>(den: &[C], nums: impl Iterator<Item = &'a Poly>) -> Block {
-    if is_zero(&den[0]) {
-        let den = [&[leading(den)], den].concat();
-        let nums: Vec<Poly> = nums.map(|num| [&[ZERO], &num[..]].concat()).collect();
-        return Block { improper: true, ..companion(&den, nums.iter()) };
-    }
+fn companion(den: &[C], nums: &[&[C]]) -> Block {
     let n = den.len() - 1;
     let lead = den[0];
     let den: Vec<C> = den.iter().map(|v| v.div(lead)).collect();
@@ -684,31 +703,107 @@ fn companion<'a>(den: &[C], nums: impl Iterator<Item = &'a Poly>) -> Block {
         }
     }
     let scale = balance(&mut a, n);
-    let c = nums.map(|num| (0..n).map(|k| num[k + 1].sub(den[k + 1].mul(num[0])).div(lead).times(scale[k])).collect()).collect();
+    let c = nums.iter().map(|num| (0..n).map(|k| num[k + 1].sub(den[k + 1].mul(num[0])).div(lead).times(scale[k] / scale[0])).collect()).collect();
     let mut b = vec![ZERO; n];
-    b[0] = C::new(1.0 / scale[0], 0.0);
-    Block { a, b, c, improper: false }
+    b[0] = ONE;
+    Block { a, b, c, e: None }
+}
+
+/// The same for numerators of which some have a higher degree n than the denominator. The states
+/// are the derivatives of w from the n-th to w itself, where den(s) w = u: each one is the
+/// derivative of the next one, and the last equation is den(s) w = u.
+fn derivatives(den: &[C], nums: &[&[C]]) -> Block {
+    let (lead, m) = (den[0], den.len() - 1);
+    let n = nums.iter().map(|num| num.len()).max().unwrap_or(1);
+    let (mut a, mut e, mut b) = (vec![ZERO; n * n], vec![ZERO; n * n], vec![ZERO; n]);
+    for k in 0..n - 1 {
+        a[k * (n + 1)] = ONE;
+        e[k + (k + 1) * n] = ONE;
+    }
+    if m == 0 {
+        // 0 = w - u.
+        a[n * n - 1] = ONE;
+        b[n - 1] = ZERO.sub(ONE);
+    } else {
+        e[n - 1 + (n - m) * n] = ONE;
+        (1..=m).for_each(|k| a[n - 1 + (n - 1 - m + k) * n] = ZERO.sub(den[k].div(lead)));
+        b[n - 1] = ONE;
+    }
+    let c = nums.iter().map(|num| [vec![ZERO; n - num.len()], num.iter().map(|v| v.div(lead)).collect()].concat()).collect();
+    Block { a, b, c, e: Some(e) }
+}
+
+/// Numerators over the same real poles: a chain with one state for each pole, whose outputs are 1
+/// over the last factors of the denominator.
+fn shared_chain(p: &[C], nums: &[&[C]]) -> Block {
+    let p = by_size(p);
+    let n = p.len();
+    // The numerators as sums of the products of the first factors, by repeated division.
+    let mut c: Vec<Vec<C>> = nums.iter().map(|num| {
+        let mut left = num.to_vec();
+        p.iter().map(|p| {
+            for k in 1..left.len() {
+                left[k] = left[k].add(left[k - 1].mul(*p));
+            }
+            left.pop().unwrap_or(ZERO)
+        }).collect()
+    }).collect();
+    // States for which the entries of C are near one.
+    let mut scale = vec![1.0; n];
+    for k in (0..n - 1).rev() {
+        let size: f64 = c.iter().map(|row| row[k].abs()).sum();
+        scale[k] = if size > 0.0 { 2f64.powi(size.log2().round() as i32) } else { scale[k + 1] };
+    }
+    c.iter_mut().for_each(|row| row.iter_mut().zip(&scale).for_each(|(v, s)| *v = v.times(1.0 / s)));
+    let mut a = vec![ZERO; n * n];
+    for k in 0..n {
+        a[k * (n + 1)] = p[k];
+        if k + 1 < n {
+            a[k + (k + 1) * n] = C::new(scale[k] / scale[k + 1], 0.0);
+        }
+    }
+    let mut b = vec![ZERO; n];
+    b[n - 1] = ONE;
+    Block { a, b, c, e: None }
+}
+
+/// The roots from the smallest to the largest one.
+fn by_size(roots: &[C]) -> Vec<C> {
+    let mut v = roots.to_vec();
+    v.sort_by(|x, y| x.abs().total_cmp(&y.abs()));
+    v
 }
 
 /// The poles and the zeros of a section of a chain.
 type Section = (Vec<C>, Vec<C>);
 
-/// Sections of one or two poles in series, each with the zeros that are nearest to its poles. A
-/// real model has real sections. The first section is the one at the output, so A is triangular
-/// but for the blocks of the complex pairs.
+/// Sections of one or two poles in series, from the smallest poles at the output to the largest
+/// ones, each with the smallest zeros that are left. A real model has real sections. A is
+/// triangular but for the blocks of the complex pairs. More zeros than poles give derivatives,
+/// which are the sections at the input.
 fn chain(z: &[C], p: &[C], gain: C) -> Block {
-    let sections = match (real_factors(z), real_factors(p)) {
+    let (z, p) = (by_size(z), by_size(p));
+    let sections = match (real_factors(&z), real_factors(&p)) {
         (Some(z), Some(p)) => real_sections(z.real, z.pairs, p.real, p.pairs),
-        _ => {
-            let mut z = z.to_vec();
-            p.iter().map(|p| (vec![*p], nearest(&mut z, *p).into_iter().collect())).collect()
-        }
+        _ => (0..z.len().max(p.len())).map(|k| (p.get(k).copied().into_iter().collect(), z.get(k).copied().into_iter().collect())).collect(),
     };
-    let n = p.len();
-    let (mut a, mut b, mut c) = (vec![ZERO; n * n], vec![ZERO; n], vec![ZERO; n]);
+    let improper = z.len() > p.len();
+    let n = z.len().max(p.len()) + usize::from(improper);
+    let (mut a, mut b, mut c, mut e) = (vec![ZERO; n * n], vec![ZERO; n], vec![ZERO; n], vec![ZERO; n * n]);
     // How the output of the next section drives the states so far (`b`) and the output (`through`).
     let (mut through, mut first) = (gain, 0);
     for (p, z) in &sections {
+        if z.len() > p.len() {
+            // The output of the section is its first state, and its input the state after it.
+            for i in 0..first {
+                let at = i + first * n;
+                a[at] = a[at].add(std::mem::replace(&mut b[i], ZERO));
+            }
+            c[first] = std::mem::replace(&mut through, ZERO);
+            derivative_section(p, z, |i, j, v| a[first + i + (first + j) * n] = v, |i, j, v| e[first + i + (first + j) * n] = v);
+            first += z.len();
+            continue;
+        }
         let end = first + p.len();
         let direct = if z.len() == p.len() { ONE } else { ZERO };
         let own = section(p, z, |i, j, v| a[first + i + (first + j) * n] = v);
@@ -719,13 +814,19 @@ fn chain(z: &[C], p: &[C], gain: C) -> Block {
             let v = v.times(1.0 / input);
             (0..first).for_each(|i| a[i + k * n] = b[i].mul(v));
             c[k] = through.mul(v);
+            e[k * (n + 1)] = ONE;
         }
         b[..first].iter_mut().for_each(|v| *v = v.mul(direct));
         b[end - 1] = C::new(input, 0.0);
         through = through.mul(direct);
         first = end;
     }
-    Block { a, b, c: vec![c], improper: false }
+    if improper {
+        // The last state is the input: 0 = x - u.
+        a[n * n - 1] = ONE;
+        b[n - 1] = ZERO.sub(ONE);
+    }
+    Block { a, b, c: vec![c], e: improper.then_some(e) }
 }
 
 /// The row c of a section with these poles and zeros, whose input only drives the last state. The
@@ -743,36 +844,59 @@ fn section(p: &[C], z: &[C], mut set: impl FnMut(usize, usize, C)) -> Vec<C> {
         z => p.sub(z[0]).add(q.sub(z[1])),
     };
     if p.im == 0.0 {
-        (set(0, 0, *q), set(0, 1, ONE), set(1, 1, *p));
-        return vec![numerator(*q), slope];
+        (set(0, 0, *p), set(0, 1, ONE), set(1, 1, *q));
+        return vec![numerator(*p), slope];
     }
-    let (re, im) = (C::new(p.re, 0.0), p.im);
-    (set(0, 0, re), set(0, 1, C::new(im, 0.0)), set(1, 0, C::new(-im, 0.0)), set(1, 1, re));
+    // [re up; low re], where up*low = -im^2.
+    let (re, im) = (C::new(p.re, 0.0), p.im.abs());
+    let up = im.max(1.0);
+    (set(0, 0, re), set(0, 1, C::new(up, 0.0)), set(1, 0, C::new(-im * (im / up), 0.0)), set(1, 1, re));
     let rest = if z.len() == 2 { numerator(re).sub(C::new(im * im, 0.0)) } else { numerator(re) };
-    vec![rest.times(1.0 / im), slope]
+    vec![rest.times(1.0 / up), slope]
 }
 
-fn real_sections(z: Vec<f64>, mut z_pairs: Vec<C>, p: Vec<f64>, p_pairs: Vec<C>) -> Vec<Section> {
-    let real = |v: Vec<f64>| v.into_iter().map(|v| C::new(v, 0.0)).collect::<Vec<_>>();
-    let (mut z, mut p) = (real(z), real(p));
+/// The equations of a section with a zero more than poles, or with two and no poles. Its output is
+/// its first state, and its input the state after its own ones.
+fn derivative_section(p: &[C], z: &[C], mut a: impl FnMut(usize, usize, C), mut e: impl FnMut(usize, usize, C)) {
+    if let [z] = z {
+        // The derivative of the input x is y + z x.
+        (a(0, 0, ONE), a(0, 1, *z), e(0, 1, ONE));
+        return;
+    }
+    // With v the derivative of x: v' - (z1 + z2) v + z1 z2 x is y, or y' - p y with a pole p.
+    let (sum, product) = (z[0].add(z[1]), z[0].mul(z[1]));
+    a(0, 0, p.first().map_or(ONE, |p| ZERO.sub(*p)));
+    if !p.is_empty() {
+        e(0, 0, ZERO.sub(ONE));
+    }
+    (a(0, 1, sum), a(0, 2, ZERO.sub(product)), e(0, 1, ONE));
+    (a(1, 1, ONE), e(1, 2, ONE));
+}
+
+/// The sections of a real model. Complex zeros go to a complex pair of poles, else to two real
+/// ones, and what is left has more zeros than poles.
+fn real_sections(z: Vec<f64>, z_pairs: Vec<C>, p: Vec<f64>, p_pairs: Vec<C>) -> Vec<Section> {
     let both = |r: C| vec![r, r.conj()];
-    let mut sections: Vec<Section> = p_pairs.iter().map(|r| (both(*r), nearest(&mut z_pairs, *r).map_or(Vec::new(), both))).collect();
-    // The complex zeros that are left take two real poles.
-    for r in z_pairs {
-        let poles = (0..2).filter_map(|_| nearest(&mut p, r)).collect();
-        sections.push((poles, both(r)));
+    let mut p: std::collections::VecDeque<C> = p.into_iter().map(|v| C::new(v, 0.0)).collect();
+    let mut sections: Vec<Section> = p_pairs.into_iter().map(|r| (both(r), Vec::new())).collect();
+    let pairs = sections.len();
+    let mut derivatives: Vec<Section> = Vec::new();
+    for (k, r) in z_pairs.into_iter().enumerate() {
+        if k < pairs {
+            sections[k].1 = both(r);
+            continue;
+        }
+        let poles: Vec<C> = (0..2).filter_map(|_| p.pop_front()).collect();
+        if poles.len() == 2 { sections.push((poles, both(r))) } else { derivatives.push((poles, both(r))) }
     }
-    sections.extend(p.into_iter().map(|p| (vec![p], nearest(&mut z, p).into_iter().collect())));
-    // The real zeros that are left go to the complex poles without zeros.
-    for (p, own) in sections.iter_mut().filter(|(p, own)| p.len() == 2 && own.is_empty()) {
-        own.extend((0..2).filter_map(|_| nearest(&mut z, p[0])));
+    sections.extend(p.into_iter().map(|p| (vec![p], Vec::new())));
+    sections.sort_by(|x, y| x.0[0].abs().total_cmp(&y.0[0].abs()));
+    // One real zero for each section, and then a second one for the complex poles.
+    let mut z = z.into_iter().map(|v| C::new(v, 0.0));
+    for more in 0..2 {
+        sections.iter_mut().filter(|(p, own)| own.len() == more && p.len() > more).for_each(|(_, own)| own.extend(z.next()));
     }
+    derivatives.extend(z.map(|z| (Vec::new(), vec![z])));
+    sections.extend(derivatives);
     sections
-}
-
-/// Takes the root that is nearest to `to` out of a list.
-fn nearest(roots: &mut Vec<C>, to: C) -> Option<C> {
-    let distance = |r: &C| r.sub(to).abs();
-    let at = (0..roots.len()).min_by(|&i, &j| distance(&roots[i]).total_cmp(&distance(&roots[j])))?;
-    Some(roots.remove(at))
 }
