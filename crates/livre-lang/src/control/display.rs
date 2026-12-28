@@ -7,10 +7,13 @@ use super::model::{is_zero, leading, period, real_factors, Model, Ss, Variable, 
 use crate::class::Object;
 use crate::cplx::C;
 use crate::display::fmt_g;
-use crate::value::Matrix;
+use crate::value::{Matrix, Value};
 
 /// The columns of the Command Window that the matrices of an `ss` may take.
 const LINE_WIDTH: usize = 80;
+
+/// The characters of a name that the matrices of an `ss` show.
+const NAME_WIDTH: usize = 12;
 
 /// The columns from the left margin to the end of a polynomial that is broken over several lines.
 const BROKEN_WIDTH: usize = 74;
@@ -85,6 +88,13 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
             out.push(" ".into());
         }
     }
+    for which in ["Input", "Output"] {
+        group_table(which, &metadata::value(o, &format!("{which}Group")), &mut out);
+    }
+    let own_name = metadata::value(o, "Name").text().unwrap_or_default();
+    if !own_name.is_empty() {
+        out.push(format!("Name: {own_name}"));
+    }
     if ts < 0.0 {
         out.push("Sample time: unspecified".into());
     } else if ts > 0.0 {
@@ -103,12 +113,32 @@ pub(crate) fn body(o: &Object, m: &Model) -> String {
     out.join("\n")
 }
 
+/// The groups of the inputs or of the outputs, with the channels of each one.
+fn group_table(which: &str, groups: &Value, out: &mut Vec<String>) {
+    let Value::Struct(groups) = groups else { return };
+    if groups.fields.is_empty() {
+        return;
+    }
+    let channels = groups.elems[0].iter().map(|v| match v {
+        Value::Num(m) => m.data.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(","),
+        _ => String::new(),
+    });
+    let rows: Vec<(String, String)> = [("Name".to_string(), "Channels".to_string())].into_iter().chain(groups.fields.iter().cloned().zip(channels)).collect();
+    let widest = |of: fn(&(String, String)) -> &String| rows.iter().map(|r| of(r).chars().count()).max().unwrap_or(0);
+    let (first, second) = (widest(|r| &r.0), widest(|r| &r.1));
+    out.push(format!("{:1$}", format!("{which} groups:"), first + second + 6));
+    out.extend(rows.iter().map(|(name, at)| format!("   {name:^first$}   {at:^second$}")));
+}
+
 /// The matrices, with a name for each state, input and output; only D when there are no states.
 fn matrices(m: &Ss, o: &Object, out: &mut Vec<String>) {
-    // Those without a name have a letter and their number.
+    // Without names they have a letter and their number.
     let named = |property: &str, letter: char, count: usize| {
         let names = metadata::names(o, property);
-        (0..count).map(|i| names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("{letter}{}", i + 1))).collect::<Vec<_>>()
+        if names.iter().all(|n| n.is_empty()) {
+            return (1..=count).map(|i| format!("{letter}{i}")).collect::<Vec<_>>();
+        }
+        names.iter().map(|n| if n.is_empty() { "?".into() } else { n.chars().take(NAME_WIDTH).collect() }).collect()
     };
     let (states, inputs, outputs) = (named("StateName", 'x', m.order()), named("InputName", 'u', m.d.cols()), named("OutputName", 'y', m.d.rows()));
     let all = [("A", &m.a, &states, &states), ("B", &m.b, &states, &inputs), ("C", &m.c, &outputs, &states), ("D", &m.d, &outputs, &inputs)];

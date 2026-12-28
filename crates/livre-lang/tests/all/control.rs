@@ -370,10 +370,10 @@ fn display_of_channel_names() {
     ];
     assert_eq!(body("tf({[1 1];1},{[1 2 2];[1 0]},'InputName','Current','OutputName',{'Torque' 'Angular Velocity'})"), expected);
     assert_eq!(body("zpk([],-1,1,'InputName','r','OutputName','y')")[..2], ["  From input \"r\" to output \"y\":", "    1"]);
-    // Names take the place of u1, u2... in an ss.
+    // Names take the place of u1, u2... in an ss, and those that are missing are shown as ?.
     assert_eq!(
         body("ss(-1,[1 2],3,0,'InputName',{'force',''},'OutputName','x')")[4..],
-        ["  B =", "       force     u2", "   x1      1      2", "", "  C =", "      x1", "   x   3", "", "  D =", "      force     u2", "   x      0      0", "", "Continuous-time state-space model."]
+        ["  B =", "       force      ?", "   x1      1      2", "", "  C =", "      x1", "   x   3", "", "  D =", "      force      ?", "   x      0      0", "", "Continuous-time state-space model."]
     );
 }
 
@@ -2042,4 +2042,25 @@ fn order_of_the_roots_after_operations() {
     }
     // The roots next to a gain of 0 are not states.
     holds("Z = zpk([1 2],3,0);\nassert(isstatic(Z) && order(Z) == 0 && isequal(Z.P,{3}))\n");
+}
+
+#[test]
+fn display_of_long_names_and_groups() {
+    let text = body("ss(-1,1,[1;0],0,'OutputName',{'a long name of an output',''},'Name','plant')");
+    assert_eq!(text[8..12], ["  C =", "                 x1", "   a long name    1", "   ?              0"]);
+    assert_eq!(text[text.len() - 3..], ["", "Name: plant", "Continuous-time state-space model."]);
+    let shown_groups = |src: &str| shown(&format!("M = tf({{1 1;1 1}},[1 1]);\n{src}\nM")).last().unwrap().lines().map(String::from).skip_while(|l| !l.contains("groups")).collect::<Vec<_>>();
+    assert_eq!(
+        shown_groups("M.InputGroup.first = 1; M.InputGroup.second = [1 2]; M.OutputGroup.g = 1;"),
+        [
+            "Input groups:       ",
+            "    Name    Channels",
+            "   first       1    ",
+            "   second     1,2   ",
+            "Output groups:    ",
+            "   Name   Channels",
+            "    g        1    ",
+            "Continuous-time transfer function."
+        ]
+    );
 }
