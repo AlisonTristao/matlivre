@@ -100,7 +100,7 @@ fn named_matrix(m: &Matrix, row: char, col: char, out: &mut Vec<String>) {
     let (rows, cols) = (m.rows(), m.cols());
     let cells: Vec<String> = (0..rows * cols).map(|k| match C::new(m.data[k], m.im_at(k)) {
         c if c.im == 0.0 => fmt_g(c.re, 4),
-        c => format!("({})", complex_text(c, |v| fmt_g(v, 4))),
+        c => complex_text(c, |v| fmt_g(v, 4)),
     }).collect();
     let labels = |letter: char, n: usize| (1..=n).map(|i| format!("{letter}{i}")).collect::<Vec<_>>();
     let (names, heads) = (labels(row, rows), labels(col, cols));

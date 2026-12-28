@@ -950,8 +950,9 @@ fn ss_display_of_wide_and_empty_models() {
     assert!(c.starts_with(&expected), "{c}");
     assert!(out[0].contains("\n   x9    1\n   x10   1\n"), "{out:?}");
     assert_eq!(shown("G = ss()"), ["G =\n \n  Empty state-space model."]);
+    // As in the case `ss_display`, recorded in MATLAB R2026b.
     let out = shown("G = ss(1+2i,1,1,0)");
-    assert!(out[0].contains("   x1  (1+2i)\n"), "{out:?}");
+    assert!(out[0].contains("         x1\n   x1  1+2i\n"), "{out:?}");
 }
 
 #[test]
