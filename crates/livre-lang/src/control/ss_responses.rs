@@ -5,12 +5,14 @@
 //! inputs, and one reduction of A to Hessenberg form for all the frequencies.
 
 use super::class::entries;
+use super::descriptor::explicit;
 use super::model::{Ss, ONE, ZERO};
 use super::statespace::{balance, reflect, reflect_rows, reflector, value_at, Num};
 use super::timeresp::{apply, dot, is_smooth, transition, Input};
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
+use std::borrow::Cow;
 
 type R<T> = Result<T, LangError>;
 
@@ -73,15 +75,28 @@ impl Recursion {
     }
 }
 
-/// Only real matrices with finite entries can be simulated.
-fn check(m: &Ss) -> R<()> {
+/// The model to simulate. Only one that is proper, with real and finite matrices, can be.
+fn simulated(m: &Ss) -> R<Cow<'_, Ss>> {
     if !m.is_real() {
         return rt("The time response of a model with complex coefficients is not supported yet.");
     }
     if !m.is_finite() {
         return rt("The matrices of the model must not contain NaN or Inf.");
     }
-    Ok(())
+    let x = explicit(m)?;
+    if !x.derivatives.is_empty() {
+        return rt_id("Control:analysis:NotSupportedSimulationImproperSys", "Cannot simulate the time response of improper (non-causal) models.");
+    }
+    Ok(x.model)
+}
+
+/// The initial state of the model that `simulated` gives, whose states are fewer when E is singular.
+fn started<'a>(x0: &'a [f64], n: usize) -> R<Cow<'a, [f64]>> {
+    match x0.len() == n {
+        true => Ok(Cow::Borrowed(x0)),
+        false if x0.iter().all(|x| *x == 0.0) => Ok(Cow::Owned(vec![0.0; n])),
+        false => rt("An initial state needs a model whose E matrix is invertible."),
+    }
 }
 
 /// The rows of [C D 0], with C in scaled states and `m` columns after it.
@@ -186,23 +201,24 @@ impl<'a> Continuous<'a> {
 
 /// The response to a step or an impulse at each input, or from an initial state.
 pub(crate) fn response(it: &mut Interpreter, input: Input, m: &Ss, s: &Samples) -> R<Motion> {
-    check(m)?;
+    let m = simulated(m)?;
     let (n, nu) = (m.order(), m.d.cols());
+    let x0 = if let Input::Initial(x0) = input { started(x0, n)? } else { Cow::Borrowed(&[][..]) };
     let mut out = Motion { y: Vec::new(), x: Vec::new() };
     let zero = vec![0.0; n];
     let one = |j: usize, value: f64| move |_: usize, u: &mut [f64]| u[j] = value;
     if m.ts != 0.0 {
-        let r = discrete(m);
+        let r = discrete(&m);
         let skipped = (s.first / s.dt).round() as usize;
         match input {
             Input::Step => (0..nu).for_each(|j| r.run(&zero, one(j, 1.0), skipped, s, &mut out)),
             // A pulse of unit area.
             Input::Impulse => (0..nu).for_each(|j| r.run(&zero, |k, u| u[j] = if k == 0 { 1.0 / s.dt } else { 0.0 }, skipped, s, &mut out)),
-            Input::Initial(x0) => r.run(x0, |_, _| {}, skipped, s, &mut out),
+            Input::Initial(_) => r.run(&x0, |_, _| {}, skipped, s, &mut out),
         }
         return Ok(out);
     }
-    let c = Continuous::new(m);
+    let c = Continuous::new(&m);
     let hold = if input == Input::Step { Hold::Constant } else { Hold::Free };
     let r = c.sampled(it, s.dt, hold)?;
     let start = if s.first > 0.0 { Some(c.sampled(it, s.first, hold)?) } else { None };
@@ -219,7 +235,7 @@ pub(crate) fn response(it: &mut Interpreter, input: Input, m: &Ss, s: &Samples) 
         Input::Step => (0..nu).for_each(|j| r.run(&begin(&zero, Some(j)), one(j, 1.0), 0, s, &mut out)),
         // The impulse that a direct term adds at t = 0 is left out.
         Input::Impulse => (0..nu).for_each(|j| r.run(&begin(&m.b.data[j * n..(j + 1) * n], None), |_, _| {}, 0, s, &mut out)),
-        Input::Initial(x0) => r.run(&begin(x0, None), |_, _| {}, 0, s, &mut out),
+        Input::Initial(_) => r.run(&begin(&x0, None), |_, _| {}, 0, s, &mut out),
     }
     Ok(out)
 }
@@ -227,15 +243,16 @@ pub(crate) fn response(it: &mut Interpreter, input: Input, m: &Ss, s: &Samples) 
 /// The response from the state `x0` to samples of the inputs, joined by straight lines or held
 /// until the next one; without a choice, by lines when the input has no jumps.
 pub(crate) fn forced(it: &mut Interpreter, m: &Ss, inputs: &[&[f64]], x0: &[f64], lines: Option<bool>, s: &Samples) -> R<Motion> {
-    check(m)?;
+    let m = simulated(m)?;
+    let x0 = started(x0, m.order())?;
     let mut out = Motion { y: Vec::new(), x: Vec::new() };
     if m.ts != 0.0 {
-        discrete(m).run(x0, |k, u| u.iter_mut().zip(inputs).for_each(|(u, v)| *u = v[k]), 0, s, &mut out);
+        discrete(&m).run(&x0, |k, u| u.iter_mut().zip(inputs).for_each(|(u, v)| *u = v[k]), 0, s, &mut out);
         return Ok(out);
     }
     let lines: Vec<bool> = inputs.iter().map(|u| lines.unwrap_or_else(|| is_smooth(u))).collect();
     let hold = if lines.contains(&true) { Hold::Lines } else { Hold::Constant };
-    let r = Continuous::new(m).sampled(it, s.dt, hold)?;
+    let r = Continuous::new(&m).sampled(it, s.dt, hold)?;
     let nu = inputs.len();
     let write = |k: usize, u: &mut [f64]| {
         for (j, v) in inputs.iter().enumerate() {
@@ -245,7 +262,7 @@ pub(crate) fn forced(it: &mut Interpreter, m: &Ss, inputs: &[&[f64]], x0: &[f64]
             }
         }
     };
-    r.run(x0, write, 0, s, &mut out);
+    r.run(&x0, write, 0, s, &mut out);
     Ok(out)
 }
 
@@ -256,11 +273,15 @@ pub(crate) fn forced(it: &mut Interpreter, m: &Ss, inputs: &[&[f64]], x0: &[f64]
 /// multivariable frequency response computations", IEEE Transactions on Automatic Control 26, 1981).
 pub(crate) struct Sampler<'a> {
     model: &'a Ss,
+    /// The number of states, without those that an algebraic equation gives.
+    n: usize,
     h: Vec<C>,
     b: Vec<C>,
     /// By rows, unlike the others.
     c: Vec<C>,
     d: Vec<C>,
+    /// What x, x^2 and so on add to D in an improper model.
+    powers: Vec<Vec<C>>,
     /// The size of A.
     size: f64,
 }
@@ -270,10 +291,13 @@ impl<'a> Sampler<'a> {
         if !m.is_finite() {
             return rt("The matrices of the model must not contain NaN or Inf.");
         }
-        Ok(if m.is_real() { Self::reduced::<f64>(m) } else { Self::reduced::<C>(m) })
+        let x = explicit(m)?;
+        let mut s = if m.is_real() { Self::reduced::<f64>(m, &x.model) } else { Self::reduced::<C>(m, &x.model) };
+        s.powers = x.derivatives.iter().map(entries).collect();
+        Ok(s)
     }
 
-    fn reduced<T: Num>(m: &'a Ss) -> Sampler<'a> {
+    fn reduced<T: Num>(model: &'a Ss, m: &Ss) -> Sampler<'a> {
         let (n, ny) = (m.order(), m.d.rows());
         let (mut a, mut b, mut c) = (T::entries(&m.a), T::entries(&m.b), T::entries(&m.c));
         if n > 0 {
@@ -296,20 +320,32 @@ impl<'a> Sampler<'a> {
         let complex = |v: Vec<T>| v.into_iter().map(Num::complex).collect::<Vec<C>>();
         let size = a.iter().fold(0.0, |s: f64, v| s.max(v.abs()));
         let rows = (0..ny).flat_map(|i| (0..n).map(move |j| i + j * ny)).map(|k| c[k].complex()).collect();
-        Sampler { model: m, h: complex(a), b: complex(b), c: rows, d: entries(&m.d), size }
+        Sampler { model, n, h: complex(a), b: complex(b), c: rows, d: entries(&m.d), powers: Vec::new(), size }
     }
 
     /// The value of every channel (`i + j * ny`) at `x`, which may be infinite.
     pub fn at(&self, x: C) -> R<Vec<C>> {
-        let n = self.model.order();
-        if n == 0 || !x.abs().is_finite() {
+        let n = self.n;
+        if !x.abs().is_finite() && !self.powers.is_empty() {
+            return Ok(entries(&value_at(self.model, x)?));
+        }
+        if !x.abs().is_finite() || (n == 0 && self.powers.is_empty()) {
             return Ok(self.d.clone());
+        }
+        let mut direct = self.d.clone();
+        let mut power = x;
+        for more in &self.powers {
+            direct.iter_mut().zip(more).for_each(|(d, v)| *d = d.add(v.mul(power)));
+            power = power.mul(x);
+        }
+        if n == 0 {
+            return Ok(direct);
         }
         match self.states(x) {
             Some(states) => {
                 let value = |row: &[C], x: &[C]| row.iter().zip(x).fold(ZERO, |s, (c, x)| s.add(c.mul(*x)));
                 let values = states.chunks_exact(n).flat_map(|x| self.c.chunks_exact(n).map(move |row| value(row, x)));
-                Ok(values.zip(&self.d).map(|(v, d)| v.add(*d)).collect())
+                Ok(values.zip(direct).map(|(v, d)| v.add(d)).collect())
             }
             // On a pole, or so near that only the factors can tell.
             None => Ok(entries(&value_at(self.model, x)?)),
@@ -318,7 +354,7 @@ impl<'a> Sampler<'a> {
 
     /// (x I - H)^-1 B by elimination with row exchanges, or `None` when a pivot is only rounding.
     fn states(&self, x: C) -> Option<Vec<C>> {
-        let n = self.model.order();
+        let n = self.n;
         let size = |v: C| v.re.abs() + v.im.abs();
         let least = n as f64 * f64::EPSILON * self.size.max(size(x));
         // For each step, whether the rows k and k+1 change places, and the multiple of the first

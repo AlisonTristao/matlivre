@@ -8,6 +8,7 @@
 use super::class::{entries, is_model, is_ss, is_zpk, model_from, model_value, props, ss_value, to_value, zpk_value};
 use super::construct::gain;
 use super::convert::{ss_of, tf_of, zpk_of};
+use super::descriptor::joined_e;
 use super::interconnect::{self, domain};
 use super::model::{Model, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::{self, blocks};
@@ -208,11 +209,16 @@ fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
         states = sorted;
     }
     let (kept, n) = (states.len(), states.len() + new.order());
-    let a = built(n, n, |i, j| match (states.get(i), states.get(j)) {
-        (Some(p), Some(q)) if p.0 == q.0 => at(&m.a, p.1, q.1),
-        (None, None) => at(&new.a, i - kept, j - kept),
-        _ => ZERO,
-    });
+    let square = |old: &Matrix, new: &Matrix| {
+        built(n, n, |i, j| match (states.get(i), states.get(j)) {
+            (Some(p), Some(q)) if p.0 == q.0 => at(old, p.1, q.1),
+            (None, None) => at(new, i - kept, j - kept),
+            _ => ZERO,
+        })
+    };
+    let a = square(&m.a, &new.a);
+    let own_e = |m: &Ss| m.e.clone().unwrap_or_else(|| ss_interconnect::identity(m.order()));
+    let e = (m.e.is_some() || new.e.is_some()).then(|| square(&own_e(m), &own_e(new)));
     let b = built(n, nu, |i, j| match states.get(i) {
         Some(&(part, s)) => if j < size.1 && parts[part].1[j] { at(&m.b, s, j) } else { ZERO },
         None => cols[j].map_or(ZERO, |c| at(&new.b, i - kept, c)),
@@ -221,7 +227,7 @@ fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
         Some(&(part, s)) => if i < size.0 && parts[part].0[i] { at(&m.c, i, s) } else { ZERO },
         None => rows[i].map_or(ZERO, |r| at(&new.c, r, j - kept)),
     });
-    Ok(Ss { a, b, c, d: built(ny, nu, |i, j| d[i + j * ny]), ts })
+    Ok(Ss { a, b, c, d: built(ny, nu, |i, j| d[i + j * ny]), e, ts })
 }
 
 // ---- putting models together ----------------------------------------------------------------
@@ -364,5 +370,6 @@ fn ss_joined(models: &[Ss], layout: Layout) -> R<Ss> {
             col += m.d.cols();
         }
     }
-    Ok(Ss { a: blocks(n, n, &a), b: blocks(n, nu, &b), c: blocks(ny, n, &c), d: blocks(ny, nu, &d), ts })
+    let e = joined_e(&models.iter().collect::<Vec<_>>());
+    Ok(Ss { a: blocks(n, n, &a), b: blocks(n, nu, &b), c: blocks(ny, n, &c), d: blocks(ny, nu, &d), e, ts })
 }

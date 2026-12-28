@@ -204,7 +204,8 @@ fn changed(m: &Model, pairs: &[(&str, Value)]) -> R<Model> {
         Model::Zpk(m) => m.variable,
         Model::Ss(m) => {
             let of = |p: &str, m: &Matrix| new(p, &|| Value::Num(m.clone()));
-            return Ok(Model::Ss(from_matrices(&of("A", &m.a), &of("B", &m.b), &of("C", &m.c), &of("D", &m.d), ts)?));
+            let e = new("E", &|| m.e.clone().map_or_else(Value::empty, Value::Num));
+            return Ok(Model::Ss(from_matrices(&of("A", &m.a), &of("B", &m.b), &of("C", &m.c), &of("D", &m.d), ts)?.with_e(&e)?));
         }
     };
     let variable = match given("Variable") {

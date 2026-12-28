@@ -11,6 +11,7 @@ pub mod channels;
 pub mod class;
 pub mod construct;
 pub mod convert;
+pub mod descriptor;
 pub mod display;
 pub mod freqresp;
 pub mod interconnect;

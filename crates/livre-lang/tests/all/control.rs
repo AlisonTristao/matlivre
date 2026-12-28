@@ -942,11 +942,11 @@ fn ss_refuses_wrong_input() {
         ("ss(1,1,1,0,'Variable','s')", "not supported yet"),
         ("ss(1,1,1,0,'StateName','x')", "not supported yet"),
         ("ss(tf(1,[1 1]),'min')", "not supported yet"),
-        ("ss(tf([1 0],1))", "not supported yet"),
-        ("ss(zpk([1 2],3,1))", "not supported yet"),
         ("G.foo", "class 'ss'"),
         ("G.Variable", "class 'ss'"),
-        ("G.E", "not supported yet"),
+        ("G.E = [1 2]", "same size"),
+        ("ssdata(ss(tf([1 0],1)))", "E matrix is invertible"),
+        ("ctrb(ss(tf([1 0],1)))", "E matrix is invertible"),
         ("G.A = [1 2]", "must be square"),
         ("ss2ss(G,0)", "invertible"),
         ("ss2ss(G,[1 2])", "square matrix"),
@@ -1088,15 +1088,16 @@ fn ss_arithmetic_and_responses_refuse_wrong_input() {
         ("ss(ones(2,3))*ss(ones(2,3))", "number of inputs"),
         ("G+ss(1,1,1,0,0.1)", "same sample time"),
         ("G+'a'", "numeric matrix"),
-        ("inv(G)", "D matrix is not invertible"),
-        ("inv(ss([1 2;2 4]))", "D matrix is not invertible"),
         ("inv(ss([1 2]))", "as many inputs as outputs"),
         ("G^0.5", "integer"),
         ("G^1e6", "too large"),
         ("ss([1 2])^2", "as many inputs as outputs"),
-        ("G+tf([1 0 0],[1 1])", "descriptor"),
+        ("inv(G)", "D matrix is not invertible"),
         ("ss(0,1,1,0,0.1)'", "pole at zero"),
         ("feedback(ss(-1,1,1,1),-1)", "algebraic"),
+        ("step(G+tf([1 0 0],[1 1]),1)", "improper (non-causal)"),
+        ("lsim(ss(tf([1 0],1)),0:2,0:2)", "improper (non-causal)"),
+        ("initial(ss(tf([1 0],1))*G*G,[1 2 3 4],1)", "E matrix is invertible"),
         ("feedback(G,ss(ones(2)))", "as many inputs"),
         ("feedback(G,1,1,1)", "not supported yet"),
         ("initial(G)", "initial state"),
@@ -1113,6 +1114,55 @@ fn ss_arithmetic_and_responses_refuse_wrong_input() {
         let out = shown(&format!("G = ss(-1,1,1,0);\n{src};"));
         assert!(out.len() == 1 && out[0].starts_with("Error: ") && out[0].contains(part), "{src}: {out:?}");
     }
+}
+
+/// The values of a model at some points, and what they must be.
+const AT: &str = "function at(H,f)\n  for x = [0.3+0.1i 2i -1.5+0.7i 4-1i]\n    assert(norm(evalfr(H,x)-f(x)) <= 1e-11*max(1,norm(f(x))))\n  end\nend\n";
+
+#[test]
+fn improper_models_in_state_space() {
+    // Every way to ask for the values, the zeros and the poles.
+    for z in ["zpk([1 2],3,1)", "zpk([-1 -2+3i -2-3i 5],[-3 -4],-2)", "zpk([0 0 0],[],4)", "zpk([-1 -2 -3],[1i -1i],3,0.1)", "zpk([1i 2 3],1+1i,2-1i)", "zpk(-3,[],2)"] {
+        holds(&format!("Z = {z};\nfor g = {{ss(Z), ss(tf(Z))}}\n  G = g{{1}};\n  assert(order(G) == numel(Z.Z{{1}})+1 && ~isproper(G) && ~isempty(G.E))\n  f = @(x) evalfr(Z,x);\n  at(G,f); at(zpk(G),f); at(tf(G),f);\n  assert(norm(esort(pole(G))-esort(Z.P{{1}}(:))) < 1e-12 && abs(evalfr(G,Inf)) == Inf)\n  [z,k] = zero(G);\n  assert(numel(z) == numel(Z.Z{{1}}) && norm(poly(z)-poly(Z.Z{{1}})) < 1e-10 && abs(k-Z.K) < 1e-13)\nend\n{AT}"));
+    }
+    // One channel is a derivative, and the others keep their own states.
+    holds(&format!("M = tf({{[1 0] 1;0 [1 2]}},{{1 [1 1];1 [1 3]}});\nG = ss(M);\nassert(order(G) == 4 && ~isproper(G))\nat(G,@(x) evalfr(M,x))\nZ = zpk(G);\nassert(isequal(Z.P,{{zeros(0,1) -1;zeros(0,1) -3}}) && isequal(Z.K,[1 1;0 1]))\nassert(norm(dcgain(G)-[0 1;0 2/3]) < 1e-15 && isequal(evalfr(G,Inf),[Inf 0;0 1]))\n{AT}"));
+}
+
+#[test]
+fn descriptor_models_combine() {
+    let g = "s = ss(tf([1 0],1)); G = ss([-1 2;0 -3],[1;1],[1 1],0); g = @(x) evalfr(G,x);\n";
+    for (model, value) in [
+        ("G+tf([1 0 0],[1 1])", "g(x)+x^2/(x+1)"),
+        ("s*G", "x*g(x)"),
+        ("G*s-3", "x*g(x)-3"),
+        ("s^3", "x^3"),
+        ("s.'", "x"),
+        ("(s*s*G)'", "x^2*g(-x)"),
+        ("feedback(s*G,2)", "x*g(x)/(1+2*x*g(x))"),
+        ("feedback(G,s)", "g(x)/(1+x*g(x))"),
+        ("series(s,G)+parallel(s,G)", "x*g(x)+x+g(x)"),
+        ("ss2ss(s,[1 2;3 4])", "x"),
+        ("[s G]", "[x g(x)]"),
+        ("append(G,s)", "[g(x) 0;0 x]"),
+        ("changed(append(G,s),G)", "[g(x) g(x);0 x]"),
+        ("changed(append(G,G),s)", "[g(x) x;0 g(x)]"),
+        ("s*[G;1]*[1 s]", "x*[g(x);1]*[1 x]"),
+    ] {
+        holds(&format!("{g}at({model},@(x) {value})\nfunction M = changed(M,H)\n  M(1,2) = H;\nend\n{AT}"));
+    }
+}
+
+#[test]
+fn proper_descriptor_models_respond() {
+    // E can be inverted: the states are the same.
+    holds("G = ss([0 1;-10 -2],[0;4],[1 0],0);\nE = [2 1;1 3];\nH = ss(E*G.A,E*G.B,G.C,0); H.E = E;\nt = (0:0.1:3)';\n[y,~,x] = step(G,t); [yh,~,xh] = step(H,t);\nassert(max(abs(y-yh)) < 1e-13 && max(max(abs(x-xh))) < 1e-13)\nassert(max(abs(initial(G,[1;2],t)-initial(H,[1;2],t))) < 1e-13)\n[a,b,c,d] = ssdata(H);\nassert(norm(a-G.A) < 1e-14 && norm(b-G.B) < 1e-14 && norm(ctrb(H)-ctrb(G)) < 1e-13)\nassert(norm(pole(H)-pole(G)) < 1e-13)\n");
+    // E is singular, but the derivatives cancel.
+    holds("G = ss(-1,2,3,4); H = append(ss(tf([1 0],1)),G); H = [0 1]*H*[0;1]; t = (0:0.1:3)';\nassert(isproper(H) && isstable(H) && norm(pole(H)+1) < 1e-15)\nassert(max(abs(step(G,t)-step(H,t))) < 1e-14 && max(abs(lsim(G,sin(t),t)-lsim(H,sin(t),t))) < 1e-14)\nassert(norm(squeeze(bode(G,[0.1 1 10])-bode(H,[0.1 1 10]))) < 1e-14)\n");
+    // The frequency response of a derivative.
+    holds("[m,p] = bode(ss(tf([1 0 0],[1 1])),[0.5 2 30]);\nw = [0.5;2;30];\nassert(max(abs(squeeze(m)-w.^2./sqrt(1+w.^2))) < 1e-13 && max(abs(squeeze(p)-(180-atand(w)))) < 1e-12)\n");
+    // Properties.
+    holds("G = ss(-1,1,1,0);\nassert(isempty(G.E) && isempty(get(G,'E')))\nG.E = 2;\nassert(G.E == 2 && dcgain(G) == 1 && pole(G) == -0.5)\nG.E = 1;\nassert(isempty(G.E))\n");
 }
 
 // ---- channels --------------------------------------------------------------------------------

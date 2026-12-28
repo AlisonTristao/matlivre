@@ -3,6 +3,7 @@
 use super::class::{channels, entries, is_model, model_from, ss_value, to_value, zpk_value};
 use super::convert::{ss_of, tf_of, to_zpk, zpk_of};
 use super::model::{Ss, Tf, Variable, Zpk, ONE, ZERO};
+use super::ss_interconnect::identity;
 use crate::builtins::{one, Ret};
 use crate::cplx::C;
 use crate::error::{rt, rt_id, LangError};
@@ -115,14 +116,6 @@ fn ss(a: &[Value]) -> R<Ss> {
 /// The state-space model with these matrices. A `d` of 0 stands for a matrix of zeros, and without
 /// states B and C may be empty in any way. An empty B or C next to an A means no inputs or outputs.
 pub(crate) fn from_matrices(a: &Value, b: &Value, c: &Value, d: &Value, ts: f64) -> R<Ss> {
-    let matrix = |v: &Value| match v {
-        Value::Num(m) if m.kind != Kind::Char && m.is_2d() => {
-            let mut m = m.clone().cast_to(Kind::Double);
-            m.sparse = false;
-            Ok(m)
-        }
-        _ => rt("The A, B, C and D matrices must be numeric matrices."),
-    };
     let (a, mut b, mut c, mut d) = (matrix(a)?, matrix(b)?, matrix(c)?, matrix(d)?);
     let n = a.rows();
     if a.cols() != n {
@@ -155,7 +148,31 @@ pub(crate) fn from_matrices(a: &Value, b: &Value, c: &Value, d: &Value, ts: f64)
     if d.rows() != ny {
         return rt("The C and D matrices must have the same number of rows.");
     }
-    Ok(Ss { a, b, c, d, ts })
+    Ok(Ss { a, b, c, d, e: None, ts })
+}
+
+/// A matrix of a state-space model.
+fn matrix(v: &Value) -> R<Matrix> {
+    match v {
+        Value::Num(m) if m.kind != Kind::Char && m.is_2d() => {
+            let mut m = m.clone().cast_to(Kind::Double);
+            m.sparse = false;
+            Ok(m)
+        }
+        _ => rt("The A, B, C, D and E matrices must be numeric matrices."),
+    }
+}
+
+impl Ss {
+    /// The model with this E, where `[]` stands for the identity matrix.
+    pub(crate) fn with_e(mut self, e: &Value) -> R<Ss> {
+        let (e, n) = (matrix(e)?, self.order());
+        if !e.is_empty() && (e.rows(), e.cols()) != (n, n) {
+            return rt("The A and E matrices must have the same size.");
+        }
+        self.e = (!e.is_empty() && e != identity(n)).then_some(e);
+        Ok(self)
+    }
 }
 
 fn for_each<T: Clone>(v: Vec<T>, channels: usize) -> Vec<T> {

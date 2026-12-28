@@ -19,7 +19,7 @@ pub const NAMES: &[&str] = &["matlivre_lti_method"];
 
 const TF_PROPS: &[&str] = &["Numerator", "Denominator", "Variable", "Ts"];
 const ZPK_PROPS: &[&str] = &["Z", "P", "K", "Variable", "Ts"];
-const SS_PROPS: &[&str] = &["A", "B", "C", "D", "Ts"];
+const SS_PROPS: &[&str] = &["A", "B", "C", "D", "E", "Ts"];
 /// The methods implemented here; `all_methods` has those of the other modules too.
 const METHODS: &[&str] = &["tfdata", "zpkdata", "disp"];
 /// The classes `isa` also accepts for a model.
@@ -125,13 +125,14 @@ fn zpk_from_object(o: &Object) -> R<Zpk> {
 }
 
 pub(crate) fn ss_value(m: &Ss) -> Value {
-    let props = [&m.a, &m.b, &m.c, &m.d].into_iter().map(|m| Value::Num(m.clone())).chain([Value::num(m.ts)]).collect();
+    let e = m.e.clone().map_or_else(Value::empty, Value::Num);
+    let props = [&m.a, &m.b, &m.c, &m.d].into_iter().map(|m| Value::Num(m.clone())).chain([e, Value::num(m.ts)]).collect();
     Value::Object(Object { class: ss_class(), props: Rc::new(RefCell::new(props)) })
 }
 
 fn ss_from_object(o: &Object) -> R<Ss> {
     let get = |p: &str| o.get(p).unwrap_or_else(Value::empty);
-    super::construct::from_matrices(&get("A"), &get("B"), &get("C"), &get("D"), get("Ts").scalar()?)
+    super::construct::from_matrices(&get("A"), &get("B"), &get("C"), &get("D"), get("Ts").scalar()?)?.with_e(&get("E"))
 }
 
 pub(crate) fn model_value(m: &Model) -> Value {

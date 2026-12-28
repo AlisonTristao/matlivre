@@ -9,7 +9,8 @@
 use super::analysis::{factored_at, factored_dc_gain};
 use super::class::{matrix_of, ss_value};
 use super::convert::{expand, ss_of};
-use super::model::{is_zero, real_factors, shared_states, Model, Poly, Sharing, Ss, Tf, Variable, Zpk, ONE, ZERO};
+use super::descriptor::{explicit, without_e, Explicit};
+use super::model::{is_zero, leading, real_factors, shared_states, Model, Poly, Sharing, Ss, Tf, Variable, Zpk, ONE, ZERO};
 use crate::builtins_matfun::{eig_pencil, eig_values};
 use crate::cplx::C;
 use crate::error::{rt, LangError};
@@ -25,7 +26,7 @@ pub(crate) const METHODS: &[&str] = &["ssdata", "ss2ss"];
 pub(crate) fn method(which: &str, m: Model, rest: &[Value]) -> R<Vec<Value>> {
     match (which, m, rest) {
         ("ssdata", m, []) => {
-            let Ss { a, b, c, d, ts } = ss_of(m)?;
+            let Ss { a, b, c, d, ts, .. } = without_e(&ss_of(m)?)?.into_owned();
             Ok([a, b, c, d].into_iter().map(Value::Num).chain([Value::num(ts)]).collect())
         }
         ("ssdata", ..) => rt("The options of ssdata are not supported yet."),
@@ -41,14 +42,21 @@ fn transformed(m: &Ss, t: &Matrix) -> R<Ss> {
     if !t.is_2d() || t.kind == Kind::Char || (t.rows(), t.cols()) != (n, n) {
         return rt("The state transformation must be a square matrix with as many rows as the model has states.");
     }
-    // T A and C are divided by T together, with one factorization.
+    // T A, C and T E are divided by T together, with one factorization.
     let (ta, ny) = (matmul_any(t, &m.a)?, m.c.rows());
-    let stacked = built(n, n + ny, |j, i| if i < n { at(&ta, i, j) } else { at(&m.c, i - n, j) });
+    let te = m.e.as_ref().map(|e| matmul_any(t, e)).transpose()?;
+    let rows = n + ny + if te.is_some() { n } else { 0 };
+    let stacked = built(n, rows, |j, i| match (i, &te) {
+        (i, _) if i < n => at(&ta, i, j),
+        (i, Some(te)) if i >= n + ny => at(te, i - n - ny, j),
+        _ => at(&m.c, i - n, j),
+    });
     let x = solve_any(&t.transpose(), &stacked)?;
     if !take_warnings().is_empty() || !is_finite(&x) {
         return rt("The state transformation must be an invertible matrix.");
     }
-    Ok(Ss { a: built(n, n, |i, j| at(&x, j, i)), b: matmul_any(t, &m.b)?, c: built(ny, n, |i, j| at(&x, j, n + i)), d: m.d.clone(), ts: m.ts })
+    let e = te.map(|_| built(n, n, |i, j| at(&x, j, n + ny + i)));
+    Ok(Ss { a: built(n, n, |i, j| at(&x, j, i)), b: matmul_any(t, &m.b)?, c: built(ny, n, |i, j| at(&x, j, n + i)), d: m.d.clone(), e, ts: m.ts })
 }
 
 pub(super) fn at(m: &Matrix, i: usize, j: usize) -> C {
@@ -93,10 +101,10 @@ fn eigenvalues(a: &Matrix) -> R<Vec<C>> {
 }
 
 pub(crate) fn poles(m: &Ss) -> R<Vec<C>> {
-    eigenvalues(&m.a)
+    eigenvalues(&explicit(m)?.model.a)
 }
 
-/// C (x I - A)^-1 B + D at a point, which may be infinite.
+/// C (x E - A)^-1 B + D at a point, which may be infinite.
 pub(crate) fn value_at(m: &Ss, x: C) -> R<Matrix> {
     match resolvent(m, x)? {
         Some(v) => Ok(v),
@@ -117,8 +125,28 @@ pub(crate) fn dc_gain(m: &Ss) -> R<Matrix> {
 /// The value at `x`, or `None` when it is a pole.
 fn resolvent(m: &Ss, x: C) -> R<Option<Matrix>> {
     let n = m.order();
-    if n == 0 || !x.abs().is_finite() {
+    if n == 0 || (m.e.is_none() && !x.abs().is_finite()) {
         return Ok(Some(m.d.clone()));
+    }
+    if !x.abs().is_finite() {
+        let Explicit { model, derivatives } = explicit(m)?;
+        let grows = |i: usize, j: usize| derivatives.iter().any(|d| !is_zero(&at(d, i, j)));
+        return Ok(Some(built(m.d.rows(), m.d.cols(), |i, j| if grows(i, j) { C::new(f64::INFINITY, 0.0) } else { at(&model.d, i, j) })));
+    }
+    let states = solve_any(&shifted(m, x), &m.b)?;
+    if !take_warnings().is_empty() || !is_finite(&states) {
+        return Ok(None);
+    }
+    let v = matmul_any(&m.c, &states)?;
+    let (ny, nu) = (m.d.rows(), m.d.cols());
+    Ok(Some(built(ny, nu, |i, j| at(&v, i, j).add(at(&m.d, i, j)))))
+}
+
+/// x E - A.
+fn shifted(m: &Ss, x: C) -> Matrix {
+    let n = m.order();
+    if let Some(e) = &m.e {
+        return built(n, n, |i, j| x.mul(at(e, i, j)).sub(at(&m.a, i, j)));
     }
     let mut shifted = Matrix::complex(vec![n, n], m.a.data.iter().map(|v| -v).collect(), (0..n * n).map(|k| -m.a.im_at(k)).collect());
     for i in 0..n {
@@ -128,13 +156,7 @@ fn resolvent(m: &Ss, x: C) -> R<Option<Matrix>> {
         let im = shifted.im.get_or_insert_with(|| vec![0.0; n * n]);
         (0..n).for_each(|i| im[i * (n + 1)] += x.im);
     }
-    let states = solve_any(&shifted, &m.b)?;
-    if !take_warnings().is_empty() || !is_finite(&states) {
-        return Ok(None);
-    }
-    let v = matmul_any(&m.c, &states)?;
-    let (ny, nu) = (m.d.rows(), m.d.cols());
-    Ok(Some(built(ny, nu, |i, j| at(&v, i, j).add(at(&m.d, i, j)))))
+    shifted
 }
 
 /// The value of every channel from its factors, where `x` is a pole. The zeros and poles that are
@@ -237,10 +259,13 @@ impl Num for C {
 
 /// The zeros, poles and gain of every channel.
 pub(crate) fn to_zpk(m: &Ss) -> R<Zpk> {
-    if m.is_real() { channels::<f64>(m) } else { channels::<C>(m) }
+    let x = explicit(m)?;
+    if m.is_real() { channels::<f64>(&x) } else { channels::<C>(&x) }
 }
 
-fn channels<T: Num>(m: &Ss) -> R<Zpk> {
+fn channels<T: Num>(x: &Explicit) -> R<Zpk> {
+    let m = &*x.model;
+    let more: Vec<Vec<T>> = x.derivatives.iter().map(T::entries).collect();
     let (n, ny, nu) = (m.order(), m.d.rows(), m.d.cols());
     let (a, b, c, d) = (T::entries(&m.a), T::entries(&m.b), T::entries(&m.c), T::entries(&m.d));
     let linked = |from: usize, to: usize| a[to + from * n] != T::ZERO;
@@ -263,7 +288,8 @@ fn channels<T: Num>(m: &Ss) -> R<Zpk> {
                 }
             };
             let (input, output) = (states.iter().map(|&s| b[s + j * n]).collect(), states.iter().map(|&s| c[i + s * ny]).collect());
-            let (zeros, gain) = zeros_and_gain(own, input, output, d[i + j * ny])?;
+            let direct = [d[i + j * ny]].into_iter().chain(more.iter().map(|d| d[i + j * ny])).collect();
+            let (zeros, gain) = zeros_and_gain(own, input, output, direct)?;
             // A channel that is zero has no dynamics.
             out.p.push(if is_zero(&gain) { Vec::new() } else { poles });
             out.z.push(zeros);
@@ -276,7 +302,11 @@ fn channels<T: Num>(m: &Ss) -> R<Zpk> {
 /// The states that some of these inputs reach and that reach some of these outputs.
 pub(super) fn used_states(m: &Ss, outputs: &[bool], inputs: &[bool]) -> Vec<usize> {
     let n = m.order();
-    let linked = |from: usize, to: usize| !is_zero(&at(&m.a, to, from));
+    let linked = |from: usize, to: usize| match &m.e {
+        None => !is_zero(&at(&m.a, to, from)),
+        // An equation does not belong to one state, so states in the same equation stay together.
+        Some(e) => [&m.a, e].iter().any(|x| !is_zero(&at(x, to, from)) || !is_zero(&at(x, from, to))),
+    };
     let first = |s: usize| (0..m.d.cols()).any(|j| inputs[j] && !is_zero(&at(&m.b, s, j)));
     let last = |s: usize| (0..m.d.rows()).any(|i| outputs[i] && !is_zero(&at(&m.c, i, s)));
     let driven = reached((0..n).map(first).collect(), linked);
@@ -300,20 +330,53 @@ fn reached(mut marked: Vec<bool>, linked: impl Fn(usize, usize) -> bool) -> Vec<
 
 /// `[z,k]` of a model with one input and one output.
 pub(crate) fn zeros(m: &Ss) -> R<(Vec<C>, C)> {
-    fn of<T: Num>(m: &Ss) -> R<(Vec<C>, C)> {
-        zeros_and_gain(T::entries(&m.a), T::entries(&m.b), T::entries(&m.c), T::entries(&m.d)[0])
+    fn of<T: Num>(x: &Explicit) -> R<(Vec<C>, C)> {
+        let m = &*x.model;
+        let direct = [&m.d].into_iter().chain(&x.derivatives).map(|d| T::entries(d)[0]).collect();
+        zeros_and_gain(T::entries(&m.a), T::entries(&m.b), T::entries(&m.c), direct)
     }
-    if m.is_real() { of::<f64>(m) } else { of::<C>(m) }
+    let x = explicit(m)?;
+    if m.is_real() { of::<f64>(&x) } else { of::<C>(&x) }
 }
 
-/// The zeros and the gain of c (x I - A)^-1 b + d.
+/// The zeros and the gain of c (x I - A)^-1 b + d + d1 x + d2 x^2 + ..., where `d` has at least one
+/// coefficient.
+fn zeros_and_gain<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>, d: Vec<T>) -> R<(Vec<C>, C)> {
+    match d.iter().rposition(|v| *v != T::ZERO) {
+        None | Some(0) => proper_zeros(a, b, c, d[0]),
+        Some(last) => improper_zeros(&a, &b, &c, &d[..=last]),
+    }
+}
+
+/// The input u and its derivatives but the highest one are more states here. That one keeps the
+/// output at zero, so the poles of this larger model are the zeros.
+fn improper_zeros<T: Num>(a: &[T], b: &[T], c: &[T], d: &[T]) -> R<(Vec<C>, C)> {
+    let (n, k, gain) = (b.len(), d.len() - 1, d[d.len() - 1]);
+    let size = n + k;
+    let mut whole = vec![T::ZERO; size * size];
+    for j in 0..n {
+        whole[j * size..][..n].copy_from_slice(&a[j * n..(j + 1) * n]);
+    }
+    whole[n * size..][..n].copy_from_slice(b);
+    (1..k).for_each(|j| whole[(n + j) * size + n + j - 1] = T::ONE);
+    for (j, v) in c.iter().chain(&d[..k]).enumerate() {
+        let entry = &mut whole[j * size + size - 1];
+        *entry = entry.sub(v.div(gain));
+    }
+    // Exact zeros at the origin keep the phase of the model in its turn of 360 degrees.
+    let least = size as f64 * f64::EPSILON * norm(&whole);
+    let zeros = eigenvalues(&T::matrix(size, size, whole))?;
+    Ok((zeros.into_iter().map(|z| if z.abs() <= least { ZERO } else { z }).collect(), gain.complex()))
+}
+
+/// `zeros_and_gain` of a proper model.
 ///
 /// While d = 0, the states that make the output zero are those of a model with one state less: in
 /// coordinates where the output is a multiple g of the last state, that state must stay zero, so
 /// its derivative is the output of the smaller model. The gain is the product of the g and of the
 /// final d (Emami-Naeini and Van Dooren, "Computation of zeros of linear multivariable systems",
 /// Automatica 18, 1982).
-fn zeros_and_gain<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>, mut d: T) -> R<(Vec<C>, C)> {
+fn proper_zeros<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>, mut d: T) -> R<(Vec<C>, C)> {
     let ld = b.len();
     if d == T::ZERO && (b.iter().all(|v| *v == T::ZERO) || c.iter().all(|v| *v == T::ZERO)) {
         return Ok((Vec::new(), ZERO));
@@ -505,30 +568,33 @@ struct Block {
     b: Vec<C>,
     /// One row for each output.
     c: Vec<Vec<C>>,
+    /// Whether the equation of the first state is algebraic, 0 = A x + b u.
+    improper: bool,
 }
 
-const IMPROPER: &str = "A model with more zeros than poles needs a descriptor state-space form, which is not supported yet.";
-
 pub(crate) fn from_tf(m: &Tf) -> R<Ss> {
-    if !m.is_proper() {
-        return rt(IMPROPER);
-    }
-    let d: Vec<C> = m.num.iter().zip(&m.den).map(|(n, d)| n[0].div(d[0])).collect();
-    let order = |k: usize| if m.num[k].iter().all(is_zero) { 0 } else { m.den[k].len() - 1 };
+    let improper = |k: usize| is_zero(&m.den[k][0]);
+    let d: Vec<C> = m.num.iter().zip(&m.den).map(|(n, d)| if is_zero(&d[0]) { ZERO } else { n[0].div(d[0]) }).collect();
+    let order = |k: usize| if m.num[k].iter().all(is_zero) { 0 } else { m.den[k].len() - usize::from(!improper(k)) };
     realized((m.ny, m.nu), m.ts, &d, order, |k, l| m.den[k] == m.den[l], |ks| companion(&m.den[ks[0]], ks.iter().map(|&k| &m.num[k])))
 }
 
 pub(crate) fn from_zpk(m: &Zpk) -> R<Ss> {
-    if !m.is_proper() {
-        return rt(IMPROPER);
-    }
+    let improper = |k: usize| m.z[k].len() > m.p[k].len();
     let d: Vec<C> = m.k.iter().enumerate().map(|(k, gain)| if m.z[k].len() == m.p[k].len() { *gain } else { ZERO }).collect();
-    let order = |k: usize| if is_zero(&m.k[k]) { 0 } else { m.p[k].len() };
-    realized((m.ny, m.nu), m.ts, &d, order, |k, l| m.p[k] == m.p[l], |ks| match ks {
-        [k] => chain(&m.z[*k], &m.p[*k], m.k[*k]),
-        // Outputs with the same poles share the states, which takes the coefficients.
+    let order = |k: usize| match (is_zero(&m.k[k]), improper(k)) {
+        (true, _) => 0,
+        (_, true) => m.z[k].len() + 1,
+        _ => m.p[k].len(),
+    };
+    // Channels share their states when these are as many too.
+    let same = |k: usize, l: usize| m.p[k] == m.p[l] && order(k) == order(l);
+    realized((m.ny, m.nu), m.ts, &d, order, same, |ks| match ks {
+        [k] if !improper(*k) => chain(&m.z[*k], &m.p[*k], m.k[*k]),
+        // Outputs with the same poles share the states, which takes the coefficients. So does a
+        // derivative.
         ks => {
-            let len = m.p[ks[0]].len() + 1;
+            let len = m.z[ks[0]].len().max(m.p[ks[0]].len()) + 1;
             let nums: Vec<Poly> = ks.iter().map(|&k| expand(&m.z[k], m.k[k], len)).collect();
             companion(&expand(&m.p[ks[0]], ONE, len), nums.iter())
         }
@@ -547,10 +613,14 @@ fn realized(
 ) -> R<Ss> {
     let Sharing { by_rows, states: n, groups } = shared_states((ny, nu), order, same);
     let (mut a, mut b, mut c) = (vec![ZERO; n * n], vec![ZERO; n * nu], vec![ZERO; ny * n]);
+    let mut algebraic = Vec::new();
     let mut at = 0;
     for ks in &groups {
         let own = shared_gain(block(ks));
         let size = own.b.len();
+        if own.improper {
+            algebraic.push(at);
+        }
         for q in 0..size {
             for p in 0..size {
                 // Along a row, the transpose of the block that would serve a column.
@@ -568,7 +638,8 @@ fn realized(
         }
         at += size;
     }
-    Ok(Ss { a: full(n, n, &a), b: full(n, nu, &b), c: full(ny, n, &c), d: full(ny, nu, d), ts })
+    let e = (!algebraic.is_empty()).then(|| built(n, n, |i, j| if i == j && !algebraic.contains(&i) { ONE } else { ZERO }));
+    Ok(Ss { a: full(n, n, &a), b: full(n, nu, &b), c: full(ny, n, &c), d: full(ny, nu, d), e, ts })
 }
 
 /// Splits the gain of a block between b and C: b takes the smallest power of two that leaves no
@@ -586,7 +657,16 @@ fn shared_gain(mut m: Block) -> Block {
 }
 
 /// The controllable companion form of numerators over one denominator, with scaled states.
+///
+/// With numerators of a higher degree n, which start further left than the denominator, the states
+/// are the derivatives of w from the n-th to w itself, where den(s) w = u. That is the equation
+/// without a derivative.
 fn companion<'a>(den: &[C], nums: impl Iterator<Item = &'a Poly>) -> Block {
+    if is_zero(&den[0]) {
+        let den = [&[leading(den)], den].concat();
+        let nums: Vec<Poly> = nums.map(|num| [&[ZERO], &num[..]].concat()).collect();
+        return Block { improper: true, ..companion(&den, nums.iter()) };
+    }
     let n = den.len() - 1;
     let lead = den[0];
     let den: Vec<C> = den.iter().map(|v| v.div(lead)).collect();
@@ -601,7 +681,7 @@ fn companion<'a>(den: &[C], nums: impl Iterator<Item = &'a Poly>) -> Block {
     let c = nums.map(|num| (0..n).map(|k| num[k + 1].sub(den[k + 1].mul(num[0])).div(lead).times(scale[k])).collect()).collect();
     let mut b = vec![ZERO; n];
     b[0] = C::new(1.0 / scale[0], 0.0);
-    Block { a, b, c }
+    Block { a, b, c, improper: false }
 }
 
 /// The poles and the zeros of a section of a chain.
@@ -639,7 +719,7 @@ fn chain(z: &[C], p: &[C], gain: C) -> Block {
         through = through.mul(direct);
         first = end;
     }
-    Block { a, b, c: vec![c] }
+    Block { a, b, c: vec![c], improper: false }
 }
 
 /// The row c of a section with these poles and zeros, whose input only drives the last state. The

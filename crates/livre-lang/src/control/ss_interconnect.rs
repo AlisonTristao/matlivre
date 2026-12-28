@@ -8,6 +8,7 @@
 use super::class::{is_model, model_from, ss_value};
 use super::construct::from_matrices;
 use super::convert::ss_of;
+use super::descriptor::joined_e;
 use super::interconnect::{connected, domain, feedback_sign, shared_channels};
 use super::model::{Ss, Variable, ZERO};
 use super::statespace::{at, built, is_finite};
@@ -114,7 +115,7 @@ fn added(a: &Matrix, b: &Matrix) -> Matrix {
     Matrix::complex(vec![a.rows(), a.cols()], re, (0..a.numel()).map(|k| a.im_at(k) + b.im_at(k)).collect())
 }
 
-fn identity(n: usize) -> Matrix {
+pub(crate) fn identity(n: usize) -> Matrix {
     let mut m = Matrix::zeros(n, n);
     (0..n).for_each(|i| m.data[i * (n + 1)] = 1.0);
     m
@@ -128,7 +129,7 @@ fn solved(a: &Matrix, b: &Matrix) -> R<Option<Matrix>> {
 
 /// Changes of sign leave zeros that would be shown as -0.
 fn without_negative_zeros(mut m: Ss) -> Ss {
-    for m in [&mut m.a, &mut m.b, &mut m.c, &mut m.d] {
+    for m in [&mut m.a, &mut m.b, &mut m.c, &mut m.d].into_iter().chain(&mut m.e) {
         m.data.iter_mut().chain(m.im.iter_mut().flatten()).for_each(|v| *v += 0.0);
     }
     m
@@ -154,7 +155,7 @@ fn sum(a: &Ss, b: &Ss) -> R<Ss> {
     // A model of one channel is added to every entry, with the same states for all of them.
     let filled = |m: &Ss| {
         let n = m.order();
-        Ss { a: m.a.clone(), b: built(n, to.1, |i, _| at(&m.b, i, 0)), c: built(to.0, n, |_, j| at(&m.c, 0, j)), d: built(to.0, to.1, |_, _| at(&m.d, 0, 0)), ts: m.ts }
+        Ss { a: m.a.clone(), b: built(n, to.1, |i, _| at(&m.b, i, 0)), c: built(to.0, n, |_, j| at(&m.c, 0, j)), d: built(to.0, to.1, |_, _| at(&m.d, 0, 0)), e: m.e.clone(), ts: m.ts }
     };
     let [a, b] = [a, b].map(|m| if size(m) == (1, 1) && to != (1, 1) { Cow::Owned(filled(m)) } else { Cow::Borrowed(m) });
     if size(&a) != size(&b) {
@@ -166,6 +167,7 @@ fn sum(a: &Ss, b: &Ss) -> R<Ss> {
         b: blocks(n, to.1, &[(0, 0, &a.b), (n1, 0, &b.b)]),
         c: blocks(to.0, n, &[(0, 0, &a.c), (0, n1, &b.c)]),
         d: added(&a.d, &b.d),
+        e: joined_e(&[&a, &b]),
         ts: sample_time(&a, &b)?,
     })
 }
@@ -190,6 +192,7 @@ fn product(a: &Ss, b: &Ss) -> R<Ss> {
         b: blocks(n, bu, &[(0, 0, &matmul_any(&a.b, &b.d)?), (n1, 0, &b.b)]),
         c: blocks(ay, n, &[(0, 0, &a.c), (0, n1, &matmul_any(&a.d, &b.c)?)]),
         d: matmul_any(&a.d, &b.d)?,
+        e: joined_e(&[a, b]),
         ts: sample_time(a, b)?,
     })
 }
@@ -200,7 +203,7 @@ fn repeated(m: &Ss, k: usize) -> Ss {
         let (rows, cols) = (x.rows(), x.cols());
         blocks(k * rows, k * cols, &(0..k).map(|i| (i * rows, i * cols, x)).collect::<Vec<_>>())
     };
-    Ss { a: diagonal(&m.a), b: diagonal(&m.b), c: diagonal(&m.c), d: diagonal(&m.d), ts: m.ts }
+    Ss { a: diagonal(&m.a), b: diagonal(&m.b), c: diagonal(&m.c), d: diagonal(&m.d), e: m.e.as_ref().map(diagonal), ts: m.ts }
 }
 
 /// The model with u and y exchanged: u = D^-1 (y - C x).
@@ -211,10 +214,11 @@ fn inverse(m: &Ss) -> R<Ss> {
     }
     let right = blocks(ny, n + ny, &[(0, 0, &mapped(&m.c, |v| -v)), (0, n, &identity(ny))]);
     let Some(u) = solved(&m.d, &right)? else {
-        return rt("The inverse of a model whose D matrix is not invertible needs a descriptor state-space form, which is not supported yet.");
+        return rt("The inverse of a model whose D matrix is not invertible is not supported yet.");
     };
     let bu = matmul_any(&m.b, &u)?;
-    Ok(Ss { a: added(&m.a, &columns(&bu, 0, n)), b: columns(&bu, n, n + ny), c: columns(&u, 0, n), d: columns(&u, n, n + ny), ts: m.ts })
+    let a = added(&m.a, &columns(&bu, 0, n));
+    Ok(Ss { a, b: columns(&bu, n, n + ny), c: columns(&u, 0, n), d: columns(&u, n, n + ny), e: m.e.clone(), ts: m.ts })
 }
 
 /// The product of k equal models, whose blocks are the few products B D^j C.
@@ -250,12 +254,13 @@ fn power(m: &Ss, k: f64) -> R<Ss> {
         b: blocks(k * n, nu, &b.iter().rev().enumerate().map(|(i, b)| (i * n, 0, b)).collect::<Vec<_>>()),
         c: blocks(ny, k * n, &c.iter().enumerate().map(|(i, c)| (0, i * n, c)).collect::<Vec<_>>()),
         d: d.swap_remove(k),
+        e: m.e.as_ref().map(|e| blocks(k * n, k * n, &(0..k).map(|i| (i * n, i * n, e)).collect::<Vec<_>>())),
         ts: m.ts,
     })
 }
 
 fn transposed(m: &Ss) -> Ss {
-    Ss { a: m.a.transpose(), b: m.c.transpose(), c: m.b.transpose(), d: m.d.transpose(), ts: m.ts }
+    Ss { a: m.a.transpose(), b: m.c.transpose(), c: m.b.transpose(), d: m.d.transpose(), e: m.e.as_ref().map(|e| e.transpose()), ts: m.ts }
 }
 
 /// `G'`: the transpose of G(-s) or G(1/z), with the matrices conjugated.
@@ -267,15 +272,18 @@ fn adjoint(m: &Ss) -> R<Ss> {
     };
     let (n, ny) = (m.order(), m.d.rows());
     let (a, b, c, d) = (conjugate(&m.a), conjugate(&m.c), conjugate(&m.b), conjugate(&m.d));
+    let e = m.e.as_ref().map(conjugate);
     if m.ts == 0.0 {
-        return Ok(Ss { a: mapped(&a, |v| -v), b: mapped(&b, |v| -v), c, d, ts: m.ts });
+        return Ok(Ss { a: mapped(&a, |v| -v), b: mapped(&b, |v| -v), c, d, e, ts: m.ts });
     }
-    // With F = A'^-1: B' (I/z - A')^-1 C' = -B' F C' - B' F (z I - F)^-1 F C'.
-    let Some(f) = solved(&a, &blocks(n, n + ny, &[(0, 0, &identity(n)), (0, n, &b)]))? else {
-        return rt("The conjugate transpose of a discrete-time model with a pole at zero needs a descriptor state-space form, which is not supported yet.");
-    };
-    let c = mapped(&matmul_any(&c, &f)?, |v| -v);
-    Ok(Ss { a: columns(&f, 0, n), b: columns(&f, n, n + ny), d: added(&d, &columns(&c, n, n + ny)), c: columns(&c, 0, n), ts: m.ts })
+    let e = e.unwrap_or_else(|| identity(n));
+    // With F = A'^-1 E': B' (E'/z - A')^-1 C' = -B' A'^-1 C' - B' F (z I - F)^-1 A'^-1 C'.
+    if let Some(f) = solved(&a, &blocks(n, n + ny, &[(0, 0, &e), (0, n, &b)]))? {
+        let c = mapped(&c, |v| -v);
+        let (cf, own) = (matmul_any(&c, &columns(&f, 0, n))?, matmul_any(&c, &columns(&f, n, n + ny))?);
+        return Ok(Ss { a: columns(&f, 0, n), b: columns(&f, n, n + ny), c: cf, d: added(&d, &own), e: None, ts: m.ts });
+    }
+    rt("The conjugate transpose of a discrete-time model with a pole at zero is not supported yet.")
 }
 
 // ---- connections ---------------------------------------------------------------------------
@@ -288,6 +296,7 @@ fn picked(m: &Ss, rows: &[Option<usize>], cols: &[Option<usize>]) -> Ss {
         b: built(n, cols.len(), |i, j| cols[j].map_or(ZERO, |c| at(&m.b, i, c))),
         c: built(rows.len(), n, |i, j| rows[i].map_or(ZERO, |r| at(&m.c, r, j))),
         d: built(rows.len(), cols.len(), |i, j| rows[i].zip(cols[j]).map_or(ZERO, |(r, c)| at(&m.d, r, c))),
+        e: m.e.clone(),
         ts: m.ts,
     }
 }
@@ -329,5 +338,6 @@ pub(crate) fn feedback(g: &Ss, k: &Ss, sign: f64) -> R<Option<Ss>> {
     // The derivatives of the states, also in terms of [x1; x2; u].
     let driven = blocks(n, n + nu, &[(0, 0, &matmul_any(&g.b, &u1)?), (n1, 0, &matmul_any(&k.b, &y)?)]);
     let x = added(&driven, &blocks(n, n + nu, &[(0, 0, &g.a), (n1, n1, &k.a)]));
-    Ok(Some(Ss { a: columns(&x, 0, n), b: columns(&x, n, n + nu), c: columns(&y, 0, n), d: columns(&y, n, n + nu), ts }))
+    let e = joined_e(&[g, k]);
+    Ok(Some(Ss { a: columns(&x, 0, n), b: columns(&x, n, n + nu), c: columns(&y, 0, n), d: columns(&y, n, n + nu), e, ts }))
 }

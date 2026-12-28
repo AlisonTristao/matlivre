@@ -1,7 +1,9 @@
 //! State-space matrices: controllability (`ctrb`) and observability (`obsv`), of the matrices or of
 //! an `ss` model.
 
-use super::class::is_ss;
+use super::class::{is_ss, model_from};
+use super::convert::ss_of;
+use super::descriptor::without_e;
 use crate::builtins::{m_arg, one, Ret};
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
@@ -17,8 +19,9 @@ pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Re
         if !is_ss(o) {
             return rt(format!("'{name}' needs a state-space model or its matrices."));
         }
-        let other = o.get(if name == "ctrb" { "B" } else { "C" });
-        return call(it, name, &[o.get("A").unwrap_or_else(Value::empty), other.unwrap_or_else(Value::empty)], nargout);
+        let m = ss_of(model_from(o)?)?;
+        let m = without_e(&m)?.into_owned();
+        return call(it, name, &[m.a, if name == "ctrb" { m.b } else { m.c }].map(Value::Num), nargout);
     }
     if a.len() < 2 {
         return rt("Not enough input arguments.");

@@ -4,6 +4,7 @@
 //! Channels are stored by column, like MATLAB arrays: entry (i, j), from input j to output i, is
 //! at `i + j * ny`.
 
+use super::descriptor::explicit;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::value::Matrix;
@@ -168,7 +169,7 @@ impl Zpk {
     /// Counted like the order of a `Tf`.
     pub fn order(&self) -> usize {
         let states = |k: usize| if self.z[k].len() > self.p[k].len() { self.z[k].len() + 1 } else { self.p[k].len() };
-        shared_states((self.ny, self.nu), states, |k, l| self.p[k] == self.p[l]).states
+        shared_states((self.ny, self.nu), states, |k, l| self.p[k] == self.p[l] && states(k) == states(l)).states
     }
 
     pub fn is_real(&self) -> bool {
@@ -181,13 +182,16 @@ impl Zpk {
 }
 
 /// A state-space model, x' = A x + B u and y = C x + D u, or x[k+1] = A x[k] + B u[k] in discrete
-/// time. The sizes of the matrices agree also when there are no states.
+/// time. The sizes of the matrices agree also when there are no states. A descriptor model has
+/// E x' or E x[k+1] on the left side (see `descriptor`).
 #[derive(Clone)]
 pub(crate) struct Ss {
     pub a: Matrix,
     pub b: Matrix,
     pub c: Matrix,
     pub d: Matrix,
+    /// `None` stands for the identity matrix.
+    pub e: Option<Matrix>,
     /// Sample time, as in `Tf`.
     pub ts: f64,
 }
@@ -199,15 +203,20 @@ impl Ss {
     }
 
     pub fn is_real(&self) -> bool {
-        self.matrices().iter().all(|m| !m.is_complex())
+        self.matrices().all(|m| !m.is_complex())
     }
 
     pub fn is_finite(&self) -> bool {
-        self.matrices().iter().all(|m| super::statespace::is_finite(m))
+        self.matrices().all(super::statespace::is_finite)
     }
 
-    fn matrices(&self) -> [&Matrix; 4] {
-        [&self.a, &self.b, &self.c, &self.d]
+    /// Whether no derivative of the input adds to the output.
+    pub fn is_proper(&self) -> bool {
+        self.e.is_none() || explicit(self).is_ok_and(|x| x.derivatives.is_empty())
+    }
+
+    fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        [&self.a, &self.b, &self.c, &self.d].into_iter().chain(&self.e)
     }
 }
 
@@ -311,7 +320,7 @@ impl Model {
         match self {
             Model::Tf(m) => m.is_proper(),
             Model::Zpk(m) => m.is_proper(),
-            Model::Ss(_) => true,
+            Model::Ss(m) => m.is_proper(),
         }
     }
 

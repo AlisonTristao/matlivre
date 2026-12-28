@@ -74,7 +74,7 @@ fn closed_loop_is_stable(m: &Model) -> R<bool> {
         Model::Tf(m) => m,
         Model::Zpk(m) => &to_tf(m)?,
         Model::Ss(m) => {
-            let unit = Ss { a: Matrix::zeros(0, 0), b: Matrix::zeros(0, 1), c: Matrix::zeros(1, 0), d: Matrix::scalar(1.0), ts: m.ts };
+            let unit = Ss { a: Matrix::zeros(0, 0), b: Matrix::zeros(0, 1), c: Matrix::zeros(1, 0), d: Matrix::scalar(1.0), e: None, ts: m.ts };
             match feedback(m, &unit, -1.0)? {
                 Some(closed) => return Ok(is_stable(&statespace::poles(&closed)?, m.ts)),
                 None => &to_tf(&statespace::to_zpk(m)?)?,

@@ -77,7 +77,8 @@ pub(crate) fn body(m: &Model) -> String {
 /// The matrices, with a name for each state, input and output; only D when there are no states.
 fn matrices(m: &Ss, out: &mut Vec<String>) {
     let all = [("A", &m.a, 'x', 'x'), ("B", &m.b, 'x', 'u'), ("C", &m.c, 'y', 'x'), ("D", &m.d, 'y', 'u')];
-    for (name, m, row, col) in &all[if m.order() == 0 { 3 } else { 0 }..] {
+    let e = m.e.as_ref().map(|e| ("E", e, 'x', 'x'));
+    for (name, m, row, col) in all[if m.order() == 0 { 3 } else { 0 }..].iter().chain(&e) {
         out.push(format!("  {name} = "));
         named_matrix(m, *row, *col, out);
     }
