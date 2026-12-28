@@ -13,6 +13,7 @@ use super::errors;
 use super::interconnect::{connected, domain, feedback_sign, shared_channels, warn_if_infinite};
 use super::model::{Ss, Variable, Zpk, ZERO};
 use super::statespace::{at, built, is_finite, to_zpk};
+use crate::cplx::C;
 use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
 use crate::ops::{matmul_any, solve_any, take_warnings};
@@ -43,13 +44,9 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "uminus" => negated(arg(0)?),
         "inv" => {
             let m = arg(0)?;
-            let (ny, nu) = size(&m);
-            // MATLAB leaves the states and the equations of the model as they are.
-            let inverted = if m.order() == 0 || ny != nu { inverse(&m)? } else { exchanged(&m) };
-            // With D invertible the inverse has values, which is quicker to find.
-            let regular = (m.e.is_none() && solved(&m.d, &identity(ny))?.is_some()) || is_regular(&inverted);
-            warn_if_infinite(it, which, regular);
-            inverted
+            let inverted = inverted(&m)?;
+            warn_if_infinite(it, which, inverted.is_some());
+            inverted.unwrap_or_else(|| infinite(size(&m), m.ts))
         }
         "transpose" => transposed(&arg(0)?),
         "ctranspose" => adjoint(&arg(0)?)?,
@@ -58,17 +55,26 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "mtimes" => product(&arg(0)?, &arg(1)?)?,
         "mrdivide" | "mldivide" => {
             let (a, b) = (arg(0)?, arg(1)?);
-            let by = inverse(if which == "mrdivide" { &b } else { &a })?;
-            warn_if_infinite(it, which, is_regular(&by));
-            let mut m = if which == "mrdivide" { product(&a, &by)? } else { product(&by, &b)? };
-            if !is_finite(&by.d) {
-                // Not the NaN of an infinite entry times zero.
-                m.d = mapped(&m.d, |_| f64::INFINITY);
-            }
-            m
+            let right = which == "mrdivide";
+            let divisor = if right { &b } else { &a };
+            let inverted = inverted(divisor)?;
+            let regular = inverted.is_some();
+            warn_if_infinite(it, which, regular);
+            let by = inverted.unwrap_or_else(|| infinite(size(divisor), divisor.ts));
+            let m = if right { product(&a, &by)? } else { product(&by, &b)? };
+            if regular { m } else { infinite(size(&m), m.ts) }
         }
         "mpower" => match a.get(1) {
-            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
+            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => {
+                let m = power(&arg(0)?, k.data[0].abs())?;
+                if k.data[0] < 0.0 {
+                    let inverted = inverted(&m)?;
+                    warn_if_infinite(it, "inv", inverted.is_some());
+                    inverted.unwrap_or_else(|| infinite(size(&m), m.ts))
+                } else {
+                    m
+                }
+            }
             _ => return errors::wrong_exponent(),
         },
         "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
@@ -80,7 +86,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
                 Some(m) => m,
                 None => {
                     it.emit_warning(ALGEBRAIC.0.into(), ALGEBRAIC.1.into());
-                    algebraic_loop(&g, &k, sign)?
+                    if g.order() + k.order() == 0 { infinite(size(&g), sample_time(&g, &k)?) } else { algebraic_loop(&g, &k, sign)? }
                 }
             }
         }
@@ -237,6 +243,25 @@ fn repeated(m: &Ss, k: usize) -> Ss {
     Ss { a: diagonal(&m.a), b: diagonal(&m.b), c: diagonal(&m.c), d: diagonal(&m.d), e: m.e.as_ref().map(diagonal), ts: m.ts }
 }
 
+/// What MATLAB gives for the inverse of a model that has none.
+fn infinite((ny, nu): (usize, usize), ts: f64) -> Ss {
+    let none = Matrix::zeros(0, 0);
+    Ss { a: none, b: Matrix::zeros(0, nu), c: Matrix::zeros(ny, 0), d: built(ny, nu, |_, _| C::new(f64::NAN, 0.0)), e: None, ts }
+}
+
+/// The inverse as MATLAB gives it, which leaves the states and the equations of the model as they
+/// are. `None` when the model is singular at every point.
+fn inverted(m: &Ss) -> R<Option<Ss>> {
+    let (ny, nu) = size(m);
+    if m.order() == 0 || ny != nu {
+        return Ok(Some(inverse(m)?).filter(is_regular));
+    }
+    let inverted = exchanged(m);
+    // With D invertible the inverse has values, which is quicker to find.
+    let regular = (m.e.is_none() && solved(&m.d, &identity(ny))?.is_some()) || is_regular(&inverted);
+    Ok(regular.then_some(inverted))
+}
+
 /// The model with u and y exchanged: u = D^-1 (y - C x), or as in `exchanged` when D cannot be
 /// inverted. The inverse of a singular matrix is infinite.
 fn inverse(m: &Ss) -> R<Ss> {
@@ -286,24 +311,17 @@ fn with_algebraic(e: Option<&Matrix>, n: usize, more: usize) -> Matrix {
     blocks(n + more, n + more, &[(0, 0, e.unwrap_or(&identity(n)))])
 }
 
-/// The product of k equal models, whose blocks are the few products B D^j C.
+/// The product of k >= 0 equal models, whose blocks are the few products B D^j C.
 fn power(m: &Ss, k: f64) -> R<Ss> {
     let (ny, nu) = size(m);
     if ny != nu {
         return errors::power_not_square();
     }
-    let inverted;
-    let m = if k < 0.0 {
-        inverted = inverse(m)?;
-        &inverted
-    } else {
-        m
-    };
     let n = m.order();
-    if k.abs() * n.max(1) as f64 > MOST_STATES as f64 {
+    if k * n.max(1) as f64 > MOST_STATES as f64 {
         return rt("The exponent of the model is too large.");
     }
-    let k = k.abs() as usize;
+    let k = k as usize;
     // The powers of D from 0 to k.
     let mut d = vec![identity(ny)];
     for j in 0..k {
@@ -342,20 +360,17 @@ fn adjoint(m: &Ss) -> R<Ss> {
         return Ok(Ss { a: mapped(&a, |v| -v), b: mapped(&b, |v| -v), c, d, e, ts: m.ts });
     }
     let e = e.unwrap_or_else(|| identity(n));
-    // With F = A'^-1 E': B' (E'/z - A')^-1 C' = -B' A'^-1 C' - B' F (z I - F)^-1 A'^-1 C'.
-    if let Some(f) = solved(&a, &blocks(n, n + ny, &[(0, 0, &e), (0, n, &b)]))? {
-        let c = mapped(&c, |v| -v);
-        let (cf, own) = (matmul_any(&c, &columns(&f, 0, n))?, matmul_any(&c, &columns(&f, n, n + ny))?);
-        return Ok(Ss { a: columns(&f, 0, n), b: columns(&f, n, n + ny), c: cf, d: added(&d, &own), e: None, ts: m.ts });
-    }
-    // A pole at z = 0 becomes a derivative. With z x[k] = x[k+1]: A' x[k+1] = E' x[k] - C' u[k],
-    // and the outputs are the states B' x[k+1].
     let nu = m.d.cols();
+    if n == 0 {
+        return Ok(Ss { a, b, c, d, e: None, ts: m.ts });
+    }
+    // With z x[k] = x[k+1]: A' x[k+1] = E' x[k] + C' u[k], and the outputs are -B' x[k+1], which
+    // are more states. A pole at z = 0 becomes a derivative.
     let all = n + nu;
     Ok(Ss {
         a: blocks(all, all, &[(0, 0, &e), (n, n, &identity(nu))]),
-        b: blocks(all, ny, &[(0, 0, &mapped(&b, |v| -v))]),
-        c: blocks(nu, all, &[(0, n, &identity(nu))]),
+        b: blocks(all, ny, &[(0, 0, &b)]),
+        c: blocks(nu, all, &[(0, n, &mapped(&identity(nu), |v| -v))]),
         d,
         e: Some(blocks(all, all, &[(0, 0, &a), (n, 0, &c)])),
         ts: m.ts,
@@ -418,24 +433,27 @@ pub(crate) fn feedback(g: &Ss, k: &Ss, sign: f64) -> R<Option<Ss>> {
     Ok(Some(Ss { a: columns(&x, 0, n), b: columns(&x, n, n + nu), c: columns(&y, 0, n), d: columns(&y, n, n + nu), e, ts }))
 }
 
-/// The same loop with u1 as more states, when `feedback` gives `None`. Its equation is
-/// 0 = u + s D2 C1 x1 + s C2 x2 - (I - s D2 D1) u1.
+/// The same loop when `feedback` gives `None`, with the outputs y and v of both models as more
+/// states: 0 = C1 x1 + D1 (u + s v) - y and 0 = C2 x2 + D2 y - v.
 fn algebraic_loop(g: &Ss, k: &Ss, sign: f64) -> R<Ss> {
     let (ny, nu) = size(g);
     let (n1, n) = (g.order(), g.order() + k.order());
-    let all = n + nu;
+    let (v, all) = (n + ny, n + ny + nu);
+    let negative = |n: usize| mapped(&identity(n), |v| -v);
     let signed = |m: &Matrix| mapped(m, |v| if sign > 0.0 { v } else { -v });
-    let one = identity(nu);
-    let own = added(&signed(&matmul_any(&k.d, &g.d)?), &mapped(&one, |v| -v));
-    let (forward, back) = (matmul_any(&k.b, &g.c)?, signed(&matmul_any(&k.d, &g.c)?));
-    let through = matmul_any(&k.b, &g.d)?;
-    let a = [(0, 0, &g.a), (0, n, &g.b), (n1, 0, &forward), (n1, n1, &k.a), (n1, n, &through), (n, 0, &back), (n, n1, &signed(&k.c)), (n, n, &own)];
+    let (b1, d1) = (signed(&g.b), signed(&g.d));
+    let a = [
+        (0, 0, &g.a), (0, v, &b1),
+        (n1, n1, &k.a), (n1, n, &k.b),
+        (n, 0, &g.c), (n, n, &negative(ny)), (n, v, &d1),
+        (v, n1, &k.c), (v, n, &k.d), (v, v, &negative(nu)),
+    ];
     Ok(Ss {
         a: blocks(all, all, &a),
-        b: blocks(all, nu, &[(n, 0, &one)]),
-        c: blocks(ny, all, &[(0, 0, &g.c), (0, n, &g.d)]),
-        d: Matrix::zeros(ny, nu),
-        e: Some(with_algebraic(joined_e(&[g, k]).as_ref(), n, nu)),
+        b: blocks(all, nu, &[(0, 0, &g.b), (n, 0, &g.d)]),
+        c: blocks(ny, all, &[(0, 0, &g.c), (0, v, &d1)]),
+        d: g.d.clone(),
+        e: Some(with_algebraic(joined_e(&[g, k]).as_ref(), n, ny + nu)),
         ts: sample_time(g, k)?,
     })
 }

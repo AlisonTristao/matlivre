@@ -557,7 +557,7 @@ fn pole_and_zero() {
 #[test]
 fn zeros_of_several_channels() {
     // As recorded from MATLAB in the difftest cases `analysis` and `errors_responses`.
-    holds("lastwarn('');\nM = tf({1 2;3 4},{[1 1] [1 0.5 4];[1 2] [1 3]});\nz = [-2.1881;0.5940+1.1166i;0.5940-1.1166i];\nfor G = {M, zpk(M), ss(M)}\n  assert(norm(zero(G{1})-z) < 1e-4)\nend\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:analysis:zero4'))\n[z,k] = zero(tf({1 2},[1 1]));\nassert(isequal(size(z),[0 1]) && isempty(k))\n");
+    holds("lastwarn('');\nM = tf({1 2;3 4},{[1 1] [1 0.5 4];[1 2] [1 3]});\nz = [-2.1881;0.5940+1.1166i;0.5940-1.1166i];\nfor G = {M, zpk(M), ss(M)}\n  assert(norm(zero(G{1})-z) < 1e-4)\nend\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:analysis:zero4'))\nz = zero(tf({1 2},[1 1]));\nassert(isequal(size(z),[0 1]))\n");
     // Where the value of the model loses rank, for as many inputs as outputs.
     holds("rng(7);\nfor n = [1 4 7]\n  for d = [0 1]\n    G = ss(randn(n)-n*eye(n),randn(n,2),randn(2,n),d*randn(2));\n    z = zero(G);\n    assert(numel(z) == max(0,n-2+2*d))\n    for x = z.'\n      assert(min(svd(evalfr(G,x))) < 1e-11*norm(evalfr(G,x)))\n    end\n  end\nend\n");
     // More outputs than inputs, or more inputs: a common factor is a zero.
@@ -1273,6 +1273,13 @@ fn ss_channels_as_recorded() {
 }
 
 #[test]
+fn ss_descriptor_models_as_recorded() {
+    prints_as_recorded(include_str!("../data/control/ss_descriptor.m"), include_str!("../data/control/ss_descriptor.txt"));
+    // Two dynamic models in an algebraic loop: the outputs of both are states.
+    holds("warning('off','all');\nG = feedback(ss(-1,1,1,1),ss(-2,1,1,-1));\nassert(isequal(G.A,[-1 0 0 -1;0 -2 1 0;1 0 -1 -1;0 1 -1 -1]) && isequal(G.B,[1;0;1;0]) && isequal(G.C,[1 0 0 -1]) && G.D == 1 && isequal(G.E,diag([1 1 0 0])))\n");
+}
+
+#[test]
 fn ss_conversions_keep_the_function() {
     // Real and complex zeros and poles, repeated, at the origin, large and small.
     for z in ["zpk([-1 -2+3i -2-3i],[-1+1i -1-1i -4 -5],3)", "zpk([-1 -2],[1i -1i],-2)", "zpk([1+1i 1-1i],[-3 -3 0],5)", "zpk([],[-1e5 -2e5 -1e5+3e5i -1e5-3e5i],1e18)", "zpk(-1,[-0.5+2i -0.5-2i],7)", "zpk([2i -2i -4 -5],[-1 -2 -6+1i -6-1i],1)", "zpk([1 2i],[3i -1+1i],2-1i)"] {
@@ -1345,8 +1352,8 @@ fn ss_refuses_wrong_input() {
         ("G.foo", "class 'ss'"),
         ("G.Variable", "class 'ss'"),
         ("G.E = [1 2]", "same size"),
-        ("ssdata(ss(tf([1 0],1)))", "E matrix is invertible"),
-        ("ctrb(ss(tf([1 0],1)))", "E matrix is invertible"),
+        ("ssdata(ss(tf([1 0],1)))", "Improper state-space models"),
+        ("ctrb(ss(tf([1 0],1)))", "Improper state-space models"),
         ("G.A = [1 2]", "must be square"),
         ("ss2ss(G,0)", "singular to working precision"),
         ("ss2ss(G,[1 2])", "square invertible matrix"),
@@ -1373,7 +1380,7 @@ fn ss_arithmetic_puts_the_matrices_together() {
     let g = "G = ss(-1,2,3,4); H = ss(-5,6,7,8);\n";
     holds(&format!("{g}S = G+H;\nassert(isequal(S.A,[-1 0;0 -5]) && isequal(S.B,[2;6]) && isequal(S.C,[3 7]) && S.D == 12)\nS = G-H;\nassert(isequal(S.C,[3 -7]) && S.D == -4)\n"));
     holds(&format!("{g}P = G*H;\nassert(isequal(P.A,[-1 14;0 -5]) && isequal(P.B,[16;6]) && isequal(P.C,[3 28]) && P.D == 32)\nassert(isequal(ssdata(series(H,G)),P.A))\n"));
-    holds(&format!("{g}I = inv(G);\nassert(isequal(I.A,[-1 2;3 4]) && isequal(I.B,[0;-1]) && isequal(I.C,[0 1]) && I.D == 0 && isequal(I.E,[1 0;0 0]))\nI = 1/G;\nassert(I.A == -2.5 && I.B == 0.5 && I.C == -0.75 && I.D == 0.25 && isempty(I.E))\nT = G.';\nassert(isequal([T.A T.B T.C T.D],[-1 3 2 4]))\nT = G';\nassert(isequal([T.A T.B T.C T.D],[1 -3 2 4]))\nN = -G;\nassert(isequal([N.A N.B N.C N.D],[-1 2 -3 -4]))\n"));
+    holds(&format!("{g}I = inv(G);\nassert(isequal(I.A,[-1 2;3 4]) && isequal(I.B,[0;-1]) && isequal(I.C,[0 1]) && I.D == 0 && isequal(I.E,[1 0;0 0]))\nD = 1/G;\nassert(isequal(D.A,I.A) && isequal(D.B,I.B) && isequal(D.C,I.C) && D.D == 0 && isequal(D.E,I.E))\nT = G.';\nassert(isequal([T.A T.B T.C T.D],[-1 3 2 4]))\nT = G';\nassert(isequal([T.A T.B T.C T.D],[1 -3 2 4]))\nN = -G;\nassert(isequal([N.A N.B N.C N.D],[-1 2 -3 -4]))\n"));
     // x' = -x + u - 2 y and y = x.
     holds("F = feedback(ss(-1,1,1,0),2);\nassert(isequal([F.A F.B F.C F.D],[-3 1 1 0]))\nF = feedback(ss(-1,1,1,0),2,+1);\nassert(F.A == 1)\nF = feedback(ss(-1,1,1,0),ss(-2,1,1,0));\nassert(isequal(F.A,[-1 -1;1 -2]) && isequal(F.B,[1;0]) && isequal(F.C,[1 0]))\n");
     // A gain adds no states, and no zero is shown as -0.
@@ -1423,7 +1430,7 @@ fn ss_arithmetic_of_several_channels() {
 
 #[test]
 fn ss_arithmetic_with_other_classes() {
-    holds("s = ss(-1,1,1,0);\nfor m = {tf(1,[1 2]), zpk([],-2,1)}\n  for r = {s*m{1}, m{1}*s, s+m{1}, m{1}-s, feedback(m{1},s), series(m{1},s), parallel(s,m{1}), s/tf([1 2],[1 3])}\n    assert(isa(r{1},'ss') && order(r{1}) == 2)\n  end\nend\nassert(abs(dcgain(s*tf(1,[1 2]))-0.5) < 1e-15)\n");
+    holds("s = ss(-1,1,1,0);\nfor m = {tf(1,[1 2]), zpk([],-2,1)}\n  for r = {s*m{1}, m{1}*s, s+m{1}, m{1}-s, feedback(m{1},s), series(m{1},s), parallel(s,m{1})}\n    assert(isa(r{1},'ss') && order(r{1}) == 2)\n  end\nend\nassert(order(s/tf([1 2],[1 3])) == 3)\nassert(abs(dcgain(s*tf(1,[1 2]))-0.5) < 1e-15)\n");
     // Sample times are those of the dynamic model, as for tf.
     holds("G = ss(0.5,1,1,0,0.1);\na = 2*G; b = G+ss(3); c = G*ss(0.5,1,1,0,-1);\nassert(a.Ts == 0.1 && b.Ts == 0.1 && c.Ts == 0.1)\n");
 }
@@ -1549,7 +1556,7 @@ fn improper_models_in_state_space() {
         holds(&format!("Z = {z};\nfor g = {{ss(Z), ss(tf(Z))}}\n  G = g{{1}};\n  assert(order(G) == numel(Z.Z{{1}})+1 && ~isproper(G) && ~isempty(G.E))\n  f = @(x) evalfr(Z,x);\n  at(G,f); at(zpk(G),f); at(tf(G),f);\n  assert(norm(esort(pole(G))-esort(Z.P{{1}}(:))) < 1e-12 && abs(evalfr(G,Inf)) == Inf)\n  [z,k] = zero(G);\n  assert(numel(z) == numel(Z.Z{{1}}) && norm(poly(z)-poly(Z.Z{{1}})) < 1e-10 && abs(k-Z.K) < 1e-13)\nend\n{AT}"));
     }
     // One channel is a derivative, and the others keep their own states.
-    holds(&format!("M = tf({{[1 0] 1;0 [1 2]}},{{1 [1 1];1 [1 3]}});\nG = ss(M);\nassert(order(G) == 4 && ~isproper(G))\nat(G,@(x) evalfr(M,x))\nZ = zpk(G);\nassert(isequal(Z.P,{{zeros(0,1) -1;zeros(0,1) -3}}) && isequal(Z.K,[1 1;0 1]))\nassert(norm(dcgain(G)-[0 1;0 2/3]) < 1e-15 && isequal(evalfr(G,Inf),[Inf 0;0 1]))\n{AT}"));
+    holds(&format!("M = tf({{[1 0] 1;0 [1 2]}},{{1 [1 1];1 [1 3]}});\nG = ss(M);\nassert(order(G) == 4 && ~isproper(G))\nat(G,@(x) evalfr(M,x))\nZ = zpk(G);\nassert(isequal(Z.P,{{zeros(0,1) -1;zeros(0,1) -3}}) && isequal(Z.K,[1 1;0 1]))\nassert(norm(dcgain(G)-[0 1;0 2/3]) < 1e-15 && isequal(evalfr(G,Inf),Inf(2)))\n{AT}"));
 }
 
 #[test]

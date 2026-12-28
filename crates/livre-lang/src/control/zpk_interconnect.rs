@@ -51,7 +51,12 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
             if is_finite { product(&a, &b)? } else { infinite(product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?) }
         }
         "mpower" => match a.get(1) {
-            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(arg(0)?, k.data[0])?,
+            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => {
+                let m = arg(0)?;
+                let base = if k.data[0] < 0.0 { inverse(m)? } else { m };
+                warn_if_infinite(it, "inv", base.is_finite());
+                if base.is_finite() { power(base, k.data[0].abs())? } else { base }
+            }
             _ => return errors::wrong_exponent(),
         },
         "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
@@ -223,15 +228,14 @@ fn inverse(mut m: Zpk) -> R<Zpk> {
 
 fn infinite((ny, nu): (usize, usize), (variable, ts): (Variable, f64)) -> Zpk {
     let n = ny * nu;
-    Zpk { ny, nu, z: vec![Vec::new(); n], p: vec![Vec::new(); n], k: vec![C::new(f64::INFINITY, 0.0); n], variable, ts }
+    Zpk { ny, nu, z: vec![Vec::new(); n], p: vec![Vec::new(); n], k: vec![C::new(f64::NAN, 0.0); n], variable, ts }
 }
 
-fn power(m: Zpk, k: f64) -> R<Zpk> {
-    if m.ny != m.nu {
+fn power(base: Zpk, k: f64) -> R<Zpk> {
+    if base.ny != base.nu {
         return errors::power_not_square();
     }
-    let base = if k < 0.0 { inverse(m)? } else { m };
-    let times = k.abs() as usize;
+    let times = k as usize;
     if base.is_siso() {
         let gain = (0..times).fold(ONE, |v, _| v.mul(base.k[0]));
         return Ok(Zpk { z: vec![base.z[0].repeat(times)], p: vec![base.p[0].repeat(times)], k: vec![gain], ..base });

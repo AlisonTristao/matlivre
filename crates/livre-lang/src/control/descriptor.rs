@@ -11,7 +11,7 @@ use super::model::Ss;
 use super::ss_interconnect::{blocks, identity};
 use super::statespace::Num;
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::value::Matrix;
 use std::borrow::Cow;
 
@@ -33,14 +33,14 @@ pub(crate) fn explicit(m: &Ss) -> R<Explicit<'_>> {
     }
 }
 
-/// The same model without E, or an error when E is singular.
+/// The same model without E, or an error when it has derivatives of the input.
 pub(crate) fn without_e(m: &Ss) -> R<Cow<'_, Ss>> {
     if m.e.is_none() {
         return Ok(Cow::Borrowed(m));
     }
     let x = explicit(m)?;
-    if x.model.order() < m.order() {
-        return rt("This needs a model whose E matrix is invertible.");
+    if !x.derivatives.is_empty() {
+        return rt_id("Control:ltiobject:ssdata1", "Improper state-space models (models with infinite gain at s,z=Inf) do not have an explicit representation. Use the \"dssdata\" command to retrieve their descriptor representation.");
     }
     Ok(x.model)
 }

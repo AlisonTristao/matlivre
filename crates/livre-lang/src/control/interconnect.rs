@@ -71,7 +71,12 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
             if is_finite { product(&a, &b)? } else { infinite(product_size((a.ny, a.nu), (b.ny, b.nu))?, domain(a.setting(), b.setting())?)? }
         }
         "mpower" => match a.get(1) {
-            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => power(&arg(0)?, k.data[0])?,
+            Some(Value::Num(k)) if k.is_scalar() && !k.is_complex() && k.data[0].fract() == 0.0 => {
+                let m = arg(0)?;
+                let inverted = if k.data[0] < 0.0 { inverse(&m)? } else { m };
+                warn_if_infinite(it, "inv", inverted.is_finite());
+                if inverted.is_finite() { power(&inverted, k.data[0].abs())? } else { inverted }
+            }
             _ => return errors::wrong_exponent(),
         },
         "series" => series(&arg(0)?, &arg(1)?, &a[2..])?,
@@ -219,7 +224,7 @@ fn inverse(m: &Tf) -> R<Tf> {
 }
 
 fn infinite((ny, nu): Size, (variable, ts): (Variable, f64)) -> R<Tf> {
-    Tf::new(ny, nu, vec![vec![C::new(f64::INFINITY, 0.0)]; ny * nu], vec![vec![ONE]; ny * nu], variable, ts)
+    Tf::new(ny, nu, vec![vec![C::new(f64::NAN, 0.0)]; ny * nu], vec![vec![ONE]; ny * nu], variable, ts)
 }
 
 /// The size of a product, where a model of one channel multiplies every entry.
@@ -235,10 +240,9 @@ fn power(m: &Tf, k: f64) -> R<Tf> {
     if m.ny != m.nu {
         return errors::power_not_square();
     }
-    let base = if k < 0.0 { inverse(m)? } else { m.clone() };
     let mut out = build(m.ny, m.nu, (m.variable, m.ts), |i, j| (vec![if i == j { ONE } else { ZERO }], vec![ONE]))?;
-    for _ in 0..k.abs() as usize {
-        out = product(&out, &base)?;
+    for _ in 0..k as usize {
+        out = product(&out, m)?;
     }
     Ok(out)
 }

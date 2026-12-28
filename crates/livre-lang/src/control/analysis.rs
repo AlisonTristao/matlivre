@@ -9,7 +9,7 @@ use super::transmission::transmission_zeros;
 use crate::builtins::{m_arg, Ret};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
-use crate::error::{rt, LangError};
+use crate::error::{rt, rt_id, LangError};
 use crate::interp::{Interpreter, OutputKind};
 use crate::signal::poly::{col_value, polyval_c, real_col, roots_matlab};
 use crate::value::*;
@@ -65,7 +65,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
     }
     match which {
         "pole" => Ok(vec![col_value(&all_poles(m)?)]),
-        "zero" => zero(it, m),
+        "zero" => zero(it, m, nargout),
         "dcgain" => match m {
             Model::Ss(m) => Ok(vec![Value::Num(statespace::dc_gain(m)?)]),
             m => Ok(vec![each_channel(m, |n, d, ts| dc_gain(n, d, ts), factored_dc_gain)]),
@@ -118,15 +118,18 @@ pub(crate) fn is_stable(poles: &[C], ts: f64) -> bool {
 
 /// `[z,gain] = zero(G)`: the gain is the one of the zero-pole-gain form. A model with several
 /// inputs or outputs has transmission zeros instead, and no gain.
-fn zero(it: &mut Interpreter, m: &Model) -> R<Vec<Value>> {
+fn zero(it: &mut Interpreter, m: &Model, nargout: usize) -> R<Vec<Value>> {
     if m.size() != (1, 1) {
+        if nargout > 1 {
+            return rt_id("Control:analysis:zero3", "The second output argument (gain) of the \"zero\" command is only available for SISO models.");
+        }
         it.emit_warning("Use TZERO to compute the transmission zeros of a SISO or MIMO model.".into(), "Control:analysis:zero4".into());
         let z = match m {
             Model::Tf(m) => transmission_zeros(&statespace::from_tf(m)?),
             Model::Zpk(m) => transmission_zeros(&statespace::from_zpk(m)?),
             Model::Ss(m) => transmission_zeros(m),
         };
-        return Ok(vec![col_value(&z?), Value::empty()]);
+        return Ok(vec![col_value(&z?)]);
     }
     let (zeros, gain) = match m {
         Model::Tf(m) => (col_value(&roots_matlab(&m.num[0])?), leading(&m.num[0]).div(leading(&m.den[0]))),
