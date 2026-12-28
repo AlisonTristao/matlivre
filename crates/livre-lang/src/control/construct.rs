@@ -14,14 +14,28 @@ type R<T> = Result<T, LangError>;
 
 pub const NAMES: &[&str] = &["tf", "zpk", "ss"];
 
-pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
+pub fn call(it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> Ret {
     if nargout > 1 {
         return rt("Too many output arguments.");
     }
+    // Converting a model with complex coefficients gives no warning.
+    let is_new = !matches!(a.first(), Some(Value::Object(_)));
     one(match name {
-        "zpk" => zpk_value(&zpk(a)?),
+        "zpk" => {
+            let m = zpk(a)?;
+            if is_new && !m.is_real() {
+                it.raise_warning("This zpk model has a complex gain or some complex zeros or poles that do not come in conjugate pairs.".into(), "Control:ltiobject:ZPKComplex".into())?;
+            }
+            zpk_value(&m)
+        }
         "ss" => ss_value(&ss(a)?),
-        _ => to_value(&tf(a)?),
+        _ => {
+            let m = tf(a)?;
+            if is_new && !m.is_real() {
+                it.raise_warning("The numerator or denominator of this transfer function has complex-valued coefficients.".into(), "Control:ltiobject:TFComplex".into())?;
+            }
+            to_value(&m)
+        }
     })
 }
 

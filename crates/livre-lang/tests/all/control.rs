@@ -708,6 +708,23 @@ fn zpk_display_of_factors() {
     assert_eq!(first_lines("zpk([],[1+2i -3],1)")[2], "(s-(1+2i)) (s+3)");
 }
 
+// The warnings of the cases `tf_display` and `zpk_display`, recorded in MATLAB R2026b.
+#[test]
+fn complex_coefficients_give_a_warning() {
+    let warnings = |src: &str| {
+        let mut it = Interpreter::new();
+        it.run_source(src).unwrap();
+        it.take_outputs().into_iter().filter_map(|o| if let OutputKind::Warning(w) = o.kind { Some(w) } else { None }).collect::<Vec<_>>()
+    };
+    let last = |src: &str, id: &str| holds(&format!("warning('off','all');\n{src};\n[~,id] = lastwarn;\nassert(strcmp(id,'{id}'))\n"));
+    assert_eq!(warnings("G = tf([1i 1],[1 2+3i]);"), ["The numerator or denominator of this transfer function has complex-valued coefficients."]);
+    assert_eq!(warnings("G = zpk(1i,[-1 -2i],1);"), ["This zpk model has a complex gain or some complex zeros or poles that do not come in conjugate pairs."]);
+    last("G = tf(1i,1)", "Control:ltiobject:TFComplex");
+    last("G = zpk([],[],1i)", "Control:ltiobject:ZPKComplex");
+    // Conjugate pairs have real coefficients.
+    assert!(warnings("G = zpk([1i -1i],-1,1); H = tf(G); K = tf(1,[1 2]);").is_empty());
+}
+
 // These texts are those of the cases `zpk_display` and `zpk_properties`, recorded in MATLAB R2026b.
 #[test]
 fn zpk_display_of_complex_roots_and_zero_gains() {
