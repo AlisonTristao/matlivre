@@ -1,6 +1,7 @@
 %% Control systems
 % A DC motor, from the voltage (V) to the speed (rad/s): the model, its analysis, a PI
-% controller and the time responses. Run everything with F5.
+% controller, the time and frequency responses, and the zpk and state-space forms. Run
+% everything with F5.
 
 %% The plant
 J = 0.01; b = 0.1; K = 0.01; R = 1; L = 0.5;
@@ -93,6 +94,21 @@ y = lsim(T, u, t);
 largest_speed = max(y)
 lsim(T, u, t)
 
+%% Frequency response
+bode(G, T, 'r--')
+legend('motor', 'motor with PI')
+grid on
+[mag, phase] = bode(G, 1)
+motor_bandwidth = bandwidth(G)
+controlled_bandwidth = bandwidth(T)
+
+%% Nyquist diagram of the open loop
+nyquist(C*G)
+
+%% Stability margins
+[Gm, Pm, Wcg, Wcp] = margin(C*G)
+margin(C*G)
+
 %% A discrete-time model
 D = tf([0.06 0.05], [1 -1.56 0.67], 0.05)
 damp(D)
@@ -105,7 +121,38 @@ gains = dcgain(M)
 transposed = size(M.')
 step(M, 10)
 
+%% Zeros, poles and gain
+Gz = zpk(G)
+Z1 = zpk(-3, [-1 -2], 4)
+[zeros_of_Z1, poles_of_Z1, gain_of_Z1] = zpkdata(Z1, 'v')
+back_to_tf = tf(Z1)
+factored_product = Gz*Z1
+
+%% State-space model
+% The states are the speed (rad/s) and the current (A).
+Gs = ss([-b/J K/J; -K/L -R/L], [0; 1/L], [1 0], 0)
+[As, Bs, Cs, Ds] = ssdata(Gs)
+same_function = tf(Gs)
+from_tf = ss(G)
+current_in_mA = ss2ss(Gs, diag([1 1000]))
+
+%% Operations with state-space models
+% The result is a state-space model, also when the other model is a tf.
+Ts = feedback(C*Gs, 1)
+states_of_loop = order(Ts)
+[y, t, x] = step(Gs, 3);
+plot(t, x)
+legend('speed (rad/s)', 'current (A)')
+xlabel('Time (seconds)')
+grid on
+
+%% Response to an initial state
+% The motor turns at 10 rad/s when the voltage is cut.
+initial(Gs, [10; 0], 1)
+grid on
+
 %% Controllability and observability
 Am = [0 1; -2 -3]; Bm = [0; 1]; Cm = [1 0];
 controllable = rank(ctrb(Am, Bm)) == 2
 observable = rank(obsv(Am, Cm)) == 2
+motor_controllable = rank(ctrb(Gs)) == order(Gs)
