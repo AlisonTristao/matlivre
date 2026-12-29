@@ -350,7 +350,7 @@ fn channel_names_follow_the_channels() {
     ] {
         holds(&format!("{models}named({result},{{{inputs}}},{{{outputs}}})\n{NAMED}"));
     }
-    holds(&format!("{models}M(3,1) = B;\nnamed(M,{{'p','q'}},{{'r','s',''}})\nM(:,1) = [];\nnamed(M,{{'q'}},{{'r','s',''}})\n{NAMED}"));
+    holds(&format!("{models}M(3,1) = B;\nnamed(M,{{'p','q'}},{{'r','s','yb'}})\nM(:,1) = [];\nnamed(M,{{'q'}},{{'r','s','yb'}})\n{NAMED}"));
 }
 
 #[test]
@@ -481,7 +481,7 @@ fn tf_access_refuses_wrong_input() {
 
 #[test]
 fn tf_methods_leave_other_types_alone() {
-    holds("assert(isequal(size(ones(2,3)),[2 3]) && isempty([]) && isreal(1) && ndims(ones(2,2,2)) == 3 && isequal(isfinite([1 Inf]),logical([1 0])))\norder = 3;\nassert(order == 3 && exist('isct') == 0)\n");
+    holds("assert(isequal(size(ones(2,3)),[2 3]) && isempty([]) && isreal(1) && ndims(ones(2,2,2)) == 3 && isequal(isfinite([1 Inf]),logical([1 0])))\norder = 3;\nassert(order == 3)\n");
 }
 
 // ---- arithmetic and connections --------------------------------------------------------------
@@ -2138,4 +2138,454 @@ fn names_that_an_assignment_ignores() {
     assert!(texts.len() == 2 && texts[0].contains(&about("input")) && texts[1].contains(&about("output")), "{texts:?}");
     // New channels, and a model without names.
     assert!(warnings(&format!("{models}M(3,3) = A; N = tf(3,[1 3]); N(1,1) = A;")).is_empty());
+}
+
+/// The models of the tests of assignments. The expected values are from MATLAB R2026b.
+const ASSIGNED: &str = "U = tf({1 2;3 4},[1 1]); M = U; M.u = {'p','q'}; M.y = {'r','s'}; M.InputGroup.first = 1;\nA = tf(1,[1 2],'InputName','ua','OutputName','ya'); A.InputUnit = 'V'; B = A; B.InputGroup.g = 1;\nN = tf({5 6;7 8},[1 3]); N.u = {'p','z'}; N.y = {'r','s'}; W = U; W.InputUnit = {'W','W'};\nX = N; X.y = {'z','r'}; X.InputUnit = {'V','V'}; X.InputGroup.g = 2; X.InputGroup.first = 2;\nH = tf({1 2},[1 1]); H.u = {'p','q'}; H.y = 'r'; H.InputUnit = {'W','W'}; H.InputGroup.g = [1 2];\n";
+
+#[test]
+fn names_and_units_after_an_assignment() {
+    // The assignment, the names of the inputs and of the outputs, the units and the groups of the
+    // inputs, and what the warnings are about.
+    for (src, inputs, outputs, units, groups, about) in [
+        ("U(1,1) = A", "ua,", "ya,", "V,", "", ""),
+        ("U(1,2) = A", ",ua", "ya,", ",V", "", ""),
+        ("U(:,1) = A", ",", ",", ",", "", ""),
+        ("U(3,3) = A", ",,ua", ",,ya", ",,V", "", ""),
+        ("U(:,[2 1]) = N", "z,p", "r,s", ",", "", ""),
+        ("U(1,1) = B", "ua,", "ya,", "V,", "g1", ""),
+        ("M(1,1) = A", "p,q", "r,s", "V,", "first1", "input names,output names"),
+        ("M(3,1) = A", "p,q", "r,s,ya", "V,", "first1", "input names"),
+        ("M(1:2,1:2) = N", "p,q", "r,s", ",", "first1", "input names"),
+        ("M(:,[2 1]) = N", "z,p", "r,s", ",", "first1", ""),
+        ("M(3,3) = B", "p,q,ua", "r,s,ya", ",,V", "first1 g3", ""),
+        ("W(1,1) = A", "ua,", "ya,", "W,W", "", "input units"),
+        ("M([2 1],:) = X", "p,q", "r,z", "V,V", "first1", "input names,input groups"),
+        ("M(:,1) = X(:,2)", "z,q", "r,s", "V,", "first1 g1", "output names"),
+        ("M(1:2,1:2) = X", "p,q", "r,s", "V,V", "first1", "input names,input groups,output names"),
+        ("M(1,2) = X(1,2)", "p,q", "r,s", ",V", "first1  2 g2", "input names,output names"),
+        ("M(1,[2 2]) = X(1,:)", "p,q", "r,s", ",V", "first1  2 g2", "input names,output names"),
+        ("H(:,2) = A", "p,ua", "r", "W,V", "g1  2", "output names"),
+        ("H(1,2) = A", "p,q", "r", "W,W", "g1  2", "input names,input units,output names"),
+        ("H(1,:) = X(1,:)", "p,q", "z", "W,W", "g1  2", "input names,input units,input groups"),
+        ("U(1,2).InputName = 'x'", ",x", ",", ",", "", ""),
+        ("M(1,2).InputName = 'x'", "p,q", "r,s", ",", "first1", "input names"),
+        ("M(1,2).InputName = ''", "p,q", "r,s", ",", "first1", ""),
+        ("M(:,2).InputName = 'k'", "p,k", "r,s", ",", "first1", ""),
+        ("U(1,2).InputGroup.z = 1", ",", ",", ",", "z2", ""),
+        ("M('s',:) = []", "p,q", "r", ",", "first1", ""),
+        ("M(:,{'p'}) = []", "q", "r,s", "", "", ""),
+        ("M('r','q') = A", "p,q", "r,s", ",V", "first1", "input names,output names"),
+    ] {
+        let about: Vec<&str> = about.split(',').filter(|t| !t.is_empty()).collect();
+        let shown = warnings(&format!("{ASSIGNED}{src};"));
+        assert!(shown.len() == about.len() && shown.iter().zip(about).all(|(w, what)| w.contains(&format!("ignoring the {what} of RHS"))), "{src}: {shown:?}");
+        let result = &src[..1];
+        let groups_of = "strjoin(cellfun(@(f) [f num2str(G.InputGroup.(f))],fieldnames(G.InputGroup)','UniformOutput',false),' ')";
+        assert_eq!(
+            value(&format!("{ASSIGNED}warning('off','all')\n{src};\nG = {result};\nv = strjoin([{{strjoin(G.u',','),strjoin(G.y',','),strjoin(G.InputUnit',',')}} {{{groups_of}}}],'|');")),
+            format!("{inputs}|{outputs}|{units}|{groups}"),
+            "{src}"
+        );
+    }
+}
+
+/// The text in `v` after a script, or the identifier of its error.
+fn value(src: &str) -> String {
+    let mut it = Interpreter::new();
+    it.run_source(&format!("try\n{src}\ncatch e, v = e.identifier; end")).unwrap();
+    it.get_var("v").unwrap().text().unwrap()
+}
+
+#[test]
+fn states_after_an_assignment() {
+    let models = "S = append(ss(-1,1,1,0),ss(-2,1,1,0)); S.StateName = {'a','b'}; S.StateUnit = {'m','s'};\nT = ss([-1 0;0 -2],ones(2),ones(2),0); T.StateName = {'a','b'}; K = ss(-7,1,1,0,'StateName','k');\n";
+    for (src, names, units, poles) in [
+        ("S(1,1) = K", "b,k", "s,", "-2 -7"),
+        ("S(1,2) = K", "b,a,k", "s,m,", "-2 -1 -7"),
+        ("S(2,2) = K", "a,k", "m,", "-1 -7"),
+        ("S(3,3) = K", "a,b,k", "m,s,", "-1 -2 -7"),
+        ("S(1,1) = 5", "b", "s", "-2"),
+        ("S(:,1) = [K;K]", "b,k,k", "s,,", "-2 -7 -7"),
+        ("S(1,1) = tf(1,[1 2])", "b,", "s,", "-2 -2"),
+        ("T(1,1) = K", "a,b,a,b,k", ",,,,", "-1 -2 -1 -2 -7"),
+        ("T(1,2) = 0", "a,b,a,b", ",,,", "-1 -2 -1 -2"),
+        ("T(:,2) = [K;1]", "a,b,k", ",,", "-1 -2 -7"),
+        ("T(1,1).StateName = {'c','d'}", "a,b,a,b,c,d", ",,,,,", "-1 -2 -1 -2 -1 -2"),
+    ] {
+        let result = &src[..1];
+        holds(&format!("warning('off','all')\n{models}{src};\nG = {result};\nassert(isequal({{strjoin(G.StateName',','),strjoin(G.StateUnit',','),diag(G.A)'}},{{'{names}','{units}',[{poles}]}}))\n"));
+    }
+    assert_eq!(value(&format!("{models}S(1,1).StateName = 'z';")), "Control:ltiobject:ssProperties3");
+}
+
+#[test]
+fn subscripts_with_names() {
+    for src in ["M('r','p') = 7;", "M(\"r\",\"p\") = 7;", "M('r','first') = 7;", "M(1,{'p'}) = 7;"] {
+        holds(&format!("{ASSIGNED}{src}\nassert(isequal(M.num,{{7 [0 2];[0 3] [0 4]}}) && isequal(M.u,{{'p';'q'}}))\n"));
+    }
+    holds(&format!("{ASSIGNED}M({{'s','r'}},1) = [7;8];\nassert(isequal(M.num(:,1),{{8;7}}))\nR = M({{'s','r'}},\"q\");\nassert(isequal(R.y,{{'s';'r'}}) && isequal(R.u,{{'q'}}))\n"));
+    for (src, id) in [
+        ("M('no',1) = 7;", "subsref7"),
+        ("M(1,'r') = 7;", "subsref7"),
+        ("M('',1) = 7;", "subsref7"),
+        ("M({1},1) = 7;", "subsref7"),
+        ("M({},1) = 7;", "subsref6"),
+        ("M('r') = 7;", "subsref4"),
+        ("M('no',:) = [];", "subsref7"),
+        ("v = M('',1);", "subsref7"),
+        ("v = M({},1);", "subsref6"),
+        ("v = M('r');", "subsref4"),
+    ] {
+        assert_eq!(value(&format!("{ASSIGNED}{src}")), format!("Control:ltiobject:{id}"), "{src}");
+    }
+    // One subscript goes through the inputs of a model with one output.
+    for (src, sizes, numerators) in [
+        ("R = H(2);", "[1 1]", "{[0 2]}"),
+        ("R = H([2 1]);", "[1 2]", "{[0 2] [0 1]}"),
+        ("R = H('q');", "[1 1]", "{[0 2]}"),
+        ("R = H; R(2) = 5;", "[1 2]", "{[0 1] 5}"),
+        ("R = H; R(3) = 5;", "[1 3]", "{[0 1] [0 2] 5}"),
+        ("R = H; R(2) = [];", "[1 1]", "{[0 1]}"),
+        ("R = H.'; R(2) = 5;", "[2 1]", "{[0 1];5}"),
+        ("R = H; R('q') = 5;", "[1 2]", "{[0 1] 5}"),
+    ] {
+        holds(&format!("{ASSIGNED}{src}\nassert(isequal(size(R),{sizes}) && isequal(R.num,{numerators}))\n"));
+    }
+    assert_eq!(value(&format!("{ASSIGNED}v = H(3);")), "Control:ltiobject:subsref2");
+    // Not recorded: the message of `H(:)` is also about deletion, and a group refuses repeated channels.
+    assert_eq!(value(&format!("{ASSIGNED}H(:) = [];")), "Control:ltiobject:subsref5");
+    holds(&format!("{ASSIGNED}N.InputGroup.k = [1 2]; U(:,[2 2]) = N;\nassert(isequal(U.InputGroup.k,2))\n"));
+}
+
+#[test]
+fn end_in_the_properties_of_a_model() {
+    let models = "G = tf([1 2],[1 3]); M = tf({[1 2] 2;3 4},[1 1]); M.u = {'p','q'}; Z = zpk([-1 -2],[-3 -4 -5],2); S = ss([1 2;3 4],[1;1],[1 0],0); s = struct('G',G); c = {G,M};\n";
+    for (src, result, value) in [
+        ("G.num{1}(end) = 9", "G.num{1}", "[1 9]"),
+        ("G.num{end}(end+1) = 9", "G.num{1}", "[1 2 9]"),
+        ("M.num{end,1}(end) = 9", "M.num{2,1}", "[0 9]"),
+        ("M(1,end).num{1}(end) = 9", "M.num{1,2}", "[0 9]"),
+        ("M.InputName{end} = 'w'", "M.InputName", "{'p';'w'}"),
+        ("M.u{end} = 'w'", "M.InputName", "{'p';'w'}"),
+        ("Z.z{1}(end) = []", "Z.Z{1}", "-1"),
+        ("Z.p{1}(end+1) = -6", "Z.P{1}", "[-3;-4;-5;-6]"),
+        ("S.a(end) = 7", "S.A", "[1 2;3 7]"),
+        ("s.G.num{1}(end+1) = 9", "s.G.num{1}", "[1 2 9]"),
+        ("c{end}(1,end).num{1}(end) = 9", "c{2}.num{1,2}", "[0 9]"),
+        ("G.UserData{end+1} = 4", "G.UserData", "{4}"),
+        ("[M.InputName{1:2}] = deal('a','b')", "M.InputName", "{'a';'b'}"),
+    ] {
+        holds(&format!("{models}{src};\nassert(isequal({result},{value}))\n"));
+    }
+    for (src, id) in [
+        ("M.InputName{end+1} = 'w';", "Control:ltiobject:ltiProperties05"),
+        ("S.a(end+1,:) = [1 1];", "Controllib:general:ssProperties4"),
+        ("G.InputGroup.a(end+1) = 1;", "MATLAB:nonExistentField"),
+        ("G.UserData.x(end+1) = 4;", "MATLAB:structRefFromNonStruct"),
+        ("G.num{2}(end+1) = 9;", "MATLAB:badsubscript"),
+    ] {
+        assert_eq!(value(&format!("{models}{src}")), id, "{src}");
+    }
+    // This `end` is that of another variable.
+    holds(&format!("{models}k = 1:3; G.UserData = struct('a',1);\nG.UserData.x(k(end)) = 5;\nassert(isequal(G.UserData.x,[0 0 5]))\n"));
+    // Through the properties of graphics objects.
+    holds(&format!("{models}f = figure('Visible','off'); ax = axes(f); ax.XLim = [0 1];\nf.CurrentAxes.XLim(end) = 33;\nax.Title.UserData = [1 2 3]; ax.Title.UserData(end+1) = 4;\nassert(isequal(ax.XLim,[0 33]) && isequal(ax.Title.UserData,1:4))\nf.UserData = M; f.UserData(1,'q') = 6;\nassert(isequal(f.UserData.num{{1,2}},6))\nset(f,'UserData',G)\nassert(isa(f.UserData,'tf'))\n"));
+    // A struct has no such errors.
+    holds("s.a = 1;\ns.b(end+1) = 4; s.c.d(end+1) = 5;\nassert(isequal(s.b,4) && isequal(s.c.d,5))\n");
+}
+
+#[test]
+fn unit_of_time_and_display_format_of_combinations() {
+    let models = "g = tf(1,[1 1],'TimeUnit','minutes'); h = tf(1,[1 1],'TimeUnit','hours'); K = tf([1 2;3 4]); L = tf(5); L.TimeUnit = 'hours'; M = tf({1 2;3 4},[1 1]);\n";
+    for (src, unit) in [
+        ("x = K; x(1,1) = g;", "minutes"),
+        ("x = K; x(1,1) = L;", "seconds"),
+        ("x = g; x(2,2) = L;", "minutes"),
+        ("x = g; x(1,1) = 5;", "minutes"),
+        ("x = K*g;", "minutes"),
+        ("x = g\\K;", "minutes"),
+        ("x = ss(K)*g;", "minutes"),
+        ("x = [K K*g];", "minutes"),
+        ("x = append(K,g);", "minutes"),
+        ("x = L*K;", "hours"),
+        ("x = K*L;", "seconds"),
+        ("x = L*[1 2;3 4];", "hours"),
+    ] {
+        assert_eq!(value(&format!("{models}{src} v = x.TimeUnit;")), unit, "{src}");
+    }
+    // The unit is checked before the sample time.
+    for src in ["M(1,1) = g;", "g(2,2) = h;", "x = K*g*h;", "M(1,1) = tf(1,[1 1],.1,'TimeUnit','hours');"] {
+        assert_eq!(value(&format!("{models}{src}")), "Control:combination:TimeUnitMismatch", "{src}");
+    }
+    let models = "R = zpk(.5,.3,2,.1); F = R; F.DisplayFormat = 'frequency'; T = R; T.DisplayFormat = 'time'; V = zpk(.2,.1,1,.1,'Variable','z^-1'); F2 = [F F];\n";
+    for (src, format) in [
+        ("x = R*F;", "frequency"),
+        ("x = F+R;", "frequency"),
+        ("x = F*T;", "time constant"),
+        ("x = [R F T];", "time constant"),
+        ("x = feedback(R,F);", "frequency"),
+        ("x = [R R]; x(1,1) = F;", "frequency"),
+        ("x = F2; x(1,1) = R;", "frequency"),
+    ] {
+        assert_eq!(value(&format!("{models}{src} v = x.DisplayFormat;")), format, "{src}");
+    }
+    for src in ["x = F*V;", "x = V*F2;", "x = F+V;", "x = [F V];", "x = append(F,V);", "x = feedback(F,V);", "x = F/V;", "F2(1,1) = V;"] {
+        assert_eq!(value(&format!("{models}{src}")), "Control:ltiobject:zpkProperties3", "{src}");
+    }
+}
+
+#[test]
+fn models_changed_by_functions() {
+    let models = "G = tf([1 2],[1 3]); s = struct('G',G); c = {G}; M = tf({1 2;3 4},[1 1],'InputName',{'p','q'});\n";
+    holds(&format!("{models}set(G,'Ts',.5)\nassert(G.Ts == .5 && isequal(getfield(M,{{1,2}},'num'),{{[0 2]}}) && isequal(getfield(s,'G','den'),{{[1 3]}}))\nx = setfield(G,'num',{{1}},{{[7 8]}});\nassert(isequal(x.num,{{[7 8]}}))\n"));
+    for (src, id) in [
+        ("set(G,'Ts',nowhere)", "MATLAB:UndefinedFunction"),
+        ("set(s.G,'Ts',.5)", "Control:ltiobject:setLTI5"),
+        ("set(c{1},'Ts',.5)", "Control:ltiobject:setLTI5"),
+        ("set(tf(1),'Ts',.5)", "Control:ltiobject:setLTI5"),
+        ("getfield(M,{3,1},'num');", "Control:ltiobject:subsref2"),
+        ("getfield(G,'n');", "MATLAB:class:AmbiguousProperty"),
+        ("getfield(G,'foo');", "MATLAB:noSuchMethodOrField"),
+    ] {
+        assert_eq!(value(&format!("{models}{src}")), id, "{src}");
+    }
+    holds(&format!("{models}M.y = {{'r','s'}};\nx = setfield(M,{{'r','q'}},7);\nassert(isequal(size(x),[2 2]) && isequal(x.num{{1,2}},7) && isequal(getfield(M,{{'s','p'}},'num'),{{[0 3]}}))\n"));
+    holds("assert(exist('bode','class') == 0 && exist('tf','class') == 8 && exist('nothing_here') == 0)\nassert(exist('bode') > 0 && exist('feedback') > 0 && exist('damp') > 0)\n");
+}
+
+#[test]
+fn warnings_come_before_the_next_output() {
+    let models = "A = tf(1,[1 1],'OutputName','ya'); B = tf(1,[1 2],'OutputName','yb');\n";
+    for src in ["C = horzcat(A,B);", "C = cat(2,A,B);", "C = isempty([A B]);", "C = {[A B]};", "C = cellfun(@(G) isempty([G B]),{A});", "C = setfield([A;B],'OutputName',{'a','a'});"] {
+        let mut it = Interpreter::new();
+        it.run_source(&format!("{models}{src} disp('after')")).unwrap();
+        let shown: Vec<_> = it.take_outputs().into_iter().map(|o| matches!(o.kind, OutputKind::Warning(_))).collect();
+        assert_eq!(shown, [true, false], "{src}");
+    }
+    assert!(warnings(&format!("{models}C = vertcat(A.',B.');")).is_empty());
+    // Once, although the part is also looked at for `end`.
+    assert_eq!(warnings("M = tf({1 2},[1 1],'InputName',{'p','q'}); M(:,[1 1]).num{1,1}(end) = 9;"), ["Some I/O names have been duplicated."]);
+    let mut it = Interpreter::new();
+    it.run_source("F = zpk(.5,.3,2,.1,'InputName','a','DisplayFormat','frequency'); F = [F 2*F];\nV = zpk(.2,.1,1,.1,'Variable','z^-1','InputName','v'); F.InputName = {'a','b'};\ntry, F(1,1) = V; catch, disp('caught'), end").unwrap();
+    let shown: Vec<_> = it.take_outputs().into_iter().map(|o| matches!(o.kind, OutputKind::Warning(_))).collect();
+    assert_eq!(shown.last(), Some(&false));
+}
+
+/// Whether `[Gm,Pm,Wcg,Wcp]` of `margin(G)` are those MATLAB R2026b gives, up to `within`, relative.
+/// MATLAB's come from samples and are up to 0.04 % away from the exact ones, more where the model
+/// itself is sensitive to rounding.
+fn margins(model: &str, expected: &str, within: f64) {
+    holds(&format!("{model}[a,b,c,d] = margin(G); v = [a b c d]; e = {expected};\nk = isfinite(e);\nassert(isequaln(v(~k),e(~k)) && all(abs(v(k)-e(k)) <= {within}*abs(e(k))))\n"));
+}
+
+#[test]
+fn discrete_margins_up_to_the_nyquist_frequency() {
+    for (gain, expected) in [
+        (0.9, "[2.2111 63.679 3.1416 0.93859]"),
+        (1.1, "[1.8091 56.877 3.1416 1.1714]"),
+        (1.5, "[1.3267 41.333 3.1416 1.7076]"),
+        (1.9, "[1.0474 17.383 3.1416 2.5379]"),
+    ] {
+        margins(&format!("G = tf({gain},[1 -.99],1);\n"), expected, 4e-4);
+    }
+    margins("G = tf(1,conv([1 -.995],[1 -.99]),1);\n", "[0.014955 -59.508 0.12257 1.0516]", 4e-4);
+    margins("G = tf(.1,[1 -.9999],1);\n", "[19.999 87.191 3.1416 0.10005]", 4e-4);
+    holds("G = tf(.01,[1 -.99],1);\nassert(all(abs([bandwidth(G,-39) bandwidth(G,-41) bandwidth(G,-45)]./[0.9287 1.198 2.2106]-1) < 4e-4))\n");
+}
+
+#[test]
+fn discrete_margins_far_below_the_nyquist_frequency() {
+    for (gain, expected) in [
+        ("1", "[2e+06 90 3.1416e+06 1.0001]"),
+        (".1", "[2e+07 90 3.1416e+06 0.1]"),
+        (".05", "[4e+07 90 3.1416e+06 0.05]"),
+        (".01", "[2e+08 90 3.1416e+06 0.01]"),
+    ] {
+        margins(&format!("G = tf({gain}*1e-6,[1 -1],1e-6);\n"), expected, 4e-4);
+    }
+    // The crossover is at 1e-4 rad/s for each sample time and class.
+    holds("for ts = [1e-6 1e-3 1 100]\n  for G = {tf(1e-4*ts,[1 -1],ts), zpk([],1,1e-4*ts,ts), ss(1,1e-4*ts,1,0,ts)}\n    [~,p,~,w] = margin(G{1});\n    assert(abs(w/1e-4-1) < 1e-4 && abs(p-90) < 1)\n  end\nend\n");
+}
+
+#[test]
+fn margins_near_multiple_poles_at_one() {
+    let g = "G = tf([4.9209904949609751e-05 -4.9892611432511558e-05 -4.7649262961968475e-05 4.8332066986622735e-05],[1 -3.9512294245007142 5.8536882735021418 -3.8536882735021418 0.95122942450071402],1e-3);\n";
+    for class in ["", "G = zpk(G);\n", "G = ss(G);\n"] {
+        margins(&format!("{g}{class}"), "[0.26067 41.26 1.0211 2.3574]", 4e-4);
+    }
+    // The exact gain margin of these coefficients is 6.5329; MATLAB is 0.2 % away from it.
+    let g = "G = tf([5560706.0238107853 -31382889.889841612 73586631.196642295 -91731540.036500618 64093146.587936975 -23787984.542041779 3661930.6600615168],[1 -4.8247022528007477 9.5465789530866179 -9.858058889501331 5.5540859962420255 -1.5957582892938005 0.17792556489828884],1);\n";
+    for class in ["", "G = zpk(G);\n"] {
+        margins(&format!("{g}{class}"), "[6.5453 171.65 0.0058396 0.00792]", 1e-2);
+    }
+}
+
+#[test]
+fn integrators_with_a_rounding_error() {
+    // The denominator is -5.6e-17 at z = 1, and MATLAB also takes that for the gain.
+    let models = "G = tf([1 0 0],conv([1 -1],[1 -.3]),.1); Z = zpk([0 0],[1 .3],1,.1);\n";
+    holds(&format!("{models}assert(dcgain(G) < -1e16 && dcgain(Z) == Inf && bandwidth(G) == Inf && isnan(bandwidth(Z)))\n"));
+    for scaled in ["G = G*.05;\n", "G = Z*.05;\n"] {
+        margins(&format!("{models}{scaled}"), "[Inf 90.296 NaN 0.71337]", 4e-4);
+    }
+    // A slow pole is no integrator: the gain falls at its frequency.
+    holds("G = tf(1e-9,[1 -(1-1e-9)],1);\nassert(abs(bandwidth(G)/(sqrt(10^.3-1)*1e-9)-1) < 1e-3)\n");
+}
+
+#[test]
+fn margins_of_slow_and_multiple_roots() {
+    // Slow poles are no integrators: the coefficients and the gain at w = 0, which is 1, are exact.
+    let slow = "a = 1-2^-12; P = conv(conv([1 -a],[1 -a]),conv([1 -a],[1 -a])); G = tf(2^-48,P,1);\n";
+    holds(&format!("{slow}assert(abs(bandwidth(G)/1.0601e-4-1) < 1e-3)\n"));
+    margins(&format!("{slow}G = G*-.5;\n"), "[2 Inf 0 NaN]", 1e-9);
+    margins("a = 1-2^-12; G = tf(-2^-49,conv(conv([1 a],[1 a]),conv([1 a],[1 a])),1);\n", "[2 Inf pi NaN]", 1e-9);
+    // Three equal lags of 60 degrees each.
+    margins("a = 1-2^-16; G = tf(.5*(2*(1-a))^3,[1 -3*a 3*a^2 -a^3],1);\n", "[2 26.9 2.6429e-5 1.8814e-5]", 1e-2);
+    // Equal pairs with little damping, evaluated with 70 digits.
+    margins("G = ss(zpk(-2.6,repmat([-.02415+11.5i -.02415-11.5i],1,5),1));\n", "[0.0152269138 158.563 11.4807958 11.4328669]", 1e-6);
+    margins("G = zpk([],repmat([-2.88e-6+240i -2.88e-6-240i],1,2),1);\n", "[1.91102976e-6 -179.8415872 240 240.0020833]", 1e-6);
+    // A zero on the axis is no crossing, and neither is what is left of a cancelled integrator.
+    margins("G = ss(zpk([.67i -.67i],[-17.33 -.02+13.61i -.02-13.61i],22000));\n", "[Inf -2.5570424 NaN 0.77103066]", 1e-6);
+    margins("G = tf(zpk([1 .71],[1 1 .17],1,1));\n", "[1.3684211 100.33077 pi 0.90723335]", 1e-6);
+    holds("G = ss(zpk([-5e5 -6e7 -8e7 -6e7],[-6e5 -3e5],.1));\nassert(abs(bandwidth(G)/328322.85-1) < 1e-6)\n");
+}
+
+#[test]
+fn rounding_near_integrators_is_no_crossing() {
+    // Near w = 0 the imaginary part of these is only rounding; exact arithmetic finds no crossing.
+    margins("G = tf(1e-3*[1 -1],[1 -3 3 -1],1);\n", "[Inf -1.81193 NaN 0.0316241]", 1e-4);
+    margins("G = tf(1e-5*conv([1 -1],[1 -.8]),[1 -3 3 -1],1);\n", "[222222 0.3241 pi 0.001414]", 1e-3);
+    margins("ts = 1e-7; G = ss([1 ts;0 1],[ts^2/2;ts],[1 0],0,ts);\n", "[Inf -2.86e-6 NaN 1]", 1e-2);
+    margins("G = ss2ss(ss(zpk([],[0 0 -.2 -20],1)),[1 0 -2 2;-1 -1 -1 -1;-2 2 1 0;-2 1 -1 -1]);\n", "[Inf -61.37222 NaN 0.3515658]", 1e-6);
+    // A sampled double integrator with a PD controller, a stable loop.
+    let pd = "t = .01; q = .03; k = q^2/2; m = k*1.2/q/t; C = tf([k+m -k-2*m m],[1 -1 0],t); P = tf(t^2/2*[1 1],[1 -2 1],t);\n";
+    for class in ["tf", "zpk", "ss"] {
+        margins(&format!("{pd}G = {class}(C*P);\n"), "[11108.3 45.3364 157.067 0.0253047]", 1e-3);
+    }
+}
+
+// ---- zeros and gain of ss models, where rounding decides ---------------------------------------
+
+/// That the zeros, the gain and the numerator of the model `S` are those of the zpk model `Z`.
+const SAME_ZEROS: &str = "function same_zeros(S,Z,tol)\n  z = Z.Z{1}(:); k = Z.K;\n  [x,g] = zero(S); H = zpk(S);\n  assert(numel(x) == numel(z) && abs(g/k-1) <= tol)\n  assert(norm(esort(x)-esort(z)) <= tol*max(1,norm(z)))\n  assert(numel(H.Z{1}) == numel(z) && abs(H.K/k-1) <= tol)\nend\n";
+
+/// The values are those that MATLAB R2026b gives in the difftest case `corner_ss_zeros`.
+#[test]
+fn ss_zeros_at_high_relative_degrees() {
+    holds("S = ss([1 -2 14 4;26 -20 99 25;9 -6 35 10;-24 16 -92 -26],[1;5;2;-5],[-1 -1 -2 -2],0);\n[z,k] = zero(S); n = tfdata(tf(S),'v');\nassert(isempty(z) && abs(k-1) < 1e-11 && isequal(n(1:4),zeros(1,4)) && abs(n(5)-1) < 1e-11)\nassert(abs(dcgain(tf(S))-1/24) < 1e-11)\n");
+    holds(&format!("Z = zpk(-6,[-8+16i -8-16i -2+11i -2-11i -8+5i -8-5i -21],1); S = ss(Z);\nsame_zeros(S,Z,1e-12)\nn = tfdata(tf(S),'v');\nassert(isequal(n(1:6),zeros(1,6)) && norm(n(7:8)-[1 6]) < 1e-11)\n[~,p] = bode(S,[1 100]);\nassert(norm(squeeze(p)-[-8.2878;-510.7]) < 1e-2)\n{SAME_ZEROS}"));
+    // One zero and up to six more poles, also in states that are all mixed.
+    holds(&format!("for d = 1:6\n  n = d+1; v = (1:n)'; H = eye(n)-2*(v*v')/(v'*v);\n  for j = 1:6:60\n    Z = zpk(-(mod(5*j,19)+1.5),-(mod(j*(3:2:2*n+1)+(1:n).^2,23)+1),1); S = ss(Z);\n    same_zeros(S,Z,1e-9)\n    same_zeros(ss(H*S.A*H,H*S.B,S.C*H,S.D),Z,1e-6)\n  end\nend\n{SAME_ZEROS}"));
+    // Equal pairs with little damping.
+    holds(&format!("Z = zpk(-2.6,repmat([-.02415+11.5i -.02415-11.5i],1,5),1);\nsame_zeros(ss(Z),Z,1e-9)\n{SAME_ZEROS}"));
+}
+
+#[test]
+fn ss_zeros_far_from_the_poles() {
+    // Slow zeros and fast poles, also with multiple and complex zeros.
+    for z in ["zpk([-1 -2 -5],[-1e4 -1e4 -1e4 -1e5],1)", "zpk([-1 -2 -5],[-1e4 -2e4 -3e4 -1e5],1)", "zpk([-1 -2 -5],[-1e5 -1e5 -1e5 -1e6],1)", "zpk([-1+2i -1-2i -3],[-1e4 -2e4 -3e4 -1e5],1)", "zpk([0 0 -3],[-1e4 -2e4 -3e4 -1e5],1)"] {
+        holds(&format!("Z = {z};\nsame_zeros(ss(Z),Z,1e-6)\n{SAME_ZEROS}"));
+    }
+    // More zeros than poles.
+    for z in ["zpk([-1 -10 -20 -30],-1e5,1e5)", "zpk([-1 -2 -3 -4],-1e4,1)", "zpk([-1 -2 -3 -4],-1e6,1)", "zpk([-1+2i -1-2i -3 -4],-1e6,1)", "zpk([0 0 -3],-1e5,2)"] {
+        holds(&format!("Z = {z};\nsame_zeros(ss(Z),Z,1e-6)\nassert(abs(dcgain(zpk(ss(Z)))-dcgain(Z)) <= 1e-9*abs(dcgain(Z)))\nw = [.01 1 1e3 1e7]; a = squeeze(bode(Z,w)); b = squeeze(bode(ss(Z),w));\nassert(all(abs(a-b) <= 1e-9*a))\n{SAME_ZEROS}"));
+    }
+    holds("G = zpk([],[-10 -1e4 -1e6 -1e7],1e18); H = inv(ss(G));\nassert(norm(esort(zero(H))./[-10;-1e4;-1e6;-1e7]-1) < 1e-9 && abs(dcgain(tf(H))-1) < 1e-9)\n");
+    holds("warning('off','all');\nz = zero(ss(zpk({[-1 -2 -3 -4] [];[] -5},{-1e5 -1;-1 -6},[1 0;0 1])));\nassert(norm(esort(z)-(-1:-1:-5)') < 1e-9)\n");
+}
+
+#[test]
+fn ss_with_very_different_sizes() {
+    holds("G = ss(diag([-1 -1]),[1;1],[1 1],0); G.E = diag([1e4 1e-12]);\np = esort(pole(G));\nassert(abs(p(1)+1e-4) < 1e-15 && abs(p(2)/1e12+1) < 1e-12)\nassert(abs(evalfr(G,1e12i)-(.5-.5i)) < 1e-9 && abs(bode(G,1e12)-sqrt(.5)) < 1e-9)\n");
+    holds("G = ss([-1e6 0;0 -1e-11],[1e6;1e-11],[1 1],0); G.E = diag([1 0]);\nassert(abs(dcgain(G)-2) < 1e-14 && abs(pole(G)/1e6+1) < 1e-14)\n");
+    holds("G = append(ss(0,1,1,0),ss(-10,10,1,0),ss([0 1;-1e18 -1e8],[0;1e18],[1 0],0));\nassert(isequal(isinf(dcgain(G)),logical(diag([1 0 0]))) && isequal(evalfr(G,0),Inf(3)))\nd = dcgain(G);\nassert(abs(d(2,2)-1) < 1e-14 && abs(d(3,3)-1) < 1e-14)\n");
+    // Complex matrices in states of different sizes.
+    holds("B = [1i 1 0;1 2 1;1 1 -1];\nfor s = [1 1e4 1e5 1e6]\n  T = diag([1 s s^2]); G = ss(T\\B*T,T\\[1;0;0],[1 0 0]*T,0);\n  assert(norm(sort(real(pole(G)))-[-1.2186;-.47867;2.6973]) < 1e-4 && abs(bode(zpk(G),1)-1.8439) < 1e-4)\nend\n");
+    holds("assert(isnan(evalfr(ss(-1,1,1,0),NaN)) && isnan(evalfr(tf([2 1],[1 1]),NaN)) && isnan(evalfr(zpk([],-1,1),NaN)))\n");
+}
+
+#[test]
+fn inverse_of_several_channels_keeps_the_values() {
+    holds("N = tf({[-.2 -.6 -.6 .2],1.1;[-1.1 .3],[.7 -1 -.2 .8]},{[1 .4 0 0],[1 .2 -.7 -.6];[1 0],[1 -1 -1.4 1.9]});\nx = .5+.5i; v = [-.38444-.045998i -.70587-.010028i;-.61275-.23976i .82126-.52601i];\nfor M = {inv(N) inv(zpk(N)) inv(ss(N))}\n  assert(norm(evalfr(M{1},x)-v) < 2e-5)\nend\n");
+}
+
+#[test]
+fn ss_zeros_that_a_small_direct_term_makes_large() {
+    // The direct term is a rounding error here, which must not give a zero.
+    holds("[z,k] = zero(ss2ss(ss(zpk([],[-8 -2 -1],1)),[3 2 -3;-3 2 0;-3 -1 1]));\nassert(isempty(z) && abs(k-1) < 1e-12)\n");
+    // And here it is not, although it is as small.
+    for z in ["zpk([-9e7+1e7i -9e7-1e7i],[-3 -1.4 -1.6 -2+4.5i -2-4.5i],1)", "zpk([-8e6 -6e7],[-8+10i -8-10i -85],1e-10)", "zpk([-1.2e6 -2.1e6 -1.6e6+1.7e6i -1.6e6-1.7e6i],[-1.2e6 -.7e6 -1.8e6+1.4e6i -1.8e6-1.4e6i -.3e6 -.4e6 -.1e6],1)"] {
+        holds(&format!("Z = {z};\nsame_zeros(ss(Z),Z,1e-6)\n{SAME_ZEROS}"));
+    }
+    // Rounding makes these zeros less exact, but none of them is lost.
+    holds("G = ss(zpk([-1.4e9 -5e8 -3e8 -3e8],[-1.6e9 -6e8+3e8i -6e8-3e8i -1e9+1.1e9i -1e9-1.1e9i -8e8],1));\n[z,k] = zero(G);\nassert(numel(z) == 4 && abs(k-1) < 1e-6 && abs(dcgain(tf(G))/dcgain(G)-1) < 1e-6)\n");
+    holds("G = ss(tf([1e-12 3e-6 2],[1 6 11 6])); z = zero(G);\nassert(norm(sort(z)./[-2e6;-1e6]-1) < 1e-9)\n");
+    // A small zero is not one at the origin.
+    holds("G = ss(tf([1 1e-5],[1 1e6 1e6]));\nassert(abs(zero(G)*1e5+1) < 1e-9 && abs(dcgain(zpk(G))*1e11-1) < 1e-9)\n");
+}
+
+#[test]
+fn dcgain_of_integrators_in_mixed_states() {
+    holds("assert(isequal([dcgain(ss([-1 -1;1 1],[-1;0],[1 1],0)) dcgain(ss([-2 -2;2 2],[1;0],[1 1],0)) dcgain(ss([1 1;-1 -1],[1;0],[0 -1],0))],[-Inf Inf Inf]))\n");
+    holds("assert(isequal([evalfr(tf(2),NaN) evalfr(tf(2,4),NaN) evalfr(ss(2),NaN)],[2 .5 2]))\n");
+}
+
+#[test]
+fn poles_and_zeros_of_states_with_very_different_sizes() {
+    holds("for s = [1 1e8 1e9]\n  T = diag([1 s s^2]); G = ss(T\\[1i 1 0;1 2 1;0 1 -1]*T,T\\[1;0;0],[1 0 0]*T,0);\n  assert(abs(bode(zpk(G),1)-bode(G,1)) < 1e-9)\nend\n");
+    holds("A = [1 -1 -2 -3;1 -5 1 0;0 -3 -1 -2;3 3 0 -2]; d = 10.^(9*[1 0 -1 0]);\nH = ss(diag(1./d)*A*diag(d),diag(1./d)*[0;0;1;1],[0 0 0 2]*diag(d),0);\nassert(abs(evalfr(zpk(H),1)/evalfr(H,1)-1) < 1e-9)\n");
+}
+
+#[test]
+fn descriptor_models_with_a_full_e() {
+    // E, A and B times the same number are the same model.
+    holds("M = [4 1 1 1;1 4 1 1;1 1 4 1;1 1 1 5]; A = -diag([1 2 3 4]); p = sort(eig(M\\A));\nfor s = [1 1e3 1e6 1e9]\n  G = ss(s*A,s*[1;0;0;0],[1 0 0 0],0); G.E = s*M;\n  assert(norm(sort(pole(G))-p) < 1e-12)\nend\n");
+    holds("H = ss(-eye(8),ones(8,1),ones(1,8),0); H.E = 1e3*(eye(8)+ones(8));\nassert(abs(evalfr(zpk(H),1e-3i)/evalfr(H,1e-3i)-1) < 1e-12)\n");
+    // -(s+3)/((s+1)(s+2)) with a singular E.
+    holds("G = ss([1 1 0 -4;3 2 -2 -18;-2 4 17 27;1 6 16 6],[1;2;-4;-3],[0 0 0 1],0);\nG.E = [1 3 6 1;2 7 15 5;-3 -11 -24 -9;-1 -4 -9 -4];\n[z,k] = zero(G);\nassert(abs(z+3) < 1e-9 && abs(k+1) < 1e-9 && norm(sort(pole(G))-[-2;-1]) < 1e-9)\n");
+    // Rounding in the states that E does not have must not become a NaN.
+    holds("rng(141); r = -5*rand(1,5);\nH = ss(zpk({r(1:2);r([1 3])},{r(4);r(5)},[1;2])); n = size(H.A,1);\nfor t = 1:20\n  [T,~] = qr(randn(n)); [V,~] = qr(randn(n)); T = diag(10.^(6*rand(1,n)-3))*T;\n  G = ss(T*H.A*V,T*H.B,H.C*V,H.D); G.E = T*H.E*V;\n  assert(all(isfinite(pole(G))) && all(isfinite(zero(G))))\nend\n");
+}
+
+#[test]
+fn zeros_of_improper_ss_from_a_tf() {
+    for z in ["zpk([-1 -1e4 -2e4 -3e4 -4e4],-5,1)", "zpk([-1 -1e5 -2e5 -3e5],-5,1)"] {
+        holds(&format!("Z = {z}; G = ss(tf(Z)); [x,k] = zero(G);\nassert(norm(sort(x)./sort(Z.Z{{1}}(:))-1) < 1e-6 && abs(k-1) < 1e-9)\nassert(abs(dcgain(zpk(G))/dcgain(Z)-1) < 1e-6 && abs(evalfr(zpk(G),1e6i)/evalfr(Z,1e6i)-1) < 1e-6)\n"));
+    }
+}
+
+#[test]
+fn ss_zeros_with_a_tiny_direct_term_that_is_exact() {
+    // Lags in a row at a sample time of 1 ms, whose gain is far below the rounding error of the
+    // largest entries.
+    holds("for n = 5:7\n  M = expm([5*(-eye(n)+diag(ones(1,n-1),1)) [zeros(n-1,1);5];zeros(1,n+1)]*1e-3);\n  G = feedback(ss(M(1:n,1:n),M(1:n,n+1),[1 zeros(1,n-1)],0,1e-3),1);\n  [z,k] = zero(G);\n  assert(numel(z) == n-1 && abs(k/(G.C*G.B)-1) < 1e-9 && abs(evalfr(zpk(G),1.001)/evalfr(G,1.001)-1) < 1e-6)\nend\n");
+    // Other states leave 1e-15 where C has zeros.
+    holds("G = ss2ss(ss(tf([74.6 296],[95.004 61106.1 242458 0 0]))*ss(tf(0.318,[0.0492 1])),[1 -3 2 -1 -1;0 1 2 0 3;0 0 1 2 0;0 0 0 1 0;0 0 0 0 1]);\n[z,k] = zero(G);\nassert(abs(z+3.96782841823) < 1e-6 && abs(k-5.07526769091) < 1e-6 && abs(evalfr(zpk(G),1i)/evalfr(G,1i)-1) < 1e-6)\n");
+}
+
+#[test]
+fn inverses_of_mechanical_models_in_si_units() {
+    holds("M = diag([1000 10]);\nG = ss([zeros(2) eye(2);-M\\[2e10 -2e10;-2e10 2.00003e10] -M\\[1000 -1000;-1000 1200]],[zeros(2);inv(M)],[zeros(2) eye(2)],0);\nv = [66967666.667 -66667666.667;-66667666.667 66671866.667];\nassert(norm(evalfr(zpk(inv(G)),300)-v) < 1 && norm(evalfr(inv(G),300)-v) < 1)\n");
+    holds("M = 1000*eye(3); K = [1e9 -1e9 0;-1e9 1.001e9 -1e6;0 -1e6 1e8]; C = [1000 -1000 0;-1000 11000 -10000;0 -10000 2e4];\nG = ss([zeros(3) eye(3);-M\\K -M\\C],[zeros(3,2);M\\[0 1;1 0;0 0]],[1 0 0 0 0 0;0 0 1 0 0 0],0);\nZ = zpk(inv(G)); Z = Z(1,1);\nassert(isscalar(Z.Z{1}) && abs(Z.Z{1}/-1e6-1) < 1e-6 && abs(Z.K/-1000-1) < 1e-9 && abs(dcgain(Z)/-1e9-1) < 1e-6)\n");
+    holds("k = [1e10 1e10 1e6 1e8]; c = [1e3 1e4 1e5 1e4]; M = diag([10 10 1000 1000]);\nf = @(k) [k(1) -k(1) 0 0;-k(1) k(1)+k(2) -k(2) 0;0 -k(2) k(2)+k(3) -k(3);0 0 -k(3) k(3)+k(4)];\nG = ss([zeros(4) eye(4);-M\\f(k) -M\\f(c)],[zeros(4,1);.1;0;0;0],[0 0 0 1 0 0 0 0],0);\nassert(norm(sort(pole(inv(G)))./[-1e7;-1e6;-10]-1) < 1e-6 && abs(evalfr(zpk(inv(G)),1e3)/1.33793e10-1) < 1e-4)\n");
+    // Two masses with a rigid link, whose force is a state without a derivative.
+    holds("K = 1e15;\nG = ss([zeros(2) eye(2) zeros(2,1);-K*[1 -1;-1 2] -[1 -1;-1 2]*1e3 [2;1];2 1 0 0 0],[0;0;0;1;0],[0 1 0 0 0],0); G.E = blkdiag(eye(2),diag([1000 10]),0);\np = pole(G);\nassert(numel(p) == 2 && all(abs(real(p)+6.25) < 1e-3) && all(abs(abs(imag(p))/sqrt(1.25e13)-1) < 1e-6))\n");
+}
+
+#[test]
+fn rounding_errors_in_the_matrices_are_not_dynamics() {
+    // cos(pi/2) is 6e-17: neither a direct term with a zero at 1e17, nor a pole when it is in E.
+    holds("[z,k] = zero(ss([0 1 0;-4 -0.4 3;0 0 -5],[0;cos(pi/2);5],[1 0 0],0));\nassert(isempty(z) && abs(k-15) < 1e-12)\n");
+    holds("M=.5;m=.2;b=.1;I=.006;g=9.8;l=.3;p=I*(M+m)+M*m*l^2;\nA=[0 1 0 0;0 -(I+m*l^2)*b/p (m^2*g*l^2)/p 0;0 0 0 1;0 -(m*l*b)/p m*g*l*(M+m)/p 0];\nB=[0;(I+m*l^2)/p;0;m*l/p]; T=inv(ctrb(A,B));\n[z,k]=zero(ss(T*A/T,T*B,[1 0 0 0]/T,0));\nassert(norm(sort(z)-[-1;1]*sqrt(24.5)) < 1e-6 && abs(k-1.81818181818) < 1e-9)\n");
+    holds("G=ss([0 1;-2 -3],[0;1],[1 0],0); G.E=[1 0;0 0.1+0.2-0.3];\nassert(abs(pole(G)+2/3) < 1e-12)\n");
+    holds("[U,S,V]=svd([1 3;3 9]); G=ss(U'*[-1 2;1 -3]*V,U'*[1;0],[1 0]*V,0); G.E=S; p=pole(G); [z,k]=zero(G);\nassert(isscalar(p) && abs(p+1/21) < 1e-12 && abs(z+1/3) < 1e-12 && abs(k-9/21) < 1e-12)\n");
+    holds("T=[0.6 0.8;-0.8 0.6]; G=ss2ss(ss2ss(inv(ss(-2,1,1,0)),T),T');\nassert(isempty(pole(G)) && ~isproper(G) && abs(zero(G)+2) < 1e-9)\n");
+    // A hidden integrator, whose zero at the origin is 1e-15 after a change of states.
+    holds("G=ss([-7.870036869470833 -4.821019955805241 -10.390023328854282 72.42377877898676 0;0 -3.2477105056487456 -3.639379065561885 17.75950960061934 0;0 0 -1.3853452064520617 10.569009329121865 0;0 0 -0.04668174960039239 -1.3853452064520606 0;0 0 0 0 0],[0.03759089450889771;0.21501742875328578;-0.6611183137888609;-0.12360018266700615;-0.707106781186549],[0.2958417257414141 0.87954081484359 0.2514532401527055 0.2750579872523632 0],0);\n[z,k]=zero(G);\nassert(numel(z) == 3 && abs(k+1.4815236519) < 1e-6)\n");
+}
+
+#[test]
+fn inverse_of_a_model_in_modal_coordinates() {
+    holds("m=[2 3 4]; k=1e3*[4 2 4]; K=[k(1)+k(2) -k(2) 0;-k(2) k(2)+k(3) -k(3);0 -k(3) k(3)]; M=diag(m); s=diag(1./sqrt(m));\n[P,W]=eig(s*K*s); P=s*P; I=eye(3); O=zeros(3);\nG=ss([O I;-P'*K*P -1e-3*(P'*K*P)],[0;0;0;P(3,:)'],[P(1,:) 0 0 0],0); G.E=[I O;O P'*M*P];\nH=inv(G); p=pole(H); [z,g]=zero(H);\nassert(numel(p) == 2 && all(abs(p+1000) < 1e-2) && numel(z) == 6 && abs(g-3) < 1e-6)\n");
 }

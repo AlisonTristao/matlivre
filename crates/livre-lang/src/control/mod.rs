@@ -24,6 +24,7 @@ pub mod plots;
 pub mod realization;
 pub mod ss_interconnect;
 pub mod ss_responses;
+pub mod ss_zeros;
 pub mod statespace;
 pub mod timeresp;
 pub mod transmission;

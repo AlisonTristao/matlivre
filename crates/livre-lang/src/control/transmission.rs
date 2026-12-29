@@ -6,7 +6,7 @@
 
 use super::descriptor::explicit;
 use super::model::{Ss, Variable, Zpk, ONE};
-use super::ss_interconnect::product;
+use super::ss_interconnect::{exchanged, product};
 use super::statespace::{balance, eigenvalues, from_zpk, norm, poles, reflector, Num};
 use crate::cplx::C;
 use crate::error::{rt, LangError};
@@ -21,6 +21,12 @@ pub(crate) fn transmission_zeros(m: &Ss) -> R<Vec<C>> {
     let x = explicit(m)?;
     if x.derivatives.is_empty() {
         return if m.is_real() { zeros::<f64>(&x.model) } else { zeros::<C>(&x.model) };
+    }
+    // With as many inputs as outputs they are the poles of the inverse, if there is one.
+    if m.d.rows() == m.d.cols() {
+        if let Ok(zeros) = poles(&exchanged(m)) {
+            return Ok(zeros);
+        }
     }
     // Every channel over (s - p)^k makes the model proper and adds no zeros. The poles p are away
     // from those of the model.

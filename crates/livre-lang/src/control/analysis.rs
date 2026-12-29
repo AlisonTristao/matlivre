@@ -79,7 +79,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
             [Value::Num(x)] if x.is_scalar() => {
                 let x = C::new(x.data[0], x.im_at(0));
                 if let Model::Ss(m) = m {
-                    return Ok(vec![Value::Num(statespace::value_at(m, x)?)]);
+                    return Ok(vec![Value::Num(statespace::evaluated(m, x)?)]);
                 }
                 Ok(vec![each_channel(m, |n, d, _| ratio_at(n, d, x), |z, p, k, _| factored_at(z, p, k, x))])
             }
@@ -160,12 +160,15 @@ fn each_channel(m: &Model, tf: impl Fn(&[C], &[C], f64) -> C, zpk: impl Fn(&[C],
 
 /// The value at `x`, which may be infinite, straight from the factors.
 pub(crate) fn factored_at(z: &[C], p: &[C], k: C, x: C) -> C {
-    if !x.abs().is_finite() {
+    if x.abs().is_infinite() {
         return match z.len().cmp(&p.len()) {
             Ordering::Less => ZERO,
             Ordering::Equal => k,
             Ordering::Greater => quotient(k, ZERO),
         };
+    }
+    if x.abs().is_nan() {
+        return if z.len() + p.len() == 0 { k } else { C::new(f64::NAN, 0.0) };
     }
     let product = |roots: &[C]| roots.iter().fold(ONE, |v, r| v.mul(x.sub(*r)));
     let v = quotient(k.mul(product(z)), product(p));
@@ -201,8 +204,11 @@ fn dc_point(ts: f64) -> C {
 
 /// The value of n/d at `x`, which may be infinite.
 pub(crate) fn ratio_at(n: &[C], d: &[C], x: C) -> C {
-    if !x.abs().is_finite() {
+    if x.abs().is_infinite() || n.len() + d.len() == 2 {
         return quotient(n[0], d[0]);
+    }
+    if x.abs().is_nan() {
+        return C::new(f64::NAN, 0.0);
     }
     quotient(polyval_c(n, x), polyval_c(d, x))
 }

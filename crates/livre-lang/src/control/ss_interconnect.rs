@@ -253,47 +253,29 @@ fn infinite((ny, nu): (usize, usize), ts: f64) -> Ss {
 /// are. `None` when the model is singular at every point.
 fn inverted(m: &Ss) -> R<Option<Ss>> {
     let (ny, nu) = size(m);
-    if m.order() == 0 || ny != nu {
-        return Ok(Some(inverse(m)?).filter(is_regular));
-    }
-    let inverted = exchanged(m);
-    // With D invertible the inverse has values, which is quicker to find.
-    let regular = (m.e.is_none() && solved(&m.d, &identity(ny))?.is_some()) || is_regular(&inverted);
-    Ok(regular.then_some(inverted))
-}
-
-/// The model with u and y exchanged: u = D^-1 (y - C x), or as in `exchanged` when D cannot be
-/// inverted. The inverse of a singular matrix is infinite.
-fn inverse(m: &Ss) -> R<Ss> {
-    let (n, (ny, nu)) = (m.order(), size(m));
     if ny != nu {
         return rt_id("Control:transformation:inv5", NOT_SQUARE);
     }
-    let right = blocks(ny, n + ny, &[(0, 0, &mapped(&m.c, |v| -v)), (0, n, &identity(ny))]);
-    let Some(u) = solved(&m.d, &right)? else {
-        let infinite = || Ss { d: mapped(&m.d, |_| f64::INFINITY), ..m.clone() };
-        return Ok(if n == 0 { infinite() } else { exchanged(m) });
-    };
-    let bu = matmul_any(&m.b, &u)?;
-    let a = added(&m.a, &columns(&bu, 0, n));
-    Ok(Ss { a, b: columns(&bu, n, n + ny), c: columns(&u, 0, n), d: columns(&u, n, n + ny), e: m.e.clone(), ts: m.ts })
+    let direct = solved(&m.d, &identity(ny))?;
+    if m.order() == 0 {
+        return Ok(direct.map(|d| Ss { d, ..m.clone() }));
+    }
+    let inverted = exchanged(m);
+    // With D invertible the inverse has values, which is quicker to find.
+    let regular = (m.e.is_none() && direct.is_some()) || explicit(&inverted).is_ok();
+    Ok(regular.then_some(inverted))
 }
 
 /// The zeros, poles and gains of the inverse of a square model, `None` when it is singular at every
-/// point.
+/// point. They come from the same equations as those of an ss: an inverse of D would leave rounding
+/// errors where a channel has no direct term.
 pub(super) fn inverse_factors(m: &Ss) -> R<Option<Zpk>> {
-    let inverted = inverse(m)?;
-    Ok(if is_regular(&inverted) { Some(to_zpk(&inverted)?) } else { None })
-}
-
-/// Whether a model has finite values at some points.
-fn is_regular(m: &Ss) -> bool {
-    is_finite(&m.d) && (m.e.is_none() || explicit(m).is_ok())
+    inverted(m)?.map(|m| to_zpk(&m)).transpose()
 }
 
 /// The model with u and y exchanged, where the old input is a state more for each y = C x + D u,
 /// now an algebraic equation.
-fn exchanged(m: &Ss) -> Ss {
+pub(super) fn exchanged(m: &Ss) -> Ss {
     let (n, (_, nu)) = (m.order(), size(m));
     let (all, one) = (n + nu, identity(nu));
     Ss {

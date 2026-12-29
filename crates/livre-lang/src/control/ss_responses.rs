@@ -13,6 +13,7 @@ use crate::cplx::C;
 use crate::error::{rt, LangError};
 use crate::interp::Interpreter;
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 type R<T> = Result<T, LangError>;
 
@@ -272,7 +273,7 @@ pub(crate) fn forced(it: &mut Interpreter, m: &Ss, inputs: &[&[f64]], x0: &[f64]
 /// the main one, each value takes about n^2 operations instead of n^3 (Laub, "Efficient
 /// multivariable frequency response computations", IEEE Transactions on Automatic Control 26, 1981).
 pub(crate) struct Sampler<'a> {
-    model: &'a Ss,
+    model: Cow<'a, Ss>,
     /// The number of states, without those that an algebraic equation gives.
     n: usize,
     h: Vec<C>,
@@ -280,8 +281,11 @@ pub(crate) struct Sampler<'a> {
     /// By rows, unlike the others.
     c: Vec<C>,
     d: Vec<C>,
-    /// What x, x^2 and so on add to D in an improper model.
-    powers: Vec<Vec<C>>,
+    /// Whether the values grow with x. They come from the matrices as they are then: next to a fast
+    /// pole, the terms of an explicit form cancel.
+    improper: bool,
+    /// The last point of an improper model and its values, which its channels share.
+    last: RefCell<Option<(C, Vec<C>)>>,
     /// The size of A.
     size: f64,
 }
@@ -292,12 +296,20 @@ impl<'a> Sampler<'a> {
             return rt("The matrices of the model must not contain NaN or Inf.");
         }
         let x = explicit(m)?;
-        let mut s = if m.is_real() { Self::reduced::<f64>(m, &x.model) } else { Self::reduced::<C>(m, &x.model) };
-        s.powers = x.derivatives.iter().map(entries).collect();
+        let mut s = if m.is_real() { Self::reduced::<f64>(Cow::Borrowed(m), &x.model) } else { Self::reduced::<C>(Cow::Borrowed(m), &x.model) };
+        s.improper = !x.derivatives.is_empty();
         Ok(s)
     }
 
-    fn reduced<T: Num>(model: &'a Ss, m: &Ss) -> Sampler<'a> {
+    /// For the proper model with one input and one output that has these matrices.
+    pub(super) fn of_channel<T: Num>(a: &[T], b: &[T], c: &[T], d: T) -> Sampler<'static> {
+        let n = b.len();
+        let part = |rows: usize, cols: usize, v: &[T]| T::matrix(rows, cols, v.to_vec());
+        let m = Ss { a: part(n, n, a), b: part(n, 1, b), c: part(1, n, c), d: part(1, 1, &[d]), e: None, ts: 0.0 };
+        Sampler::reduced::<T>(Cow::Owned(m.clone()), &m)
+    }
+
+    fn reduced<T: Num>(model: Cow<'a, Ss>, m: &Ss) -> Sampler<'a> {
         let (n, ny) = (m.order(), m.d.rows());
         let (mut a, mut b, mut c) = (T::entries(&m.a), T::entries(&m.b), T::entries(&m.c));
         if n > 0 {
@@ -320,40 +332,55 @@ impl<'a> Sampler<'a> {
         let complex = |v: Vec<T>| v.into_iter().map(Num::complex).collect::<Vec<C>>();
         let size = a.iter().fold(0.0, |s: f64, v| s.max(v.abs()));
         let rows = (0..ny).flat_map(|i| (0..n).map(move |j| i + j * ny)).map(|k| c[k].complex()).collect();
-        Sampler { model, n, h: complex(a), b: complex(b), c: rows, d: entries(&m.d), powers: Vec::new(), size }
+        Sampler { model, n, h: complex(a), b: complex(b), c: rows, d: entries(&m.d), improper: false, last: RefCell::new(None), size }
+    }
+
+    /// The size of A in states of similar sizes.
+    pub fn size(&self) -> f64 {
+        self.size
+    }
+
+    /// The logarithm of the numerator of the first channel of a proper model, its value times
+    /// det(x I - A), and the relative rounding error of the sum that gives it, which is the least to
+    /// expect in it. `None` at a pole or a zero.
+    pub fn numerator(&self, x: C) -> Option<(C, f64)> {
+        let (states, reciprocals, odd) = self.states(x)?;
+        let terms = self.c.iter().zip(&states).take(self.n).map(|(c, x)| c.mul(*x));
+        let (value, size) = terms.fold((self.d[0], self.d[0].abs()), |(s, size), v| (s.add(v), size + v.abs()));
+        let start = if odd { ZERO.sub(value) } else { value }.ln();
+        let all = reciprocals.iter().fold(start, |s, p| s.sub(p.ln()));
+        all.abs().is_finite().then(|| (all, 4.0 * (self.n + 1) as f64 * f64::EPSILON * size / value.abs()))
     }
 
     /// The value of every channel (`i + j * ny`) at `x`, which may be infinite.
     pub fn at(&self, x: C) -> R<Vec<C>> {
         let n = self.n;
-        if !x.abs().is_finite() && !self.powers.is_empty() {
-            return Ok(entries(&value_at(self.model, x)?));
+        if self.improper {
+            let mut last = self.last.borrow_mut();
+            if let Some((_, values)) = last.as_ref().filter(|(at, _)| *at == x) {
+                return Ok(values.clone());
+            }
+            let values = entries(&value_at(&self.model, x)?);
+            *last = Some((x, values.clone()));
+            return Ok(values);
         }
-        if !x.abs().is_finite() || (n == 0 && self.powers.is_empty()) {
+        if !x.abs().is_finite() || n == 0 {
             return Ok(self.d.clone());
         }
-        let mut direct = self.d.clone();
-        let mut power = x;
-        for more in &self.powers {
-            direct.iter_mut().zip(more).for_each(|(d, v)| *d = d.add(v.mul(power)));
-            power = power.mul(x);
-        }
-        if n == 0 {
-            return Ok(direct);
-        }
         match self.states(x) {
-            Some(states) => {
+            Some((states, ..)) => {
                 let value = |row: &[C], x: &[C]| row.iter().zip(x).fold(ZERO, |s, (c, x)| s.add(c.mul(*x)));
                 let values = states.chunks_exact(n).flat_map(|x| self.c.chunks_exact(n).map(move |row| value(row, x)));
-                Ok(values.zip(direct).map(|(v, d)| v.add(d)).collect())
+                Ok(values.zip(&self.d).map(|(v, d)| v.add(*d)).collect())
             }
-            // On a pole, or so near that only the factors can tell.
-            None => Ok(entries(&value_at(self.model, x)?)),
+            // Next to a pole, or in a model with poles of very different sizes.
+            None => Ok(entries(&value_at(&self.model, x)?)),
         }
     }
 
     /// (x I - H)^-1 B by elimination with row exchanges, or `None` when a pivot is only rounding.
-    fn states(&self, x: C) -> Option<Vec<C>> {
+    /// Also the reciprocals of the pivots, and whether the exchanges are an odd number.
+    fn states(&self, x: C) -> Option<(Vec<C>, Vec<C>, bool)> {
         let n = self.n;
         let size = |v: C| v.re.abs() + v.im.abs();
         let least = n as f64 * f64::EPSILON * self.size.max(size(x));
@@ -399,6 +426,7 @@ impl<'a> Sampler<'a> {
                 v[..j].iter_mut().zip(&u[j * n..]).for_each(|(v, u)| *v = v.sub(u.mul(s)));
             }
         }
-        Some(states)
+        let odd = steps.iter().filter(|(swap, _)| *swap).count() % 2 == 1;
+        Some((states, pivots, odd))
     }
 }

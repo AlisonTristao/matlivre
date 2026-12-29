@@ -12,12 +12,14 @@ use super::convert::{expand, ss_of};
 use super::descriptor::{explicit, without_e, Explicit};
 use super::errors;
 use super::model::{is_zero, real_factors, shared_states, without_leading_zeros, Model, Poly, Sharing, Ss, Tf, Variable, Zpk, ONE, ZERO};
-use crate::builtins_matfun::{eig_pencil, eig_values};
+use super::ss_zeros::zeros_and_gain;
+use crate::builtins_matfun::eig_values;
 use crate::cplx::C;
 use crate::error::{rt, rt_id, LangError};
 use crate::ops::{matmul_any, solve_any, take_warnings};
 use crate::signal::lapack_eig;
 use crate::value::*;
+use std::borrow::Cow;
 
 type R<T> = Result<T, LangError>;
 
@@ -102,7 +104,10 @@ pub(super) fn eigenvalues(a: &Matrix) -> R<Vec<C>> {
             return Ok(e.into_iter().map(|(re, im)| C::new(re, im)).collect());
         }
     }
-    let Value::Num(e) = eig_values(a)? else { unreachable!("eigenvalues are numeric") };
+    // The sizes of the states do not matter in the other methods, which `eig_values` does not know.
+    let mut own = <C as Num>::entries(a);
+    balance(&mut own, a.rows());
+    let Value::Num(e) = eig_values(&C::matrix(a.rows(), a.rows(), own))? else { unreachable!("eigenvalues are numeric") };
     Ok((0..e.numel()).map(|k| C::new(e.data[k], e.im_at(k))).collect())
 }
 
@@ -119,11 +124,26 @@ pub(crate) fn value_at(m: &Ss, x: C) -> R<Matrix> {
     }
 }
 
+/// The same as `evalfr` gives it: at a pole every channel is infinite, as in MATLAB.
+pub(crate) fn evaluated(m: &Ss, x: C) -> R<Matrix> {
+    match resolvent(m, x)? {
+        Some(v) => Ok(v),
+        None if x.abs().is_nan() => per_channel(m, x, factored_at),
+        // Not when it is singular at every point, which is an error.
+        None => explicit(m).map(|_| infinite(m)),
+    }
+}
+
+/// A matrix of the size of D with an infinite value for every channel.
+fn infinite(m: &Ss) -> Matrix {
+    built(m.d.rows(), m.d.cols(), |_, _| C::new(f64::INFINITY, 0.0))
+}
+
 /// The value at s = 0 or z = 1, without the zeros and poles of a channel that cancel there.
 pub(crate) fn dc_gain(m: &Ss) -> R<Matrix> {
     if m.order() == 0 && m.d.data.iter().any(|v| v.is_nan()) {
         // The inverse of a singular model.
-        return Ok(built(m.d.rows(), m.d.cols(), |_, _| C::new(f64::INFINITY, 0.0)));
+        return Ok(infinite(m));
     }
     let x = if m.ts == 0.0 { ZERO } else { ONE };
     match resolvent(m, x)? {
@@ -135,14 +155,13 @@ pub(crate) fn dc_gain(m: &Ss) -> R<Matrix> {
 /// The value at `x`, or `None` when it is a pole.
 fn resolvent(m: &Ss, x: C) -> R<Option<Matrix>> {
     let n = m.order();
-    if n == 0 || (m.e.is_none() && !x.abs().is_finite()) {
+    if n == 0 || (m.e.is_none() && x.abs().is_infinite()) {
         return Ok(Some(m.d.clone()));
     }
-    if !x.abs().is_finite() {
+    if x.abs().is_infinite() {
         let Explicit { model, derivatives } = explicit(m)?;
         // As in MATLAB, every channel is infinite when one of them is.
-        let d = if derivatives.is_empty() { model.d.clone() } else { built(m.d.rows(), m.d.cols(), |_, _| C::new(f64::INFINITY, 0.0)) };
-        return Ok(Some(d));
+        return Ok(Some(if derivatives.is_empty() { model.d.clone() } else { infinite(m) }));
     }
     let states = solve_any(&shifted(m, x), &m.b)?;
     if !take_warnings().is_empty() || !is_finite(&states) {
@@ -174,9 +193,13 @@ fn shifted(m: &Ss, x: C) -> Matrix {
 /// `x` to rounding are taken as equal to it.
 fn per_channel(m: &Ss, x: C, value: impl Fn(&[C], &[C], C, C) -> C) -> R<Matrix> {
     let f = to_zpk(m)?;
-    let near = m.order() as f64 * f64::EPSILON * m.a.data.iter().chain(m.a.im.iter().flatten()).fold(x.abs(), |s, v| s.max(v.abs()));
-    let snapped = |roots: &[C]| roots.iter().map(|r| if r.sub(x).abs() <= near { x } else { *r }).collect::<Vec<_>>();
-    let v: Vec<C> = f.k.iter().enumerate().map(|(k, gain)| if is_zero(gain) { ZERO } else { value(&snapped(&f.z[k]), &snapped(&f.p[k]), *gain, x) }).collect();
+    let v: Vec<C> = f.k.iter().zip(f.z.iter().zip(&f.p)).enumerate().map(|(k, (gain, (z, p)))| {
+        // Every channel has its own size, which that of the others must not hide.
+        let own = one_channel(m, k % f.ny, k / f.ny).a;
+        let near = m.order() as f64 * f64::EPSILON * own.data.iter().chain(own.im.iter().flatten()).fold(x.abs(), |s, v| s.max(v.abs()));
+        let snapped = |roots: &[C]| roots.iter().map(|r| if r.sub(x).abs() <= near { x } else { *r }).collect::<Vec<_>>();
+        if is_zero(gain) { ZERO } else { value(&snapped(z), &snapped(p), *gain, x) }
+    }).collect();
     Ok(full(f.ny, f.nu, &v))
 }
 
@@ -270,11 +293,11 @@ impl Num for C {
 
 /// The zeros, poles and gain of every channel.
 pub(crate) fn to_zpk(m: &Ss) -> R<Zpk> {
-    let x = explicit(m)?;
-    if m.is_real() { channels::<f64>(&x) } else { channels::<C>(&x) }
+    if m.is_real() { channels::<f64>(m) } else { channels::<C>(m) }
 }
 
-fn channels<T: Num>(x: &Explicit) -> R<Zpk> {
+fn channels<T: Num>(whole: &Ss) -> R<Zpk> {
+    let x = explicit(whole)?;
     let m = &*x.model;
     let more: Vec<Vec<T>> = x.derivatives.iter().map(T::entries).collect();
     let (n, ny, nu) = (m.order(), m.d.rows(), m.d.cols());
@@ -299,8 +322,8 @@ fn channels<T: Num>(x: &Explicit) -> R<Zpk> {
                 }
             };
             let (input, output) = (states.iter().map(|&s| b[s + j * n]).collect(), states.iter().map(|&s| c[i + s * ny]).collect());
-            let direct = [d[i + j * ny]].into_iter().chain(more.iter().map(|d| d[i + j * ny])).collect();
-            let (zeros, gain) = zeros_and_gain(own, input, output, direct)?;
+            let direct: Vec<T> = [d[i + j * ny]].into_iter().chain(more.iter().map(|d| d[i + j * ny])).collect();
+            let (zeros, gain) = zeros_and_gain(own, input, output, &direct, || Cow::Owned(one_channel(whole, i, j)))?;
             // A channel that is zero has no dynamics.
             out.p.push(if is_zero(&gain) { Vec::new() } else { poles });
             out.z.push(zeros);
@@ -308,6 +331,15 @@ fn channels<T: Num>(x: &Explicit) -> R<Zpk> {
         }
     }
     Ok(out)
+}
+
+/// The model from the input `j` to the output `i`, with the states that it uses.
+fn one_channel(m: &Ss, i: usize, j: usize) -> Ss {
+    let only = |k: usize, count: usize| (0..count).map(|l| l == k).collect::<Vec<_>>();
+    let used = used_states(m, &only(i, m.d.rows()), &only(j, m.d.cols()));
+    let n = used.len();
+    let own = |x: &Matrix| built(n, n, |p, q| at(x, used[p], used[q]));
+    Ss { a: own(&m.a), b: built(n, 1, |p, _| at(&m.b, used[p], j)), c: built(1, n, |_, q| at(&m.c, i, used[q])), d: built(1, 1, |_, _| at(&m.d, i, j)), e: m.e.as_ref().map(own), ts: m.ts }
 }
 
 /// The states that some of these inputs reach and that reach some of these outputs.
@@ -341,130 +373,18 @@ fn reached(mut marked: Vec<bool>, linked: impl Fn(usize, usize) -> bool) -> Vec<
 
 /// `[z,k]` of a model with one input and one output.
 pub(crate) fn zeros(m: &Ss) -> R<(Vec<C>, C)> {
-    fn of<T: Num>(x: &Explicit) -> R<(Vec<C>, C)> {
-        let m = &*x.model;
-        let direct = [&m.d].into_iter().chain(&x.derivatives).map(|d| T::entries(d)[0]).collect();
-        zeros_and_gain(T::entries(&m.a), T::entries(&m.b), T::entries(&m.c), direct)
+    fn of<T: Num>(m: &Ss) -> R<(Vec<C>, C)> {
+        let x = explicit(m)?;
+        let own = &*x.model;
+        let direct: Vec<T> = [&own.d].into_iter().chain(&x.derivatives).map(|d| T::entries(d)[0]).collect();
+        zeros_and_gain(T::entries(&own.a), T::entries(&own.b), T::entries(&own.c), &direct, || Cow::Borrowed(m))
     }
-    let x = explicit(m)?;
-    if m.is_real() { of::<f64>(&x) } else { of::<C>(&x) }
-}
-
-/// The zeros and the gain of c (x I - A)^-1 b + d + d1 x + d2 x^2 + ..., where `d` has at least one
-/// coefficient.
-fn zeros_and_gain<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>, d: Vec<T>) -> R<(Vec<C>, C)> {
-    match d.iter().rposition(|v| *v != T::ZERO) {
-        None | Some(0) => proper_zeros(a, b, c, d[0]),
-        Some(last) => improper_zeros(&a, &b, &c, &d[..=last]),
-    }
-}
-
-/// The input u and its derivatives but the highest one are more states here. That one keeps the
-/// output at zero, so the poles of this larger model are the zeros.
-fn improper_zeros<T: Num>(a: &[T], b: &[T], c: &[T], d: &[T]) -> R<(Vec<C>, C)> {
-    let (n, k, gain) = (b.len(), d.len() - 1, d[d.len() - 1]);
-    let size = n + k;
-    let mut whole = vec![T::ZERO; size * size];
-    for j in 0..n {
-        whole[j * size..][..n].copy_from_slice(&a[j * n..(j + 1) * n]);
-    }
-    whole[n * size..][..n].copy_from_slice(b);
-    (1..k).for_each(|j| whole[(n + j) * size + n + j - 1] = T::ONE);
-    for (j, v) in c.iter().chain(&d[..k]).enumerate() {
-        let entry = &mut whole[j * size + size - 1];
-        *entry = entry.sub(v.div(gain));
-    }
-    // Exact zeros at the origin keep the phase of the model in its turn of 360 degrees.
-    let least = size as f64 * f64::EPSILON * norm(&whole);
-    let zeros = eigenvalues(&T::matrix(size, size, whole))?;
-    Ok((zeros.into_iter().map(|z| if z.abs() <= least { ZERO } else { z }).collect(), gain.complex()))
-}
-
-/// `zeros_and_gain` of a proper model.
-///
-/// While d = 0, the states that make the output zero are those of a model with one state less: in
-/// coordinates where the output is a multiple g of the last state, that state must stay zero, so
-/// its derivative is the output of the smaller model. The gain is the product of the g and of the
-/// final d (Emami-Naeini and Van Dooren, "Computation of zeros of linear multivariable systems",
-/// Automatica 18, 1982).
-fn proper_zeros<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>, mut d: T) -> R<(Vec<C>, C)> {
-    let ld = b.len();
-    if d == T::ZERO && (b.iter().all(|v| *v == T::ZERO) || c.iter().all(|v| *v == T::ZERO)) {
-        return Ok((Vec::new(), ZERO));
-    }
-    let (mut a, mut b, mut c) = scaled(a, b, c)?;
-    let mut n = ld;
-    let rounding = 4.0 * ld as f64 * f64::EPSILON;
-    let (size_a, size_b) = (rounding * norm(&a), rounding * norm(&b));
-    let mut gain: Option<T> = None;
-    while n > 0 && (d == T::ZERO || (gain.is_some() && d.abs() <= size_b)) {
-        if norm(&c[..n]) <= if gain.is_some() { size_a } else { 0.0 } {
-            return Ok((Vec::new(), ZERO));
-        }
-        let mut seen = (0..n).filter(|&k| c[k] != T::ZERO);
-        let g = if let (Some(k), None) = (seen.next(), seen.next()) {
-            // The output is one of the states, which only has to change places: no rounding.
-            a.chunks_exact_mut(ld).take(n).for_each(|col| col.swap(k, n - 1));
-            (0..n).for_each(|i| a.swap(i + k * ld, i + (n - 1) * ld));
-            b.swap(k, n - 1);
-            c[k]
-        } else {
-            let (v, g) = reflector(&c[..n]);
-            if let Some((v, f)) = v {
-                a.chunks_exact_mut(ld).take(n).for_each(|col| reflect(&mut col[..n], &v, f));
-                reflect(&mut b[..n], &v, f);
-                reflect_rows(&mut a, ld, n, &v, f);
-            }
-            g
-        };
-        gain = Some(gain.map_or(g, |k| k.mul(g)));
-        n -= 1;
-        c = (0..n).map(|j| a[n + j * ld]).collect();
-        d = b[n];
-    }
-    let gain = gain.map_or(d, |k| k.mul(d)).complex();
-    if is_zero(&gain) {
-        return Ok((Vec::new(), ZERO));
-    }
-    // What is left has an output that depends on the input, u = -c x / d keeps it at zero.
-    let kept: Vec<T> = (0..n).flat_map(|j| a[j * ld..j * ld + n].iter().copied()).collect();
-    b.truncate(n);
-    let closed = kept.iter().enumerate().map(|(k, v)| v.sub(b[k % n].mul(c[k / n]).div(d))).collect();
-    let all = eigenvalues(&T::matrix(n, n, closed))?;
-    let (own, added) = (norm(&kept), norm(&b) * norm(&c) / d.abs());
-    if added <= 1e3 * own {
-        return Ok((all, gain));
-    }
-    // With a small d some zeros are very large, and only those keep their digits here. The pencil
-    // gives the others.
-    let limit = (own * added).sqrt();
-    let mut zeros: Vec<C> = all.iter().copied().filter(|z| z.abs() > limit).collect();
-    let mut small = pencil_zeros(n, kept, b, c, d)?;
-    small.sort_by(|x, y| x.abs().total_cmp(&y.abs()));
-    small.truncate(n - zeros.len());
-    zeros.extend(small);
-    let whole = zeros.len() == n && (all.iter().all(|z| z.im == 0.0) || real_factors(&all).is_none() || real_factors(&zeros).is_some());
-    Ok((if whole { zeros } else { all }, gain))
-}
-
-/// The zeros as the generalized eigenvalues of the pencil [A b; c d] - x [I 0; 0 0], without the
-/// column that sees the output, so that nothing is divided by d.
-fn pencil_zeros<T: Num>(n: usize, a: Vec<T>, b: Vec<T>, c: Vec<T>, d: T) -> R<Vec<C>> {
-    let mut left = [a, b].concat();
-    let mut right = vec![T::ZERO; n * (n + 1)];
-    (0..n).for_each(|i| right[i * (n + 1)] = T::ONE);
-    if let (Some((v, f)), _) = reflector(&[c, vec![d]].concat()) {
-        reflect_rows(&mut left, n, n, &v, f);
-        reflect_rows(&mut right, n, n, &v, f);
-    }
-    left.truncate(n * n);
-    right.truncate(n * n);
-    eig_pencil(&T::matrix(n, n, left), &T::matrix(n, n, right))
+    if m.is_real() { of::<f64>(m) } else { of::<C>(m) }
 }
 
 /// The same model in states of similar sizes.
 #[allow(clippy::type_complexity)]
-fn scaled<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>) -> R<(Vec<T>, Vec<T>, Vec<T>)> {
+pub(super) fn scaled<T: Num>(a: Vec<T>, b: Vec<T>, c: Vec<T>) -> R<(Vec<T>, Vec<T>, Vec<T>)> {
     let n = b.len();
     if n == 0 {
         return Ok((a, b, c));
@@ -502,8 +422,9 @@ pub(super) fn balance<T: Num>(a: &mut [T], n: usize) -> Vec<f64> {
         for i in 0..n {
             let col: f64 = sizes[i * n..(i + 1) * n].iter().sum();
             let row: f64 = sizes[i..].iter().step_by(n).sum();
-            let diagonal = sizes[i * (n + 1)];
-            if col == diagonal || row == diagonal {
+            // A state apart from the others has no size to follow.
+            let alone = |first: usize, step: usize| (0..n).all(|k| k == i || sizes[first + k * step] == 0.0);
+            if alone(i * n, 1) || alone(i, n) {
                 continue;
             }
             let (mut c, mut r, mut f) = (col, row, 1.0);
