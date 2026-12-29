@@ -76,6 +76,9 @@ pub(crate) fn names(o: &Object, name: &str) -> Vec<String> {
 
 /// The outputs (`side` 0) or the inputs (1) that have this name, or that are in the group with it.
 pub(crate) fn channels_named(o: &Object, side: usize, name: &str) -> Option<Vec<usize>> {
+    if name.is_empty() {
+        return None;
+    }
     if let Some(k) = names(o, &format!("{}Name", SIDES[side])).iter().position(|n| n == name) {
         return Some(vec![k]);
     }
@@ -151,13 +154,19 @@ pub(crate) fn changed(new: &Object, old: Option<&Object>, pairs: &[(&str, Value)
             info.set(name, v);
         }
     }
+    check_format(new, &info)?;
+    Ok(attached(new, info))
+}
+
+/// Only the roots of a zpk in z^-1 can be displayed.
+fn check_format(new: &Object, info: &StructArray) -> R<()> {
     if let (Some(format), Some(variable)) = (info.get("DisplayFormat"), new.get("Variable")) {
         let (format, variable) = (format.text()?, variable.text()?);
         if variable.ends_with("^-1") {
             return rt_id("Control:ltiobject:zpkProperties3", format!("The value \"{format}\" for the \"DisplayFormat\" property is incompatible with the \"Variable\" property value of \"{variable}\"."));
         }
     }
-    Ok(attached(new, info))
+    Ok(())
 }
 
 /// The other properties are listed, with the only value they can have.
@@ -392,6 +401,61 @@ impl Side {
         Side { count, names, units, paths: None, groups }
     }
 
+    /// Gives the channels at these positions the names, units and groups of `new`, the outputs
+    /// (`which` 0) or the inputs (1) of a model assigned to them. When they are replaced as a whole,
+    /// those of `new` win; otherwise they only fill in what is missing, and the others are ignored.
+    fn assign(&mut self, which: usize, new: Side, at: &[usize], whole: bool) {
+        let ignored = |what: &str| {
+            let side = ["output", "input"][which];
+            warn(format!("In the assignment \"SYS(indices) = RHS,\" ignoring the {side} {what}s of RHS because of {what} conflicts with SYS."));
+        };
+        let is_none = |t: &Value| t.dims() == [0, 0];
+        for (own, given, what) in [(&mut self.names, new.names, "name"), (&mut self.units, new.units, "unit")] {
+            let Some(given) = given else { continue };
+            let own = own.get_or_insert_with(|| vec![Value::chars(""); self.count]);
+            let mut differ = false;
+            for (&k, v) in at.iter().zip(given) {
+                if whole || is_none(&own[k]) {
+                    own[k] = v;
+                } else {
+                    differ |= !is_none(&v) && own[k] != v;
+                }
+            }
+            if differ {
+                ignored(what);
+            }
+        }
+        // A channel that is assigned twice (`G(:,[1 1]) = rhs`) is once in a group.
+        let placed = |members: Vec<usize>| {
+            let mut placed = Vec::with_capacity(members.len());
+            members.into_iter().map(|k| at[k]).for_each(|k| if !placed.contains(&k) { placed.push(k) });
+            placed
+        };
+        let given: Vec<_> = new.groups.into_iter().map(|(name, members)| (name, placed(members))).collect();
+        if given.is_empty() {
+            return;
+        }
+        if whole {
+            self.groups.iter_mut().for_each(|(_, members)| members.retain(|k| !at.contains(k)));
+        } else {
+            // A group with the same name that has other channels among these.
+            let differs = |(name, new): &(String, Vec<usize>)| {
+                let old = self.groups.iter().find(|(n, _)| n == name).map(|(_, members)| members.iter().filter(|k| at.contains(k)).collect::<Vec<_>>());
+                old.is_some_and(|old| !old.is_empty() && (old.len() != new.len() || old.iter().any(|k| !new.contains(k))))
+            };
+            if given.iter().any(differs) {
+                return ignored("group");
+            }
+        }
+        for (name, new) in given {
+            match self.groups.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, members)) => new.into_iter().for_each(|k| if !members.contains(&k) { members.push(k) }),
+                None => self.groups.push((name, new)),
+            }
+        }
+        self.groups.retain(|(_, members)| !members.is_empty());
+    }
+
     /// The channels of all the sides, one after the other.
     fn joined(sides: &[Side]) -> Side {
         let mut all = Side { count: sides.iter().map(|s| s.count).sum(), ..Side::default() };
@@ -484,24 +548,40 @@ pub(crate) fn without(from: &Object, new: Value, at: &[IndexArg; 2]) -> Value {
     })
 }
 
-/// The names of the channels of `rhs` are ignored where those of the model that it goes into, at
-/// the subscripts `to`, are different.
-pub(crate) fn warn_ignored_names(into: &Object, rhs: &Object, to: &[IndexArg; 2]) {
-    for k in [1, 0] {
-        let name = format!("{}Name", SIDES[k]);
-        let (old, new) = (names(into, &name), names(rhs, &name));
-        let differ = |(at, new): (usize, &String)| old.get(at).is_some_and(|old| !old.is_empty() && !new.is_empty() && old != new);
-        if to[k].positions(size(into)[k]).into_iter().zip(&new).any(differ) {
-            warn(format!("In the assignment \"SYS(indices) = RHS,\" ignoring the {} names of RHS because of name conflicts with SYS.", ["output", "input"][k]));
-        }
+/// `new`, the model `into` after the assignment of `rhs` to the channels at the subscripts `to`.
+/// `states` gives the states of `into` that stay, before those of `rhs`, and `unit` the unit of time.
+pub(crate) fn assigned(into: &Object, rhs: &Value, to: &[IndexArg; 2], new: Value, states: &[usize], unit: &str) -> R<Value> {
+    let Value::Object(o) = &new else { return Ok(new) };
+    let rhs = if let Value::Object(r) = rhs { Some(r) } else { None };
+    let (own, given) = (of(into), rhs.and_then(of));
+    if own.is_none() && given.is_none() {
+        return Ok(new);
     }
-}
-
-/// `new`, the model `from` with some channels replaced, and perhaps new ones after the old ones.
-pub(crate) fn grown(from: &Object, new: Value) -> Value {
-    let Value::Object(o) = &new else { return new };
-    let now = size(o);
-    with_channels(from, new, |k, count| (now[k] != count).then(|| (0..now[k]).map(|i| (i < count).then_some(i)).collect()))
+    let (mut info, given) = (own.unwrap_or_default(), given.unwrap_or_default());
+    let (before, now) = (size(into), size(o));
+    let at = [0, 1].map(|k| to[k].positions(now[k]));
+    // One channel that is assigned to several gives them no names.
+    let named = rhs.is_some_and(|r| size(r) == at.each_ref().map(|at| at.len()));
+    // The warnings about the inputs come first.
+    for k in [1, 0] {
+        let mut side = Side::of(&info, SIDES[k], before[k]);
+        if now[k] != before[k] {
+            side = side.picked(&(0..now[k]).map(|i| (i < before[k]).then_some(i)).collect::<Vec<_>>());
+        }
+        if named {
+            side.assign(k, Side::of(&given, SIDES[k], at[k].len()), &at[k], matches!(to[1 - k], IndexArg::All));
+        }
+        side.store(SIDES[k], &mut info);
+    }
+    if is_ss(o) {
+        let kept = Side::of(&info, "State", order(into)).picked(&states.iter().copied().map(Some).collect::<Vec<_>>());
+        // The states of the realization of another class have no names.
+        let added = Side::of(&given, "State", order(o) - states.len());
+        Side::joined(&[kept, added]).store("State", &mut info);
+    }
+    let formats = [Some(into), rhs];
+    share(o, &mut info, unit, formats.into_iter().flatten())?;
+    Ok(attached(o, info))
 }
 
 /// `new` with the properties of `from`. For each side and its number of channels, `at` gives the
@@ -540,11 +620,14 @@ pub(crate) fn combined(which: &str, a: &[Value], new: Value) -> R<Value> {
     let models = &a[..if two.is_some() { a.len().min(2) } else { 1 }];
     if let Some(Value::Object(from)) = whole {
         let Value::Object(o) = kept(from, new) else { unreachable!("a model stays an object") };
-        if !is_ss(&o) || models.len() == 1 {
+        if models.len() == 1 {
             return Ok(Value::Object(o));
         }
         let mut info = of(&o).unwrap_or_default();
-        states(models.iter(), &o).unwrap_or_default().store("State", &mut info);
+        if is_ss(&o) {
+            states(models.iter(), &o).unwrap_or_default().store("State", &mut info);
+        }
+        share(&o, &mut info, &common_unit(models)?, objects(models))?;
         return Ok(attached(&o, info));
     }
     let [y1, u1] = sides(&a[0]);
@@ -639,9 +722,18 @@ pub(crate) fn together(models: &[Value], new: Value, joined: [bool; 2]) -> R<Val
     finished(models, new, ends, states)
 }
 
+/// The models among these values.
+fn objects(models: &[Value]) -> impl Iterator<Item = &Object> {
+    models.iter().filter_map(|v| if let Value::Object(o) = v { is_model(o).then_some(o) } else { None })
+}
+
 /// The unit of time of a combination of these models. A static gain takes that of the others.
 pub(crate) fn common_unit(models: &[Value]) -> R<String> {
-    let models: Vec<&Object> = models.iter().filter_map(|v| if let Value::Object(o) = v { is_model(o).then_some(o) } else { None }).collect();
+    unit_of(&objects(models).collect::<Vec<_>>())
+}
+
+/// `common_unit` of these models.
+pub(crate) fn unit_of(models: &[&Object]) -> R<String> {
     let units: Vec<String> = models.iter().map(|o| time_unit(o)).collect();
     if units.iter().all(|u| *u == units[0]) {
         return Ok(units.into_iter().next().unwrap_or_else(|| DEFAULT_UNIT.into()));
@@ -669,15 +761,24 @@ fn finished(models: &[Value], new: Value, ends: [Side; 2], states: Option<Side>)
     if let Some(states) = states {
         states.store("State", &mut info);
     }
-    if unit != DEFAULT_UNIT {
-        info.set("TimeUnit", Value::chars(&unit));
-    }
-    let mut formats = models.iter().filter_map(|v| if let Value::Object(o) = v { is_zpk(o).then(|| value(o, "DisplayFormat")) } else { None });
-    if let Some(format) = formats.next().filter(|_| is_zpk(o)) {
-        let in_z = o.get("Variable").is_some_and(|v| v.text().is_ok_and(|v| !v.ends_with("^-1")));
-        if in_z && format != default("DisplayFormat", &[0, 0], 0) && formats.all(|f| f == format) {
-            info.set("DisplayFormat", format);
-        }
-    }
+    share(o, &mut info, &unit, objects(models))?;
     Ok(attached(o, info))
+}
+
+/// Gives `info`, the properties of the model `new`, this unit of time and the display format of the
+/// models that it was made from. The last one in `DISPLAY_FORMATS` wins.
+fn share<'a>(new: &Object, info: &mut StructArray, unit: &str, models: impl Iterator<Item = &'a Object>) -> R<()> {
+    if unit == DEFAULT_UNIT {
+        info.remove_field("TimeUnit");
+    } else {
+        info.set("TimeUnit", Value::chars(unit));
+    }
+    if is_zpk(new) {
+        let rank = |o: &Object| of(o)?.get("DisplayFormat")?.text().ok().and_then(|f| DISPLAY_FORMATS.iter().position(|g| *g == f));
+        if let Some(k) = models.filter(|o| is_zpk(o)).filter_map(rank).max() {
+            info.set("DisplayFormat", Value::chars(DISPLAY_FORMATS[k]));
+        }
+        check_format(new, info)?;
+    }
+    Ok(())
 }

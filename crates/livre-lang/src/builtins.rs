@@ -1910,12 +1910,13 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 }
             }
             // MATLAB's exist reports 0 for a function or script in a package folder.
-            let function = it.has_function(&n) && !(n.contains('.') && it.function_file(&n).is_some());
+            let function = it.has_function(&n) && !(n.contains('.') && it.function_file(&n).is_some()) || crate::control::class::is_method(&n);
             // 1 variable, 5 built-in, 2 function or file, 7 folder.
             let found = match kind.as_str() {
                 "var" => if it.get_var(&n).is_some() { 1.0 } else { 0.0 },
                 "builtin" => if exists(&n) { 5.0 } else { 0.0 },
                 "dir" => if path.is_dir() { 7.0 } else { 0.0 },
+                "class" => if matches!(n.as_str(), "tf" | "zpk" | "ss") || it.find_class(&n).is_some() || crate::lang_more::BUILTIN_CLASSES.contains(&n.as_str()) { 8.0 } else { 0.0 },
                 "file" => if function || path.is_file() { 2.0 } else if path.is_dir() { 7.0 } else { 0.0 },
                 _ => if it.get_var(&n).is_some() { 1.0 } else if exists(&n) { 5.0 } else if function || path.is_file() { 2.0 } else if path.is_dir() { 7.0 } else { 0.0 },
             };

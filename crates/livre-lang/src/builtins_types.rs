@@ -3,7 +3,7 @@
 //! `anynan`, `functions`.
 
 use crate::builtins::{arg, one, Ret};
-use crate::control::{access, class};
+use crate::control::{access, channels, class};
 use crate::error::{rt, LangError};
 use crate::indexing;
 use crate::interp::Interpreter;
@@ -210,14 +210,17 @@ fn getfield(a: &[Value]) -> Ret {
     for f in &a[1..] {
         match f {
             Value::Cell(c) => {
-                let idx = c.data.iter().map(|x| index_from(x)).collect::<R<Vec<_>>>()?;
-                v = indexing::index(&v, &idx)?;
+                v = match &v {
+                    Value::Object(o) if class::is_model(o) => channels::read(o, &c.data)?,
+                    _ => indexing::index(&v, &c.data.iter().map(index_from).collect::<R<Vec<_>>>()?)?,
+                };
             }
             name => {
                 let n = name.text()?;
                 v = match &v {
                     Value::Struct(s) if s.elems.len() == 1 => s.get(&n).cloned().ok_or_else(|| LangError::new(format!("Unrecognized field name \"{n}\"."), 0))?,
                     Value::Struct(_) => return rt("Dot indexing is not supported for structure arrays with more than one element here."),
+                    Value::Object(o) if class::is_model(o) => access::property_value(o, access::property(&o.class.name, &n)?),
                     _ => return rt("Dot indexing is not supported for variables of this type."),
                 };
             }
@@ -240,7 +243,10 @@ fn set_path(base: Value, path: &[Value], value: Value) -> R<Value> {
     let Some((first, rest)) = path.split_first() else { return Ok(value) };
     match first {
         Value::Cell(c) => {
-            let idx = c.data.iter().map(|x| index_from(x)).collect::<R<Vec<_>>>()?;
+            let idx = match &base {
+                Value::Object(o) if class::is_model(o) => channels::assigned_subscripts(o, &c.data)?,
+                _ => c.data.iter().map(index_from).collect::<R<Vec<_>>>()?,
+            };
             let inner = if rest.is_empty() { value } else { set_path(indexing::index(&base, &idx).unwrap_or_else(|_| Value::empty()), rest, value)? };
             indexing::assign(Some(base), &idx, inner)
         }

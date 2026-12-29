@@ -56,11 +56,23 @@ fn is_first(k: &IndexArg) -> bool {
     matches!(k, IndexArg::All) || matches!(k, IndexArg::List { ix, .. } if ix == &[0])
 }
 
+/// The side that the only subscript of a model goes through, the outputs (0) or the inputs (1),
+/// when the other side has one channel.
+fn only_side(size: &[usize]) -> R<usize> {
+    match size {
+        [_, ..=1] => Ok(0),
+        [..=1, _] => Ok(1),
+        _ => rt_id("Control:ltiobject:subsref4", "Use two or more subscripts to index into MIMO models or model arrays, as in the \"sys(2,1)\" command."),
+    }
+}
+
 /// The outputs and the inputs that the subscripts of a model stand for.
 fn subscripts(o: &Object, idx: &[IndexArg]) -> R<[IndexArg; 2]> {
     match idx {
-        [k] if size(o).iter().all(|&n| n <= 1) => Ok([k.clone(), IndexArg::scalar(0)]),
-        [_] => rt_id("Control:ltiobject:subsref4", "Use two or more subscripts to index into MIMO models or model arrays, as in the \"sys(2,1)\" command."),
+        [k] => Ok(match only_side(&size(o))? {
+            0 => [k.clone(), IndexArg::scalar(0)],
+            _ => [IndexArg::scalar(0), k.clone()],
+        }),
         [i, j, rest @ ..] if rest.iter().all(is_first) => Ok([i.clone(), j.clone()]),
         _ => rt("Arrays of models are not supported yet."),
     }
@@ -78,36 +90,82 @@ fn each_table(o: &Object, [outputs, inputs]: &[IndexArg; 2], f: impl Fn(&Value, 
     Ok(Value::Object(Object { class: o.class.clone(), props: Rc::new(RefCell::new(changed.collect::<R<_>>()?)) }))
 }
 
+/// Whether a subscript is a colon.
+fn is_colon(v: &Value) -> bool {
+    matches!(v, Value::Num(m) if m.kind == Kind::Char && m.to_string_lossy() == ":")
+}
+
+/// The outputs (`side` 0) or the inputs (1) that a subscript names: one text, several strings, or a
+/// cell array of text. `None` when the subscript is not made of names.
+fn named_channels(o: &Object, side: usize, v: &Value) -> R<Option<IndexArg>> {
+    let names: Vec<String> = match v {
+        Value::Str(s) => s.data.iter().map(|t| t.clone().unwrap_or_default()).collect(),
+        Value::Cell(c) => {
+            let name = |t: &Value| match t {
+                Value::Num(m) if m.is_scalar() && m.kind != Kind::Char => Ok(m.data[0].to_string()),
+                t => t.text(),
+            };
+            c.data.iter().map(name).collect::<R<_>>()?
+        }
+        v if v.is_text() && !is_colon(v) => vec![v.text()?],
+        _ => return Ok(None),
+    };
+    if names.is_empty() {
+        return rt_id("Control:ltiobject:subsref6", "Specify channel or group names as character vectors, for example, \"sys({'y','z'},'group1')\".");
+    }
+    let mut ix = Vec::new();
+    for name in &names {
+        match (side < 2).then(|| metadata::channels_named(o, side, name)).flatten() {
+            Some(at) => ix.extend(at),
+            None => return rt_id("Control:ltiobject:subsref7", format!("The name \"{name}\" does not match any channel or group.")),
+        }
+    }
+    Ok(Some(IndexArg::List { dims: vec![1, ix.len()], ix, from_mask: false }))
+}
+
+/// The subscripts of `G(outputs,inputs) = rhs` as the user wrote them. Numbers may be those of new
+/// channels, but a name must be that of a channel or of a group.
+pub fn assigned_subscripts(o: &Object, given: &[Value]) -> R<Vec<IndexArg>> {
+    let side = if given.len() == 1 && !is_colon(&given[0]) { only_side(&size(o))? } else { 0 };
+    let one = |(k, v)| match named_channels(o, side + k, v)? {
+        Some(at) => Ok(at),
+        None => indexing::to_index_arg(v),
+    };
+    given.iter().enumerate().map(one).collect()
+}
+
+/// `G(:)` can only be read or removed when the model has one channel.
+fn check_all(size: &[usize]) -> R<()> {
+    if size.iter().any(|&n| n > 1) {
+        return rt_id("Control:ltiobject:subsref5", "Use two or more subscripts to select or delete all elements, as in the \"sys(:,:)\" command.");
+    }
+    Ok(())
+}
+
 /// `G(outputs,inputs)` with the subscripts as the user wrote them: numbers, or the names of
 /// channels or of groups of them.
 pub fn read(o: &Object, given: &[Value]) -> R<Value> {
     let size = size(o);
-    let is_colon = |v: &Value| matches!(v, Value::Num(m) if m.kind == Kind::Char && m.to_string_lossy() == ":");
-    if given.len() == 1 && size.iter().any(|&n| n > 1) && is_colon(&given[0]) {
-        return rt_id("Control:ltiobject:subsref5", "Use two or more subscripts to select or delete all elements, as in the \"sys(:,:)\" command.");
+    if given.len() == 1 && is_colon(&given[0]) {
+        check_all(&size)?;
     }
+    let side = if given.len() == 1 { only_side(&size)? } else { 0 };
     let one = |(k, v): (usize, &Value)| match v {
         Value::Num(m) if m.kind != Kind::Char => {
-            let outside = |x: f64| x < 1.0 || x > size.get(k).map_or(1.0, |&n| n as f64);
-            // One subscript for several channels is another error.
-            let checked = given.len() > 1 || size.iter().all(|&n| n <= 1);
-            if checked && m.kind != Kind::Logical && m.data.iter().any(|&x| outside(x)) {
+            let outside = |x: f64| x < 1.0 || x > size.get(side + k).map_or(1.0, |&n| n as f64);
+            if m.kind != Kind::Logical && m.data.iter().any(|&x| outside(x)) {
                 // One subscript goes through the outputs and then through the inputs.
-                return out_of_range(if given.len() == 1 { 1 } else { k });
+                return out_of_range(if given.len() == 1 && size[0] <= 1 { 1 } else { k });
             }
             if m.data.iter().any(|x| x.fract() != 0.0) {
                 return rt(format!("Index in position {} is invalid. Array indices must be positive integers or logical values.", k + 1));
             }
             indexing::to_index_arg(v)
         }
-        v if v.is_text() && !is_colon(v) => {
-            let name = v.text()?;
-            match (k < 2).then(|| metadata::channels_named(o, k, &name)).flatten() {
-                Some(ix) => Ok(IndexArg::List { dims: vec![1, ix.len()], ix, from_mask: false }),
-                None => rt_id("Control:ltiobject:subsref7", format!("The name \"{name}\" does not match any channel or group.")),
-            }
-        }
-        v => indexing::to_index_arg(v),
+        v => match named_channels(o, side + k, v)? {
+            Some(at) => Ok(at),
+            None => indexing::to_index_arg(v),
+        },
     };
     index(o, &given.iter().enumerate().map(one).collect::<R<Vec<_>>>()?)
 }
@@ -150,27 +208,33 @@ pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
         },
         _ => return rt("Only a model or a numeric matrix can be assigned to the channels of a model."),
     };
-    let to = subscripts(&base, idx)?;
+    if indexing::is_delete_rhs(rhs) && matches!(idx, [IndexArg::All]) {
+        check_all(&size(&base))?;
+    }
+    let mut to = subscripts(&base, idx)?;
     if indexing::is_delete_rhs(rhs) {
+        if idx.len() == 1 {
+            to[1 - only_side(&size(&base))?] = IndexArg::All;
+        }
         return removed(&base, &to);
     }
-    if idx.len() == 1 && !is_first(&to[0]) {
+    if idx.len() == 1 && !is_first(&to[0]) && size(&base).iter().all(|&n| n <= 1) {
         return rt("Arrays of models are not supported yet.");
     }
-    let new = match rhs {
-        Value::Object(o) if is_model(o) => {
-            metadata::warn_ignored_names(&base, o, &to);
-            model_from(o)?
-        }
-        Value::Num(k) if k.kind != Kind::Char => Model::Tf(gain(k)?),
+    let (new, unit) = match rhs {
+        Value::Object(o) if is_model(o) => (model_from(o)?, metadata::unit_of(&[&base, o])?),
+        Value::Num(k) if k.kind != Kind::Char => (Model::Tf(gain(k)?), metadata::unit_of(&[&base])?),
         v => return rt_id("Control:ltiobject:subsasgn3", format!("Cannot assign a model of class \"{}\" into a model of class \"{}\".", v.class_name(), base.class.name)),
     };
-    let new = model_value(&match model_from(&base)? {
-        Model::Tf(m) => Model::Tf(tf_assigned(m, &to, tf_of(new)?)?),
-        Model::Zpk(m) => Model::Zpk(zpk_assigned(m, &to, zpk_of(new)?)?),
-        Model::Ss(m) => Model::Ss(ss_assigned(&m, &to, &ss_of(new)?)?),
-    });
-    Ok(metadata::grown(&base, new))
+    let (new, states) = match model_from(&base)? {
+        Model::Tf(m) => (Model::Tf(tf_assigned(m, &to, tf_of(new)?)?), Vec::new()),
+        Model::Zpk(m) => (Model::Zpk(zpk_assigned(m, &to, zpk_of(new)?)?), Vec::new()),
+        Model::Ss(m) => {
+            let (m, states) = ss_assigned(&m, &to, &ss_of(new)?)?;
+            (Model::Ss(m), states)
+        }
+    };
+    metadata::assigned(&base, rhs, &to, model_value(&new), &states, &unit)
 }
 
 /// The subscript `[]`.
@@ -235,8 +299,8 @@ fn zpk_assigned(mut m: Zpk, to: &[IndexArg; 2], new: Zpk) -> R<Zpk> {
 /// The states of `new` follow those of `m`. The channels of `m` that stay are the sum of two parts:
 /// whole outputs, and the assigned outputs from the other inputs, or the same with inputs and
 /// outputs exchanged when that takes fewer states. Each part has its own copy of the states that
-/// its channels use, as in MATLAB.
-fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
+/// its channels use, as in MATLAB. Also gives the state of `m` that each of these is.
+fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<(Ss, Vec<usize>)> {
     let (size, from) = ((m.d.rows(), m.d.cols()), (new.d.rows(), new.d.cols()));
     let ts = ss_domain([m, new].into_iter())?;
     let mut d = entries(&m.d);
@@ -281,7 +345,7 @@ fn ss_assigned(m: &Ss, to: &[IndexArg; 2], new: &Ss) -> R<Ss> {
         Some(&(part, s)) => if i < size.0 && parts[part].0[i] { at(&m.c, i, s) } else { ZERO },
         None => rows[i].map_or(ZERO, |r| at(&new.c, r, j - kept)),
     });
-    Ok(Ss { a, b, c, d: built(ny, nu, |i, j| d[i + j * ny]), e, ts })
+    Ok((Ss { a, b, c, d: built(ny, nu, |i, j| d[i + j * ny]), e, ts }, states.into_iter().map(|(_, s)| s).collect()))
 }
 
 // ---- putting models together ----------------------------------------------------------------

@@ -275,7 +275,7 @@ fn set(it: &mut Interpreter, o: &Object, rest: &[Value], nargout: usize) -> R<Ve
         return Ok(vec![new]);
     }
     let Some(variable) = variable else {
-        return rt("The first argument of set must be a variable when there is no output.");
+        return rt_id("Control:ltiobject:setLTI5", "The first input argument of the \"set\" command must be a named variable.");
     };
     // The caller of the class method that forwarded the call here.
     it.in_workspace("caller", |it| {
