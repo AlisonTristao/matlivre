@@ -112,6 +112,14 @@ fn phase_margin(phase: f64) -> f64 {
     180.0 - (-phase).rem_euclid(360.0)
 }
 
+/// Whether the response `v` at `w` is on the negative real axis up to a rounding error, and stays
+/// there on both sides. Through a pole or a zero on the contour it changes its sign and its size.
+fn passes(c: &Channel, w: f64, v: C) -> R<bool> {
+    let on_axis = |h: C| h.re < 0.0 && h.im.abs() <= 0.1 * h.re.abs();
+    let beside = |h: C| on_axis(h) && h.abs() < 2.0 * v.abs() && v.abs() < 2.0 * h.abs();
+    Ok(on_axis(v) && beside(c.at(w * (1.0 - 1e-4))?) && beside(c.at(w * (1.0 + 1e-4))?))
+}
+
 fn of_model(e: &Entry) -> R<Margins> {
     let c = Channel::all(e)?.swap_remove(0);
     let w = c.wide_grid(1.0)?;
@@ -121,6 +129,9 @@ fn of_model(e: &Entry) -> R<Margins> {
     let end = nyquist_frequency(e.model.ts());
     let last = if end.is_finite() { c.at(end)? } else { c.value(C::new(f64::INFINITY, 0.0))? };
     for (h, w) in [(c.at(0.0)?, 0.0), (last, end)] {
+        if w == 0.0 && c.is_rounded_integrator() {
+            continue;
+        }
         if h.im == 0.0 && h.re < 0.0 && h.re.is_finite() {
             gains.push((-1.0 / h.re, w));
         }
@@ -137,6 +148,20 @@ fn of_model(e: &Entry) -> R<Margins> {
             // The sign also changes through a pole or a zero on the axis; those are no crossings.
             let around = h[p[0]].abs().max(h[p[1]].abs());
             if v.re < 0.0 && v.im.abs() <= 1e-6 * v.re.abs() && v.abs() <= 1e3 * around {
+                gains.push((1.0 / v.abs(), at));
+            }
+        }
+    }
+    // Where the response has few exact digits, as near several poles at z = 1, the imaginary part
+    // does not get that small. Between points that are clearly on either side there is a crossing.
+    let clear = |k: usize| h[k].im.abs() > c.rounding(w[k], h[k]);
+    let sided: Vec<usize> = sided.into_iter().filter(|&k| clear(k)).collect();
+    for p in sided.windows(2) {
+        let (a, b) = (w[p[0]], w[p[1]]);
+        if (h[p[0]].im > 0.0) != (h[p[1]].im > 0.0) && !gains.iter().any(|g| (a..=b).contains(&g.1)) {
+            let at = crossing(|w| Ok(c.at(w)?.im), a, b)?;
+            let v = c.at(at)?;
+            if passes(&c, at, v)? {
                 gains.push((1.0 / v.abs(), at));
             }
         }

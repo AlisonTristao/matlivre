@@ -16,7 +16,7 @@ use crate::builtins_funfun::warn;
 use crate::cplx::C;
 use crate::error::{rt, rt_id, LangError};
 use crate::interp::Interpreter;
-use crate::signal::poly::{real_col, roots_matlab};
+use crate::signal::poly::{polyval_c, real_col, roots_matlab};
 use crate::value::*;
 use std::f64::consts::PI;
 use std::rc::Rc;
@@ -230,6 +230,30 @@ impl<'a> Channel<'a> {
         self.value(point(w, self.ts))
     }
 
+    /// Whether the denominator of a discrete-time tf would be zero at z = 1 but for the last digit
+    /// of its coefficients, as that of (z-1)(z-0.3). The response at w = 0 then says nothing.
+    pub fn is_rounded_integrator(&self) -> bool {
+        let Source::Ratio(_, den) = self.source else { return false };
+        let largest = den.iter().map(|c| c.abs()).fold(0.0, f64::max);
+        self.ts != 0.0 && polyval_c(den, ONE).abs() <= f64::EPSILON * largest
+    }
+
+    /// About how large the rounding error of `h`, the response at `w`, is. It grows where the
+    /// numerator or the denominator is much smaller than its terms, as near a multiple pole. That
+    /// of an ss depends on its matrices, and shows in how far the value is from that of the factors.
+    pub fn rounding(&self, w: f64, h: C) -> f64 {
+        let x = point(w, self.ts);
+        let terms = |p: &[C]| p.iter().fold(0.0, |sum, c| sum * x.abs() + c.abs()) / polyval_c(p, x).abs();
+        let factors = |r: &[C]| r.iter().map(|r| x.abs().max(r.abs()) / x.sub(*r).abs()).sum::<f64>();
+        let unit = 2.0 * f64::EPSILON * h.abs();
+        let separate = || unit * (1.0 + factors(&self.zeros) + factors(&self.poles));
+        match &self.source {
+            Source::Ratio(num, den) => unit * (terms(num) + terms(den)),
+            Source::Factors => separate(),
+            Source::States(..) => separate().max(4.0 * factored_at(&self.zeros, &self.poles, self.k, x).sub(h).abs()),
+        }
+    }
+
     /// The phase of `h`, the response at `w` and so at the point `x`, in the turn that the zeros
     /// and poles add up to.
     fn phase(&self, w: f64, x: C, h: C) -> f64 {
@@ -313,17 +337,31 @@ impl<'a> Channel<'a> {
         let (mut low, mut high) = usual_range(one, self.ts)?;
         // Also where the response is too small to be shown.
         high = roots(self, self.ts).iter().map(Root::frequency).fold(high, f64::max);
-        if self.ts != 0.0 {
-            return Ok(grid(one, self.ts, (low * 1e-6, high)));
-        }
-        (low, high) = (low / 100.0, high * 100.0);
+        let discrete = self.ts != 0.0;
+        // In discrete time all of it, up to the Nyquist frequency.
+        (low, high) = if discrete { (low * 1e-6, nyquist_frequency(self.ts)) } else { (low / 100.0, high * 100.0) };
+        let (integrators, slow) = if discrete { self.integrators() } else { (0, 0.0) };
+        // Below this the rounding of the coefficients counts as much as the frequency; that of
+        // z - 1 hides sooner on which side of the real axis two integrators are.
+        let least = match integrators {
+            _ if !discrete => 0.0,
+            0 | 1 => 1e-12 / period(self.ts),
+            _ => 3e-8 / period(self.ts),
+        };
         // Towards both ends the response is a power of w.
         let mut reach = |ratio: f64, poles: i32| {
             let w = (ratio / level).powf(1.0 / poles as f64);
             if poles != 0 && w > 1e-100 && w < 1e100 {
-                (low, high) = (low.min(w / 10.0), high.max(w * 10.0));
+                (low, high) = (low.min(least.max(w / 10.0)), high.max(w * 10.0));
             }
         };
+        if discrete {
+            // Near z = 1 only the integrators change the response.
+            if integrators > 0 {
+                reach(slow.abs() / period(self.ts).powi(integrators as i32), integrators as i32);
+            }
+            return Ok(grid(one, self.ts, (low, high)));
+        }
         let last = |p: &[C]| p.iter().rev().find(|c| !is_zero(c)).map_or(0.0, |c| c.abs());
         // The logarithms do not overflow.
         let size = |r: &[C]| r.iter().filter(|r| !is_zero(r)).map(|r| r.abs().ln()).sum::<f64>();
@@ -772,6 +810,9 @@ fn bandwidth(it: &mut Interpreter, e: &Entry, drop: f64) -> R<f64> {
         return Ok(f64::NAN);
     }
     let c = Channel::all(e)?.swap_remove(0);
+    if c.is_rounded_integrator() {
+        return Ok(f64::INFINITY);
+    }
     let excess = |w: f64| Ok(c.at(w)?.abs() - level);
     let mut before = 0.0;
     for w in c.wide_grid(level)? {
