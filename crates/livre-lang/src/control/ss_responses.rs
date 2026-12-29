@@ -152,8 +152,16 @@ impl<'a> Continuous<'a> {
         whole.extend((0..n).map(|i| (0..nu).map(|j| s.b.data[i + j * n].abs()).sum::<f64>()));
         whole.push(0.0);
         let found = balance(&mut whole, n + 1);
-        let scale: Vec<f64> = found[..n].iter().map(|t| t / found[n]).collect();
-        let a: Vec<f64> = (0..n * n).map(|k| s.a.data[k] * (scale[k / n] / scale[k % n])).collect();
+        let mut scale: Vec<f64> = found[..n].iter().map(|t| t / found[n]).collect();
+        let mut a: Vec<f64> = (0..n * n).map(|k| s.a.data[k] * (scale[k / n] / scale[k % n])).collect();
+        // Inputs and outputs that are large beside slow poles can make A large, and the matrix
+        // exponential then loses all its digits. A is balanced alone in that case.
+        let mut alone = s.a.data.clone();
+        let own = balance(&mut alone, n);
+        let largest = |v: &[f64]| v.iter().fold(0.0, |l: f64, v| l.max(v.abs()));
+        if largest(&a) > 100.0 * largest(&alone) {
+            (scale, a) = (own, alone);
+        }
         let mut b: Vec<f64> = (0..n * nu).map(|k| s.b.data[k] / scale[k % n]).collect();
         let size = |v: &[f64]| v.iter().map(|v| v.abs()).sum::<f64>();
         let most = a.chunks_exact(n.max(1)).map(size).fold(0.0, f64::max);

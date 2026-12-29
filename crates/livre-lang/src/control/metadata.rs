@@ -91,6 +91,17 @@ pub(crate) fn time_unit(o: &Object) -> String {
     value(o, "TimeUnit").text().unwrap_or_default()
 }
 
+/// The seconds in a unit of time. A year has 365.25 days, and a month is a twelfth of it.
+pub(crate) fn seconds_in(unit: &str) -> f64 {
+    const SECONDS: [f64; 10] = [1e-9, 1e-6, 1e-3, 1.0, 60.0, 3600.0, 86400.0, 604800.0, 2629800.0, 31557600.0];
+    TIME_UNITS.iter().position(|u| *u == unit).map_or(1.0, |k| SECONDS[k])
+}
+
+/// The unit of frequency that belongs to a unit of time.
+pub(crate) fn frequency_unit(unit: &str) -> String {
+    format!("rad/{}", if unit == DEFAULT_UNIT { "s" } else { unit.trim_end_matches('s') })
+}
+
 /// The number of states of an ss, and 0 for the other classes.
 fn order(o: &Object) -> usize {
     o.class.prop_index("A").map_or(0, |at| o.props.borrow()[at].dims()[0])

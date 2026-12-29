@@ -2,16 +2,17 @@
 //!
 //! A continuous-time channel is realized in state space and sampled exactly: one matrix
 //! exponential gives the transition over a time step, which is then applied sample after sample.
-//! A discrete-time channel is run as its difference equation. An ss is simulated as a whole, by
-//! `ss_responses`.
+//! A discrete-time channel is run as its difference equation, or as one after the other for the
+//! factors of a zpk. An ss is simulated as a whole, by `ss_responses`.
 
 use super::analysis::{continuous, dc_gain, factored_dc_gain, is_stable};
 use super::class::{entries, is_model, model_from};
-use super::convert::to_tf;
+use super::convert::{expand, to_tf};
 use super::descriptor::without_e;
 use super::errors;
 use super::freqresp::Channel;
-use super::model::{is_zero, period, Model, Ss, Tf, ONE, ZERO};
+use super::metadata;
+use super::model::{is_zero, period, Model, Ss, Tf, Zpk, ONE, ZERO};
 use super::plots;
 use super::ss_responses::{forced, response, Samples};
 use super::statespace;
@@ -37,12 +38,16 @@ const MOST_SAMPLES: f64 = 100_000.0;
 pub(crate) struct Entry {
     pub model: Model,
     pub style: Option<Value>,
+    /// The unit of time.
+    pub unit: String,
+    /// This unit in those of the first model of a plot, whose times and frequencies it shows.
+    pub scale: f64,
 }
 
 impl Entry {
     /// The model in an object for which `is_model` holds.
     pub fn new(o: &Object) -> R<Entry> {
-        Ok(Entry { model: model_from(o)?, style: None })
+        Ok(Entry { model: model_from(o)?, style: None, unit: metadata::time_unit(o), scale: 1.0 })
     }
 
     /// The gain of every channel for a constant input.
@@ -100,19 +105,27 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         [t] => span(t)?,
         _ => return rt("Only one time argument can follow the models. Other options are not supported yet."),
     };
+    if !matches!(span, Span::Auto) {
+        check_units(&entries)?;
+    }
     // The modes choose the times and tell a plot which responses settle.
     let given = matches!(span, Span::Samples(..));
     let modes = entries.iter().map(|e| if given && nargout > 0 { Ok(Modes::default()) } else { modes(e, input) }).collect::<R<Vec<_>>>()?;
     let mut steps: Vec<f64> = entries.iter().zip(&modes).map(|(e, m)| if given { 0.0 } else { m.step(e.model.ts()) }).collect();
     let span = match (span, entries.as_slice()) {
         (Span::Auto, [e]) if nargout > 0 => {
-            let steps = duration(it, e, input, &modes[0], steps[0])?.samples(1.15);
+            let steps = duration(it, e, input, &modes[0], steps[0])?.shown(e.model.ts());
             Span::Samples(0.0, modes[0].step(e.model.ts()), steps + 1)
         }
         (Span::Auto, _) => {
             // A plot ends sooner than the outputs when a response grows, to show how it starts.
-            let ends = entries.iter().zip(&modes).filter_map(|(e, m)| horizon(&m.shown, e.model.ts(), 0.003, 1e3));
-            let last = ends.reduce(f64::max).unwrap_or_else(|| modes.iter().map(|m| span_without_scale(&m.shown, input)).fold(0.0, f64::max));
+            let wait = |e: &Entry, m: &Modes| m.channels.iter().map(|c| c.delays).max().unwrap_or(0) as f64 * period(e.model.ts());
+            let ends = entries.iter().zip(&modes).filter_map(|(e, m)| Some(e.scale * (horizon(&m.shown, e.model.ts(), 0.003, 1e3)? + wait(e, m))));
+            let without = entries.iter().zip(&modes).map(|(e, m)| e.scale * span_without_scale(&m.shown, input));
+            let last = ends.reduce(f64::max).unwrap_or_else(|| without.fold(0.0, f64::max));
+            // A discrete-time model has a sample for each period, however long it takes.
+            let longest = entries.iter().filter(|e| e.model.ts() != 0.0).map(|e| e.scale * MOST_PERIODS * period(e.model.ts()));
+            let last = longest.fold(last, f64::min);
             // Every system of a plot runs to the same final time; one alone keeps its own step.
             if let ([e], [dt]) = (entries.as_slice(), steps.as_slice()) { regular(last, *dt, e.model.ts()) } else { Span::To(0.0, last) }
         }
@@ -125,7 +138,11 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
     };
     let mut responses = Vec::with_capacity(entries.len());
     for (e, dt) in entries.iter().zip(steps) {
-        responses.push(respond(it, input, &e.model, dt, &span, nargout > 2)?);
+        // Each model runs in its own unit.
+        let own = if let Span::To(first, last) = span { &Span::To(first / e.scale, last / e.scale) } else { &span };
+        let mut r = respond(it, input, &e.model, dt, own, nargout > 2)?;
+        r.t.iter_mut().for_each(|t| *t *= e.scale);
+        responses.push(r);
     }
     if nargout == 0 {
         plots::responses(it, input, &entries, &modes.iter().map(|m| m.shown.clone()).collect::<Vec<_>>(), &responses)?;
@@ -154,7 +171,7 @@ fn with_states(e: &Entry) -> R<Entry> {
         Model::Ss(m) => Model::Ss(m.clone()),
         Model::Tf(m) => Model::Tf(m.clone()),
     };
-    Ok(Entry { model, style: None })
+    Ok(Entry { model, style: None, unit: e.unit.clone(), scale: e.scale })
 }
 
 /// The initial state that is given for all the models.
@@ -192,7 +209,19 @@ pub(crate) fn systems(a: &[Value], inputs: bool) -> R<(Vec<Entry>, &[Value])> {
     if entries.iter().any(|e| e.model.size().0 != ny || (inputs && e.model.size().1 != nu)) {
         return rt("The models must have the same numbers of outputs and inputs.");
     }
+    let unit = metadata::seconds_in(&first.unit);
+    for e in &mut entries {
+        e.scale = metadata::seconds_in(&e.unit) / unit;
+    }
     Ok((entries, &a[at..]))
+}
+
+/// Times that are given say nothing when the units of the models differ.
+fn check_units(entries: &[Entry]) -> R<()> {
+    if entries.iter().any(|e| e.unit != entries[0].unit) {
+        return rt_id("Control:analysis:AmbiguousTimeSpec", "All systems must have the same time units when specifying a time vector or final time.");
+    }
+    Ok(())
 }
 
 // ---- time ----------------------------------------------------------------------------------
@@ -259,6 +288,20 @@ fn spacing(t: &[f64]) -> R<f64> {
     Ok(dt)
 }
 
+/// Whether a pole of a continuous-time model is on the imaginary axis, apart from rounding errors.
+fn still(p: &C) -> bool {
+    p.re.abs() <= 1e-7 * p.abs()
+}
+
+/// Half a period of the oscillation of a pole, or 0. Near the Nyquist frequency the samples also
+/// go slowly in and out of step with it.
+fn half_period(p: &C, ts: f64) -> f64 {
+    let w = continuous(*p, ts).im.abs();
+    let slip = if ts == 0.0 { 0.0 } else { PI / period(ts) - w };
+    let half = |w: f64, size: f64| if w > 1e-9 * size { PI / w } else { 0.0 };
+    half(w, p.abs()).max(half(slip, w))
+}
+
 /// How long it takes until what is left of the transients is about `level`, or until an unstable
 /// response has grown by the factor `growth`; `None` for integrators and gains, which have no time
 /// scale of their own. The final times recorded from MATLAB R2026b leave from 0.04 % to 0.6 % of
@@ -266,8 +309,6 @@ fn spacing(t: &[f64]) -> R<f64> {
 fn horizon(poles: &[C], ts: f64, level: f64, growth: f64) -> Option<f64> {
     // A pole at z = 0 vanishes at once.
     let poles: Vec<C> = poles.iter().filter(|p| ts == 0.0 || !is_zero(p)).map(|p| continuous(*p, ts)).collect();
-    let fastest = poles.iter().map(|p| p.abs()).fold(0.0, f64::max);
-    let still = |p: &C| p.re.abs() <= 1e-7 * fastest;
     let rate = poles.iter().filter(|p| !still(p)).map(|p| p.re).fold(0.0, f64::max);
     let mut last = 0.0f64;
     if rate > 0.0 {
@@ -278,7 +319,7 @@ fn horizon(poles: &[C], ts: f64, level: f64, growth: f64) -> Option<f64> {
             let alike = poles.iter().filter(|q| !still(q) && q.re >= 1.5 * p.re && q.im * p.im >= 0.0).count();
             last = last.max((alike as f64 - 1.0 - level.ln()) / -p.re);
         }
-        for p in poles.iter().filter(|p| still(p) && p.abs() > 1e-7 * fastest) {
+        for p in poles.iter().filter(|p| still(p) && !is_zero(p)) {
             last = last.max(10.0 * std::f64::consts::TAU / p.abs());
         }
     }
@@ -310,6 +351,8 @@ struct Modes {
 }
 
 struct ChannelModes {
+    /// The number of poles at z = 0, which delay the response or end it.
+    delays: usize,
     /// The poles that are neither integrators nor at z = 0, and the size of their parts.
     parts: Vec<(C, f64)>,
     /// Whether the channel has poles at all.
@@ -322,8 +365,10 @@ struct ChannelModes {
 }
 
 /// A mode is left out when its part of the response is less than this beside the largest one. The
-/// steps recorded from MATLAB R2026b show parts of 0.1 and leave out parts of 0.05.
-const SMALLEST_PART: f64 = 0.07;
+/// steps recorded from MATLAB R2026b show parts of 0.1 and leave out parts of 0.099. The parts of
+/// poles that are close to each other are large and cancel, so a much slower one is also kept when it
+/// is this large beside the final value.
+const SMALLEST_PART: f64 = 0.0999999;
 
 fn modes(e: &Entry, input: Input) -> R<Modes> {
     let ts = e.model.ts();
@@ -335,7 +380,7 @@ fn modes(e: &Entry, input: Input) -> R<Modes> {
                 None => x0.to_vec(),
                 Some(e) => (0..x0.len()).map(|i| (0..x0.len()).map(|j| e.data[i + j * x0.len()] * x0[j]).sum()).collect(),
             });
-            started = Entry { model: Model::Ss(Ss { b, d: Matrix::zeros(m.d.rows(), 1), ..m.clone() }), style: None };
+            started = Entry { model: Model::Ss(Ss { b, d: Matrix::zeros(m.d.rows(), 1), ..m.clone() }), style: None, unit: e.unit.clone(), scale: e.scale };
             &started
         }
         _ => e,
@@ -347,22 +392,26 @@ fn modes(e: &Entry, input: Input) -> R<Modes> {
         let largest = parts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
         let grows = |p: &C| continuous(*p, ts).re > 0.0;
         let seen = |p: &&(C, f64)| largest.is_finite() && p.1 >= largest + if grows(&p.0) { 1e-10f64 } else { SMALLEST_PART }.ln();
-        let kept: Vec<(C, f64)> = parts.iter().filter(seen).map(|p| (p.0, p.1.exp())).collect();
         let rate = |p: &C| -continuous(*p, ts).re;
-        let slowest = kept.iter().map(|p| rate(&p.0)).fold(f64::INFINITY, f64::min);
         let (integrators, left) = if c.is_nothing() { (0, 0.0) } else { c.integrators() };
+        let level = match (step, integrators) {
+            (true, 0) => left,
+            (false, 1) => if ts == 0.0 { left } else { left / period(ts) },
+            _ => 0.0,
+        };
+        let fastest = parts.iter().filter(seen).map(|p| rate(&p.0)).fold(f64::INFINITY, f64::min);
+        let tail = |p: &&(C, f64)| step && level != 0.0 && !grows(&p.0) && rate(&p.0) < fastest / 100.0 && p.1 >= (SMALLEST_PART * level.abs()).ln();
+        let kept: Vec<(C, f64)> = parts.iter().filter(|p| seen(p) || tail(p)).map(|p| (p.0, p.1.exp())).collect();
+        let slowest = kept.iter().map(|p| rate(&p.0)).fold(f64::INFINITY, f64::min);
         all.shown.extend(kept.iter().map(|p| p.0));
         all.shown.extend(vec![if ts == 0.0 { ZERO } else { ONE }; integrators]);
         all.channels.push(ChannelModes {
             dynamic: if let Model::Ss(m) = &e.model { m.order() > 0 } else { c.is_dynamic() },
-            slower: parts.iter().any(|p| p.1.is_finite() && rate(&p.0) < slowest),
+            slower: parts.iter().any(|p| p.1.is_finite() && !grows(&p.0) && rate(&p.0) < slowest),
             parts: kept,
             integrators,
-            level: match (step, integrators) {
-                (true, 0) => left,
-                (false, 1) => if ts == 0.0 { left } else { left / period(ts) },
-                _ => 0.0,
-            },
+            level,
+            delays: c.delays(),
         });
     }
     Ok(all)
@@ -374,7 +423,7 @@ impl Modes {
     /// period, whichever is least, but not much less than the first. This rule gives the steps
     /// recorded from MATLAB R2026b, and that of the example of `stepinfo` in the documentation.
     fn step(&self, ts: f64) -> f64 {
-        let slowest = self.shown.iter().map(|p| p.re.abs()).fold(f64::INFINITY, f64::min);
+        let slowest = self.shown.iter().map(|p| if still(p) { 0.0 } else { p.re.abs() }).fold(f64::INFINITY, f64::min);
         self.step_with(ts, slowest)
     }
 
@@ -390,7 +439,6 @@ impl Modes {
         }
         let size = self.shown.iter().map(|p| p.abs()).fold(0.0, f64::max);
         let fastest = self.shown.iter().map(|p| p.re.abs()).fold(0.0, f64::max);
-        let slowest = if slowest > 1e-7 * size { slowest } else { 0.0 };
         // Integrators and gains have no time scale of their own.
         if size == 0.0 {
             return 0.01;
@@ -403,33 +451,67 @@ impl Modes {
     }
 }
 
-/// How many steps it takes to see a response.
+/// How many steps it takes to see a response, and how it ends.
 struct Duration {
     steps: f64,
-    /// Whether the steps are those until it settles, after which it goes on for a while.
-    settles: bool,
+    end: End,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// Nowhere: the steps are all that is shown.
+    Open,
+    Settled,
+    /// It still goes slowly towards its final value.
+    Drifting,
+}
+
+/// How far ahead a response is watched for changes, in steps.
+const AHEAD: f64 = 500.0;
+
+/// The most periods of a discrete-time response whose times are automatic.
+const MOST_PERIODS: f64 = 900_000.0;
+
+/// A response that ends at 0 and has not started after this many samples is taken for no response,
+/// as MATLAB R2026b does: it shows an impulse after 49 periods, but not one after 50.
+const LATEST_START: usize = 50;
+
+/// The next multiple of ten.
+fn tens(steps: f64) -> f64 {
+    10.0 * (steps / 10.0 - 1e-9).ceil()
 }
 
 impl Duration {
-    /// The number of steps when the response runs `more` times as long as it takes to settle.
-    fn samples(&self, more: f64) -> usize {
-        (if self.settles { more * self.steps } else { self.steps }).floor() as usize
+    /// The steps that `step` and `impulse` give, which go on for a while after the response settles.
+    fn shown(&self, ts: f64) -> usize {
+        let least = if ts != 0.0 { 20.0 } else { 0.0 };
+        (if self.end == End::Open { self.steps } else { (1.15 * self.steps).max(least) }).floor() as usize
+    }
+
+    /// The steps that `stepinfo` looks at. This rule gives all the numbers recorded from MATLAB R2026b.
+    fn measured(&self) -> usize {
+        let n = self.steps;
+        (match self.end {
+            End::Open => n,
+            End::Settled => tens((n + 50.0).max(4.0 * n / 3.0)) - 1.0,
+            End::Drifting => (n + AHEAD).max(2.0 * n) - 1.0,
+        }) as usize
     }
 }
 
 /// The steps of `dt` until a response stays within 1 % of its range around its final value, in
-/// tens; or until an unstable one is out of sight. The numbers recorded from MATLAB R2026b follow
-/// this rule for one mode or a pair and are up to a third larger for some sums of modes.
+/// tens; or until an unstable one is out of sight. Most of the numbers recorded from MATLAB R2026b
+/// are up to a third larger than this, by no rule that shows in them.
 fn duration(it: &mut Interpreter, e: &Entry, input: Input, modes: &Modes, dt: f64) -> R<Duration> {
     let ts = e.model.ts();
     let step = input == Input::Step;
-    let fixed = |steps: f64| Ok(Duration { steps, settles: false });
+    let open = |steps: f64| Ok(Duration { steps, end: End::Open });
     if modes.channels.iter().all(|c| !c.dynamic) {
-        return fixed(if ts == 0.0 { 49.0 } else { 10.0 });
+        return open(if ts == 0.0 { 49.0 } else { 10.0 });
     }
-    let most = if ts == 0.0 { 90_000.0 } else { 900_000.0 };
+    let most = if ts == 0.0 { 90_000.0 } else { MOST_PERIODS };
     let rate = |p: &C| -continuous(*p, ts).re;
-    let still = |p: &C| rate(p).abs() <= 1e-7 * continuous(*p, ts).abs();
+    let still = |p: &C| still(&continuous(*p, ts));
     let parts = || modes.channels.iter().flat_map(|c| &c.parts);
     // An unstable response grows by 25 decades, and by a quarter of a decade less for each decade
     // that it starts above 1.
@@ -438,33 +520,53 @@ fn duration(it: &mut Interpreter, e: &Entry, input: Input, modes: &Modes, dt: f6
         decade * (25.0 - 0.25 * p.1.log10()) + 3.8
     });
     if let Some(steps) = growth.reduce(f64::min) {
-        return fixed(steps.min(most));
+        return open(steps.min(most));
     }
     let unbounded = |c: &ChannelModes| c.integrators > if step { 0 } else { 1 };
     if modes.channels.iter().any(unbounded) || parts().any(|p| still(&p.0)) {
-        return fixed(most);
+        return open(most);
     }
-    // The time in which the slowest mode falls to 1 %.
-    let tens = |steps: f64| 10.0 * (steps / 10.0 - 1e-9).ceil();
-    let alone = |c: &ChannelModes| c.parts.iter().map(|p| 100f64.ln() / rate(&p.0) / dt).fold(0.0, f64::max);
-    let mut count = 2.0 * tens(modes.channels.iter().map(alone).fold(10.0, f64::max));
-    if parts().next().is_none() {
-        return fixed(20.0);
+    if parts().next().is_none() && modes.channels.iter().all(|c| c.delays == 0) {
+        return open(20.0);
     }
+    // The steps in which a mode, and the slowest one that is seen after a delay, falls to 1 %.
+    let alone = |p: &C| 100f64.ln() / rate(p) / dt;
+    // MATLAB R2026b takes an impulse for settled when what is left of it needs more periods than
+    // that to vanish.
+    let endless = |p: &C| ts != 0.0 && !step && alone(p) > most;
+    let slowest = |c: &ChannelModes| c.parts.iter().filter(|p| !endless(&p.0)).map(|p| alone(&p.0)).fold(0.0, f64::max) + c.delays as f64;
+    let slower = modes.channels.iter().any(|c| c.slower);
+    // Not much further, where the rounding errors of an unstable mode that a zero cancels grow.
+    let first = tens(modes.channels.iter().map(slowest).fold(10.0, f64::max) + 1.0);
+    let mut count = if slower { 2.0 * first + AHEAD } else { 1.5 * first };
     loop {
         count = count.min(most);
         let r = respond(it, input, &e.model, dt, &Span::Samples(0.0, dt, count as usize + 1), false)?;
-        let mut steps = 0.0f64;
+        let (mut steps, mut end) = (0.0f64, End::Settled);
         for (c, y) in modes.channels.iter().zip(&r.y) {
-            let level = if c.slower { y[y.len() - 1] } else { c.level };
+            if c.delays > 0 && c.level == 0.0 && y.iter().take(LATEST_START).all(|v| *v == 0.0) {
+                steps = steps.max(10.0);
+                continue;
+            }
             let (low, high) = y.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
-            let last = y.iter().rposition(|v| (v - level).abs() > 0.01 * (1.0 - 1e-6) * (high - low)).map_or(0.0, |k| k as f64 + 1.0);
-            let first = alone(c);
-            steps = steps.max(if last < first - 3.0 { tens(first) } else { tens(last.max(first) + 1.0) });
+            let near = |v: f64, level: f64| (v - level).abs() <= 0.01 * (1.0 - 1e-6) * (high - low);
+            let level = if c.parts.iter().any(|p| endless(&p.0)) { y[y.len() - 1] } else { c.level };
+            let settled = y.iter().rposition(|v| !near(*v, level)).map_or(0, |k| k + 1);
+            // A mode that is too slow to be seen may take very long to bring it there. The response
+            // then ends where it goes on nearly flat, soon after the other modes are gone.
+            let first = tens(slowest(c) + 1.0) as usize;
+            let is_flat = |k: &usize| y.get(*k..=k + AHEAD as usize).is_some_and(|ahead| ahead.iter().all(|v| near(*v, ahead[ahead.len() - 1])));
+            let flat = (first..2 * first).step_by(10).take_while(|k| c.slower && *k < settled).find(is_flat);
+            if flat.is_some() {
+                end = End::Drifting;
+            }
+            // The samples may miss the peaks of a pair, which fall like its size.
+            let peaks = c.parts.iter().filter(|p| continuous(p.0, ts).im != 0.0).map(|p| alone(&p.0)).fold(0.0, f64::max);
+            let last = if (settled as f64) < peaks - 3.0 { peaks } else { peaks.max(settled as f64) + 1.0 };
+            steps = steps.max(flat.map_or(tens(last), |k| k as f64));
         }
         if steps <= 0.9 * count || count >= most {
-            let steps = steps.min(most);
-            return Ok(if ts != 0.0 && steps < 20.0 { Duration { steps: 20.0, settles: false } } else { Duration { steps, settles: steps < most } });
+            return Ok(if steps < most { Duration { steps, end } } else { Duration { steps: most, end: End::Open } });
         }
         count *= 2.0;
     }
@@ -491,23 +593,15 @@ fn respond(it: &mut Interpreter, input: Input, m: &Model, dt: f64, span: &Span, 
         Span::Auto => unreachable!("replaced by a final time"),
     };
     let t = (0..count).map(|k| start + first + k as f64 * dt).collect();
-    let expanded;
-    let m = match m {
-        Model::Ss(m) => {
-            let r = response(it, input, m, &Samples { first, dt, count, keep })?;
-            return Ok(Response { t, y: r.y, x: r.x });
-        }
-        Model::Zpk(m) => {
-            expanded = to_tf(m)?;
-            &expanded
-        }
-        Model::Tf(m) => m,
-    };
-    let mut y = Vec::with_capacity(m.num.len());
-    for (n, d) in m.num.iter().zip(&m.den) {
-        let (b, a) = proper(n, d)?;
-        y.push(if m.ts == 0.0 {
-            free_response(it, input, &b, &a, first, dt, count)?
+    if let Model::Ss(m) = m {
+        let r = response(it, input, m, &Samples { first, dt, count, keep })?;
+        return Ok(Response { t, y: r.y, x: r.x });
+    }
+    let mut y = Vec::new();
+    for equations in channels(m)? {
+        y.push(if ts == 0.0 {
+            let (b, a) = &equations[0];
+            free_response(it, input, b, a, first, dt, count)?
         } else {
             let skipped = (first / dt).round() as usize;
             let mut u = vec![if input == Input::Step { 1.0 } else { 0.0 }; skipped + count];
@@ -515,7 +609,7 @@ fn respond(it: &mut Interpreter, input: Input, m: &Model, dt: f64, span: &Span, 
                 // A pulse of unit area.
                 u[0] = 1.0 / dt;
             }
-            recursion(&b, &a, u).split_off(skipped)
+            run(&equations, u).split_off(skipped)
         });
     }
     Ok(Response { t, y, x: Vec::new() })
@@ -545,7 +639,48 @@ fn proper(n: &[C], d: &[C]) -> R<(Vec<f64>, Vec<f64>)> {
     Ok((over(n), over(d)))
 }
 
-/// The difference equation of a discrete-time channel.
+/// The real coefficients (b, a) of a transfer function, with a[0] = 1.
+type Equation = (Vec<f64>, Vec<f64>);
+
+/// The equations of each channel of a tf or a zpk, in series. A discrete-time zpk has one for each
+/// pole or pair: the coefficients of all of them together say too little about poles near z = 1.
+fn channels(m: &Model) -> R<Vec<Vec<Equation>>> {
+    let whole = |m: &Tf| m.num.iter().zip(&m.den).map(|(n, d)| Ok(vec![proper(n, d)?])).collect();
+    match m {
+        Model::Tf(m) => whole(m),
+        Model::Zpk(m) if m.ts == 0.0 => whole(&to_tf(m)?),
+        Model::Zpk(m) => (0..m.k.len()).map(|k| factors(m, k)).collect(),
+        Model::Ss(_) => unreachable!("simulated as a whole"),
+    }
+}
+
+/// The equations of channel k of a zpk, the gain in the first one.
+fn factors(m: &Zpk, k: usize) -> R<Vec<Equation>> {
+    if is_zero(&m.k[k]) {
+        return Ok(vec![(vec![0.0], vec![1.0])]);
+    }
+    if m.z[k].len() > m.p[k].len() {
+        return improper();
+    }
+    let mut sections = statespace::sections(&m.z[k], &m.p[k]);
+    if sections.is_empty() {
+        // A gain is a section without roots.
+        sections.push(Default::default());
+    }
+    let mut gain = m.k[k];
+    let equation = |(p, z): (Vec<C>, Vec<C>)| {
+        let len = p.len() + 1;
+        proper(&expand(&z, std::mem::replace(&mut gain, ONE), len), &expand(&p, ONE, len))
+    };
+    sections.into_iter().map(equation).collect()
+}
+
+/// The output of difference equations in series.
+fn run(equations: &[Equation], u: Vec<f64>) -> Vec<f64> {
+    equations.iter().fold(u, |u, (b, a)| recursion(b, a, u))
+}
+
+/// The output of the difference equation of a discrete-time transfer function.
 fn recursion(b: &[f64], a: &[f64], mut u: Vec<f64>) -> Vec<f64> {
     let n = a.len() - 1;
     // The transposed direct form; the last entry of the state stays 0.
@@ -562,7 +697,8 @@ fn recursion(b: &[f64], a: &[f64], mut u: Vec<f64>) -> Vec<f64> {
 }
 
 /// The companion form of a channel, by columns: x' = A x + e1 r u, y = c x + d u. Measuring time
-/// in units of 1/r keeps the entries of the companion matrix at 1 or less.
+/// in units of 1/r keeps the entries of the companion matrix at 1 or less, and balancing it keeps
+/// the digits of poles that are far apart.
 struct Companion {
     n: usize,
     a: Vec<f64>,
@@ -584,6 +720,11 @@ fn companion(b: &[f64], a: &[f64]) -> Companion {
             m[(k - 1) * n + k] = r;
         }
         c.push((b[k] - a[k] * b[0]) / scale);
+    }
+    let scale = statespace::balance(&mut m, n);
+    for (v, s) in c.iter_mut().zip(&scale) {
+        // The input still enters the first state alone.
+        *v *= s / scale[0];
     }
     Companion { n, a: m, r, c, d: b[0] }
 }
@@ -720,25 +861,25 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
         let text = "When simulating the response to a specific input signal, the input data U must be a matrix with as many rows as samples in the time vector T, and as many columns as input channels.";
         return rt_id("Control:analysis:rfinputs19", text);
     }
+    check_units(entries)?;
     let dt = spacing(&t)?;
     let inputs: Vec<&[f64]> = u.data.chunks_exact(count).collect();
     let mut responses = Vec::with_capacity(entries.len());
     for Entry { model, .. } in entries {
         check_period(model.ts(), dt)?;
         let (y, x) = match model {
-            Model::Tf(m) => (each_forced(it, m, &inputs, (dt, count), lines)?, Vec::new()),
             // The initial state is the one of the ss that a zpk converts to.
             Model::Zpk(m) if x0.is_some() => {
                 let x0 = x0.clone().unwrap_or_default();
                 let r = forced(it, &statespace::from_zpk(m)?, &inputs, &x0, lines, &Samples { first: 0.0, dt, count, keep: false })?;
                 (r.y, Vec::new())
             }
-            Model::Zpk(m) => (each_forced(it, &to_tf(m)?, &inputs, (dt, count), lines)?, Vec::new()),
             Model::Ss(m) => {
                 let x0 = x0.clone().unwrap_or_else(|| vec![0.0; m.order()]);
                 let r = forced(it, m, &inputs, &x0, lines, &Samples { first: 0.0, dt, count, keep: nargout > 2 })?;
                 (r.y, r.x)
             }
+            m => (each_forced(it, m, &inputs, (dt, count), lines)?, Vec::new()),
         };
         responses.push(Response { t: t.clone(), y, x });
     }
@@ -751,14 +892,19 @@ fn lsim(it: &mut Interpreter, entries: &[Entry], rest: &[Value], nargout: usize)
     Ok(vec![Value::Num(Matrix::new(count, r.y.len(), r.y.concat())), real_col(r.t), x])
 }
 
-/// The outputs of a transfer function, whose channels are simulated one by one.
-fn each_forced(it: &mut Interpreter, m: &Tf, inputs: &[&[f64]], (dt, count): (f64, usize), lines: Option<bool>) -> R<Vec<Vec<f64>>> {
-    let mut y = vec![vec![0.0; count]; m.ny];
-    for (k, (n, d)) in m.num.iter().zip(&m.den).enumerate() {
-        let (b, a) = proper(n, d)?;
-        let u = inputs[k / m.ny];
-        let part = if m.ts == 0.0 { forced_response(it, &b, &a, u, dt, lines.unwrap_or_else(|| is_smooth(u)))? } else { recursion(&b, &a, u.to_vec()) };
-        y[k % m.ny].iter_mut().zip(part).for_each(|(sum, v)| *sum += v);
+/// The outputs of a tf or a zpk, whose channels are simulated one by one.
+fn each_forced(it: &mut Interpreter, m: &Model, inputs: &[&[f64]], (dt, count): (f64, usize), lines: Option<bool>) -> R<Vec<Vec<f64>>> {
+    let ny = m.size().0;
+    let mut y = vec![vec![0.0; count]; ny];
+    for (k, equations) in channels(m)?.into_iter().enumerate() {
+        let u = inputs[k / ny];
+        let part = if m.ts() == 0.0 {
+            let (b, a) = &equations[0];
+            forced_response(it, b, a, u, dt, lines.unwrap_or_else(|| is_smooth(u)))?
+        } else {
+            run(&equations, u.to_vec())
+        };
+        y[k % ny].iter_mut().zip(part).for_each(|(sum, v)| *sum += v);
     }
     Ok(y)
 }
@@ -798,14 +944,36 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
             let ts = m.ts();
             (ny, nu) = m.size();
             let modes = modes(&e, Input::Step)?;
-            if is_stable(&modes.shown, ts) {
+            // So slow in discrete time that no response shows how it ends.
+            let endless = |p: &C| ts != 0.0 && -continuous(*p, ts).re * period(ts) * MOST_PERIODS < 100f64.ln();
+            if is_stable(&modes.shown, ts) && !modes.shown.iter().any(endless) {
                 // The characteristics are read off the same samples as in MATLAB, which simulates
                 // for longer than `step` does.
                 let dt = modes.step(ts);
-                let steps = duration(it, &e, Input::Step, &modes, dt)?.samples(1.45);
-                let r = respond(it, Input::Step, m, dt, &Span::Samples(0.0, dt, steps + 1), false)?;
-                for (y, last) in r.y.iter().zip(e.dc_gains()?) {
-                    table.push(characteristics(&r.t, y, 0.0, last.re, &limits, ts == 0.0));
+                let duration = duration(it, &e, Input::Step, &modes, dt)?;
+                let levels = e.dc_gains()?;
+                let mut measure = |steps: usize| -> R<Vec<_>> {
+                    let r = respond(it, Input::Step, m, dt, &Span::Samples(0.0, dt, steps + 1), false)?;
+                    Ok(r.y.iter().zip(&levels).map(|(y, last)| characteristics(&r.t, y, 0.0, last.re, &limits, ts == 0.0)).collect())
+                };
+                let mut steps = duration.measured();
+                table = measure(steps)?;
+                // MATLAB often takes up to a third more steps, in which a response with a high peak
+                // reaches the usual 2 % around its small final value.
+                let late = |(row, last): (&[f64; 9], &C)| row[2].is_nan() && last.re != 0.0;
+                if duration.end == End::Settled && limits.settling >= 0.02 && table.iter().zip(&levels).any(late) {
+                    steps += steps / 3;
+                    table = measure(steps)?;
+                }
+                // An oscillation may cross the final value just at the end. It has settled only if it
+                // stays there for half a period more.
+                let half = modes.shown.iter().map(|p| half_period(p, ts)).fold(0.0, f64::max);
+                let doubtful = |row: &[f64; 9]| row[1].max(row[2]) + half > steps as f64 * dt;
+                if duration.end == End::Settled && half > 0.0 && table.iter().any(doubtful) {
+                    for (row, longer) in table.iter_mut().zip(measure(2 * steps)?) {
+                        // Those that did not settle keep the NaN that MATLAB gives.
+                        row.iter_mut().zip(longer).skip(1).take(2).filter(|(v, _)| !v.is_nan()).for_each(|(v, l)| *v = l);
+                    }
                 }
             } else {
                 let text = "Simulation did not reach steady state. Please specify YFINAL if this system is stable and eventually settles.";

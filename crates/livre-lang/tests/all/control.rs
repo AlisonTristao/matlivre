@@ -1860,6 +1860,93 @@ fn stepinfo_corner_cases_recorded() {
 }
 
 #[test]
+fn stepinfo_waits_for_slow_tails() {
+    // A part that is too small to choose the step still counts; from MATLAB R2026b.
+    holds("R = [.1 3.8056 32.189;.05 2.7099 18.326;.04 2.5822 13.864;.03 2.4694 8.3419;.01 2.279 4.4145];\nfor r = R'\n  q = stepinfo(tf(1-r(1),[1 1])+tf(r(1)*.05,[1 .05]));\n  assert(abs(q.RiseTime/r(2)-1) < 1e-4 && abs(q.SettlingTime/r(3)-1) < 1e-4)\nend\n");
+    // How many steps it looks at: the time of the peak of a response that rises all the time.
+    holds("R = {tf(1,[1 1]) 159;tf(1,[1 1])+tf(-.8,[1 2]) 169;zpk([],-ones(1,5),1) 349;tf(.05,[1 -.95],1) 149;tf(.1,[1 -.9],1) 99;tf(.2,[1 -.8],1) 79};\nfor r = R'\n  [~,t] = step(r{1}); q = stepinfo(r{1});\n  assert(round(q.PeakTime/t(2)) == r{2})\nend\n");
+    // One that goes on for too long has no settling time.
+    holds("q = stepinfo(feedback(tf([20 2],[1 0])*tf(1,[1 1]),1));\nassert(isnan(q.SettlingTime))\n");
+    // One beside two fast modes that are close to each other, whose parts nearly cancel.
+    holds("for p = [1 1.1 1.3 2]\n  q = stepinfo(zpk([],[-1 -p],p)+zpk([],-1e-3,.5e-3));\n  assert(abs(q.SettlingTime/2813.4-1) < 1e-4)\nend\n");
+    // A high peak hides how near the small final value is.
+    holds("R = [60 10.322;80 10.646;100 10.895;120 11.097;200 11.661];\nfor r = R'\n  q = stepinfo(tf([r(1) 1],[1 2 1]));\n  assert(abs(q.SettlingTime/r(2)-1) < 1e-4)\nend\n");
+    // An unstable mode that a zero nearly cancels is not a slow one.
+    holds("G = zpk(3+1e-14,[3 -1],1); q = stepinfo(G);\nassert(numel(step(G)) == 127 && numel(impulse(G)) == 127 && abs(q.SettlingTime-3.9121) < 1e-4 && abs(q.Peak-.9993) < 1e-4)\n");
+}
+
+#[test]
+fn stepinfo_of_oscillations_with_a_high_peak() {
+    // The exact settling times. The samples end while the oscillation crosses the final value.
+    holds("R = {[20 1],[1 .1 1],137.189;[160 1],[1 .1 1],178.128;[240 1],[1 .4 1],46.8146;[500 1],[1 1.2 1],16.9599};\nfor r = R'\n  q = stepinfo(tf(r{1},r{2}));\n  assert(abs(q.SettlingTime/r{3}-1) < 1e-3)\nend\n");
+}
+
+#[test]
+fn ss_responses_with_slow_poles() {
+    // From the exact solution, x2' = x1 - 3e-6 x2 with x1 = 1e6 exp(-2e-6 t).
+    holds("p = [-2e-6 -3e-6]; S = ss([p(1) 0;1 p(2)],[1e6;0],[0 1e6],0); t = (0:4)'*4e5;\nx = 1e12*(exp(p(1)*t)-exp(p(2)*t))/(p(1)-p(2));\nassert(max(abs(impulse(S,t)-x)) < 1e-9*max(x))\nG = tf(1,poly(-1e-7*[1 2 3 4])); t = (0:4)'*1e7;\nassert(all(abs(step(ss(G),t)-step(G,t)) <= 1e-9*max(step(G,t))))\n");
+}
+
+#[test]
+fn responses_after_a_delay() {
+    // The numbers of samples of step and impulse, from MATLAB R2026b. An impulse that arrives
+    // after 50 periods or more is not seen.
+    holds("d = @(n) [1 zeros(1,n)]; e = @(a,n) [1 -a zeros(1,n)];\nR = {1,d(8),21,21;1,d(9),21,24;1,d(19),24,35;1,d(25),35,35;1,d(49),58,70;1,d(100),127,21;1,d(150),185,21;ones(1,40)/40,d(39),47,58;ones(1,100)/100,d(99),115,127;.5,e(.5,60),81,21;[1 -1],e(.5,45),70,70;[1 -1],e(.5,50),21,21;.1,e(.9,30),93,93};\nfor r = R'\n  G = tf(r{1},r{2},1);\n  assert(isequal([numel(step(G)) numel(impulse(G))],[r{3:4}]))\nend\nq = stepinfo(tf(1,d(25),1));\nassert(q.SettlingTime == 25 && q.Peak == 1 && q.PeakTime == 25)\n");
+}
+
+#[test]
+fn responses_of_very_slow_discrete_models() {
+    // From MATLAB R2026b, where the impulse counts as settled and the step as growing.
+    holds("for G = {zpk([],[1-2e-10 .5],1,1),zpk([],[1-4e-7 .01],1,1),zpk([],1-1e-6,1,1)}\n  y = step(G{1}); q = stepinfo(G{1});\n  assert(numel(y) == 900001 && numel(impulse(G{1})) == 21 && isnan(q.SettlingTime) && q.Peak == Inf && q.PeakTime == Inf)\nend\n");
+    // A plot does not go further than that either.
+    holds("step(zpk([],[1-2e-10 .5],1,1));\nv = arrayfun(@(l) numel(l.XData),findall(gcf,'Type','line'));\nassert(max(v) <= 2000000)\n");
+    // Nor does it end before a delay.
+    holds("step(tf(1,[1 zeros(1,30)],1));\nassert(max(arrayfun(@(l) max(l.YData)*(numel(l.XData) > 2),findall(gcf,'Type','line'))) == 1)\n");
+    // Without a gain, more zeros than poles do not matter.
+    holds("assert(all(step(zpk([1 2],.5,0,1)) == 0) && all(impulse(zpk([1 2],.5,0,1)) == 0))\n");
+}
+
+#[test]
+fn responses_with_poles_far_apart() {
+    // A pole 1e11 times slower than the other one is not an integrator, but one 1e12 times slower is.
+    holds("for r = [1e8 1e10 1e11]\n  [y,t] = step(zpk([],[-1 -r],r)); [~,v] = step(zpk([],[-1 -1/r],1/r));\n  assert(numel(t) == 127 && abs(y(end)-1) < .01 && numel(v) == 127)\nend\n[~,t] = step(zpk([],[-1 -1e12],1e12));\nassert(numel(t) == 90001)\n");
+    holds("for r = [1e8 1e10], q = stepinfo(tf(.1*r,conv([1 .1],[1 r]))); assert(abs(q.RiseTime/21.97-1) < 1e-3), end\n");
+    // Three of them, 1e11 times apart.
+    holds("for G = {tf(.1,poly([-1e-6 -1 -1e5])),zpk([],[-1e-6 -1 -1e5],.1)}\n  y = step(G{1}); q = stepinfo(G{1});\n  assert(numel(y) == 127 && abs(y(end)-.997) < 1e-4 && abs(q.SettlingTime/3.912e6-1) < 1e-3)\nend\n");
+}
+
+#[test]
+fn responses_of_discrete_filters() {
+    // A Butterworth filter with its poles near z = 1, whose coefficients together say too little.
+    let filter = "n = 8; c = .005; s = tan(pi*c/2)*exp(1i*pi*(2*(1:n/2)+n-1)/(2*n)); p = (1+s)./(1-s); p = reshape([p;conj(p)],1,[]);\nZ = zpk(-ones(1,n),p,real(prod(1-p))/2^n,1);\n";
+    holds(&format!("{filter}y = step(Z,0:5000); x = step(ss(Z),0:5000); v = lsim(Z,ones(5001,1),0:5000);\nassert(abs(y(1001)-1.0296) < 1e-5 && max(abs(y-x)) < 1e-9 && max(abs(y-v)) < 1e-12)\nq = stepinfo(Z);\nassert(q.SettlingTime == 1025 && abs(q.Overshoot-16.3447) < 1e-4)\n"));
+    // The gain and more poles than zeros, with a pole at z = 0.
+    holds("Z = zpk(.5,[0 .9 .3+.4i .3-.4i],-2,.1); t = 0:.1:5;\nassert(max(abs(step(Z,t)-step(tf(Z),t))) < 1e-12 && max(abs(impulse(Z,t)-impulse(tf(Z),t))) < 1e-11)\nassert(isequal(step(zpk([],[],3,1),0:2),[3;3;3]))\n");
+}
+
+#[test]
+fn units_of_time_on_plots() {
+    // The models of one plot are drawn in the unit of the first one. The times and frequencies at
+    // which the responses pass 63 % and -3 dB were read from the plots of MATLAB R2026b.
+    let models = "S = tf(1,[1 1]); M = tf(1,[1 1],'TimeUnit','minutes'); H = tf(1,[1 1],'TimeUnit','hours');\nat = @(f) sort(arrayfun(f,findall(gcf,'Type','line','HandleVisibility','on')))';\n";
+    for (call, label, times) in [
+        ("step(M)", "Time (minutes)", "1"),
+        ("step(S,M)", "Time (seconds)", "[1 60]"),
+        ("step(M,S)", "Time (minutes)", "[1/60 1]"),
+        ("step(H,M)", "Time (hours)", "[1/60 1]"),
+    ] {
+        holds(&format!("{models}{call};\nassert(strcmp(get(get(gca,'XLabel'),'String'),'{label}'))\nv = at(@(l) l.XData(find(l.YData >= .632,1)));\nassert(all(abs(v./{times}-1) < .05))\n"));
+    }
+    holds(&format!("{models}impulse(S,M);\nv = at(@(l) l.XData(find(l.YData <= .368,1)));\nassert(all(abs(v./[1 60]-1) < .05) && isequal(at(@(l) l.YData(1)),[1 1]))\n"));
+    for (call, unit, corners) in [("bode(M)", "rad/minute", "1"), ("bode(S,M)", "rad/s", "[1/60 1]"), ("bode(M,S)", "rad/minute", "[1 60]")] {
+        holds(&format!("{models}{call};\nassert(strcmp(get(get(gca,'XLabel'),'String'),'Frequency ({unit})'))\nsubplot(2,1,1); v = sort(arrayfun(@(l) l.XData(find(l.YData <= -3.02,1)),findall(gca,'Type','line','HandleVisibility','on')))';\nassert(all(abs(v./{corners}-1) < .1))\n"));
+    }
+    // A gain has no frequencies of its own to add to those of a model in another unit.
+    holds(&format!("{models}ends = @() [min(at(@(l) min(l.XData))) max(at(@(l) max(l.XData)))];\nbode(M,tf(5)); w = ends(); close all\nbode(M); v = ends();\nassert(all(abs(w./v-1) < 1e-9))\n"));
+    holds("margin(tf(8,[1 3 3 1],'TimeUnit','hours'));\nsubplot(2,1,1);\nassert(contains(char(get(get(gca,'Subtitle'),'String')),'rad/hour'))\n");
+}
+
+#[test]
 fn response_arguments_recorded() {
     let time = "In time response commands, the final time must be a positive scalar.";
     let vector = "In time response commands, the time vector must be real, finite, and must contain monotonically increasing and evenly spaced time samples.";

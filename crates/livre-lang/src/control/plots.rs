@@ -3,6 +3,7 @@
 use super::analysis::is_stable;
 use super::freqresp::{nyquist_frequency, Locus, FAR};
 use super::margins::Margins;
+use super::metadata::frequency_unit;
 use super::timeresp::{Entry, Input, Response};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
@@ -45,7 +46,7 @@ pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], p
                 args.extend([real_row(vec![r.t[0], r.t[r.t.len() - 1]]), real_row(vec![v, v]), Value::chars("k:")]);
                 settled += 1;
             }
-            panel(it, (ny, nu), (i, j), args, settled)?;
+            panel(it, (ny, nu), (i, j), args, settled, &entries[0].unit)?;
         }
     }
     heading(it, title, ny * nu > 1)
@@ -62,7 +63,7 @@ pub(crate) fn simulation(it: &mut Interpreter, entries: &[Entry], all: &[Respons
         for u in inputs {
             args.extend([real_col(all[0].t.clone()), real_col(u.to_vec()), Value::chars("k-")]);
         }
-        panel(it, (ny, 1), (i, 0), args, inputs.len())?;
+        panel(it, (ny, 1), (i, 0), args, inputs.len(), &entries[0].unit)?;
     }
     heading(it, "Linear Simulation Results", ny > 1)
 }
@@ -92,7 +93,7 @@ fn label(it: &mut Interpreter, function: &str, text: &str) -> R<()> {
 }
 
 /// The axes (i, j) of a grid of time responses.
-fn panel(it: &mut Interpreter, (rows, cols): (usize, usize), (i, j): (usize, usize), args: Vec<Value>, aids: usize) -> R<()> {
+fn panel(it: &mut Interpreter, (rows, cols): (usize, usize), (i, j): (usize, usize), args: Vec<Value>, aids: usize, unit: &str) -> R<()> {
     let several = rows * cols > 1;
     if several {
         it.call_function("subplot", vec![Value::num(rows as f64), Value::num(cols as f64), Value::num((i * cols + j + 1) as f64)], 0)?;
@@ -102,7 +103,7 @@ fn panel(it: &mut Interpreter, (rows, cols): (usize, usize), (i, j): (usize, usi
         label(it, "title", &format!("From: In({})", j + 1))?;
     }
     if !several || i + 1 == rows {
-        label(it, "xlabel", "Time (seconds)")?;
+        label(it, "xlabel", &format!("Time ({unit})"))?;
     }
     if !several {
         label(it, "ylabel", "Amplitude")?;
@@ -123,20 +124,23 @@ fn heading(it: &mut Interpreter, title: &str, several: bool) -> R<()> {
 pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], margins: Option<&Margins>) -> R<()> {
     let (ny, nu) = entries[0].model.size();
     let db = |h: f64| 20.0 * h.log10();
-    let highest = loci.iter().flat_map(|l| l.w.last()).copied().fold(0.0, f64::max);
-    let lowest = loci.iter().flat_map(|l| l.w.iter()).copied().filter(|w| *w > 0.0).fold(f64::INFINITY, f64::min);
+    // The frequencies in the unit of the first model.
+    let unit = frequency_unit(&entries[0].unit);
+    let shown: Vec<Vec<f64>> = loci.iter().zip(entries).map(|(l, e)| l.w.iter().map(|w| w / e.scale).collect()).collect();
+    let highest = shown.iter().flat_map(|w| w.last()).copied().fold(0.0, f64::max);
+    let lowest = shown.iter().flatten().copied().filter(|w| *w > 0.0).fold(f64::INFINITY, f64::min);
     for i in 0..ny {
         for j in 0..nu {
             let k = i + j * ny;
             for phase in [false, true] {
                 let mut args = Vec::new();
                 let (mut bottom, mut top) = (f64::INFINITY, f64::NEG_INFINITY);
-                for (e, l) in entries.iter().zip(loci) {
+                for ((e, l), w) in entries.iter().zip(loci).zip(&shown) {
                     let y: Vec<f64> = if phase { l.phase[k].clone() } else { l.h[k].iter().map(|h| db(h.abs())).collect() };
                     for v in y.iter().filter(|v| v.is_finite()) {
                         (bottom, top) = (bottom.min(*v), top.max(*v));
                     }
-                    args.extend([real_col(l.w.clone()), real_col(y)]);
+                    args.extend([real_col(w.clone()), real_col(y)]);
                     args.extend(e.style.clone());
                 }
                 // A line at the Nyquist frequency, where a discrete-time response ends.
@@ -146,7 +150,7 @@ pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], marg
                     aids += 1;
                 };
                 for e in entries.iter().filter(|e| e.model.ts() != 0.0) {
-                    let end = nyquist_frequency(e.model.ts());
+                    let end = nyquist_frequency(e.model.ts()) / e.scale;
                     aid([end, end], [bottom, top], "k-");
                 }
                 if let Some(m) = margins {
@@ -178,12 +182,12 @@ pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], marg
                     label(it, "ylabel", &(of + if phase { "Phase (deg)" } else { "Magnitude (dB)" }))?;
                 }
                 if row + 1 == 2 * ny {
-                    label(it, "xlabel", "Frequency (rad/s)")?;
+                    label(it, "xlabel", &format!("Frequency ({unit})"))?;
                 }
                 if row == 0 && ny * nu == 1 {
                     label(it, "title", "Bode Diagram")?;
                     if let Some(m) = margins {
-                        label(it, "subtitle", &fmt("Gm = %.3g dB (at %.3g rad/s) ,  Pm = %.3g deg (at %.3g rad/s)", &[db(m.gm), m.wcg, m.pm, m.wcp]))?;
+                        label(it, "subtitle", &fmt(&format!("Gm = %.3g dB (at %.3g {unit}) ,  Pm = %.3g deg (at %.3g {unit})"), &[db(m.gm), m.wcg, m.pm, m.wcp]))?;
                     }
                 }
             }

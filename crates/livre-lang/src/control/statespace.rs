@@ -696,18 +696,23 @@ fn by_size(roots: &[C]) -> Vec<C> {
 }
 
 /// The poles and the zeros of a section of a chain.
-type Section = (Vec<C>, Vec<C>);
+pub(super) type Section = (Vec<C>, Vec<C>);
 
-/// Sections of one or two poles in series, from the smallest poles at the output to the largest
-/// ones, each with the smallest zeros that are left. A real model has real sections. A is
-/// triangular but for the blocks of the complex pairs. More zeros than poles give derivatives,
-/// which are the sections at the input.
-fn chain(z: &[C], p: &[C], gain: C) -> Block {
+/// Sections of one or two poles, from the smallest poles to the largest ones, each with the
+/// smallest zeros that are left. A real model has real sections. More zeros than poles give
+/// derivatives, which come last.
+pub(super) fn sections(z: &[C], p: &[C]) -> Vec<Section> {
     let (z, p) = (by_size(z), by_size(p));
-    let sections = match (real_factors(&z), real_factors(&p)) {
+    match (real_factors(&z), real_factors(&p)) {
         (Some(z), Some(p)) => real_sections(z.real, z.pairs, p.real, p.pairs),
         _ => (0..z.len().max(p.len())).map(|k| (p.get(k).copied().into_iter().collect(), z.get(k).copied().into_iter().collect())).collect(),
-    };
+    }
+}
+
+/// The sections in series, the first one at the output. A is triangular but for the blocks of the
+/// complex pairs.
+fn chain(z: &[C], p: &[C], gain: C) -> Block {
+    let sections = sections(z, p);
     let improper = z.len() > p.len();
     let n = z.len().max(p.len()) + usize::from(improper);
     let (mut a, mut b, mut c, mut e) = (vec![ZERO; n * n], vec![ZERO; n], vec![ZERO; n], vec![ZERO; n * n]);

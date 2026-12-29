@@ -42,6 +42,7 @@ pub(crate) enum Sweep {
 /// The response of every channel (`i + j * ny`) at the frequencies `w`.
 pub(crate) struct Locus<'a> {
     pub channels: Vec<Channel<'a>>,
+    /// In the unit of the model.
     pub w: Vec<f64>,
     pub h: Vec<Vec<C>>,
     /// In degrees, without jumps of 360; empty when it was not asked for.
@@ -75,6 +76,9 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value], nargout: us
         "bode" => Purpose::Bode,
         _ => Purpose::Nyquist,
     };
+    if !matches!(sweep, Sweep::Auto) && entries.iter().any(|e| e.unit != entries[0].unit) {
+        return rt_id("Control:analysis:AmbiguousFreqSpec", "All systems must have the same time units when specifying a frequency range or frequency vector.");
+    }
     let loci = loci(&entries, &sweep, which == "bode" && nargout != 1, purpose)?;
     if nargout == 0 {
         match which {
@@ -129,7 +133,13 @@ pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool, purpose
         Sweep::Range(low, high) if *low > 0.0 && high.is_finite() => Some((*low, *high)),
         // An end at 0 or Inf is replaced by the one of the automatic range.
         sweep @ (Sweep::Auto | Sweep::Range(..)) => {
-            let each = channels.iter().zip(entries).map(|(c, e)| usual_range(c, e.model.ts())).collect::<R<Vec<_>>>()?;
+            // Gains and integrators are shown from 0.1 to 10 in any unit, which says nothing about
+            // the frequencies of models in other units.
+            let placed = |(c, e): &(&Vec<Channel>, &Entry)| e.model.ts() != 0.0 || c.iter().any(|c| !roots(c, 0.0).is_empty());
+            let models = || channels.iter().zip(entries);
+            let mixed = entries.iter().any(|e| e.scale != 1.0) && models().any(|m| placed(&m));
+            let shown = models().filter(|m| !mixed || placed(m));
+            let each = shown.map(|(c, e)| Ok(in_unit(usual_range(c, e.model.ts())?, 1.0 / e.scale))).collect::<R<Vec<_>>>()?;
             let all = each.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
             match *sweep {
                 Sweep::Range(low, high) => all.map(|(a, b)| {
@@ -143,7 +153,7 @@ pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool, purpose
     };
     let locus = |(channels, e): (Vec<Channel<'a>>, &Entry)| {
         let ts = e.model.ts();
-        let w = match (sweep, range) {
+        let w = match (sweep, range.map(|r| in_unit(r, e.scale))) {
             (Sweep::Points(w), _) => w.clone(),
             (_, Some(range)) if purpose == Purpose::Plot => grid(&channels, ts, range),
             (_, Some(range)) => samples(&channels, ts, range, !matches!(sweep, Sweep::Auto), purpose)?,
@@ -155,6 +165,11 @@ pub(crate) fn loci<'a>(entries: &'a [Entry], sweep: &Sweep, phase: bool, purpose
         Ok(Locus { channels, w, h, phase })
     };
     channels.into_iter().zip(entries).map(locus).collect()
+}
+
+/// A range of frequencies in another unit.
+fn in_unit((low, high): (f64, f64), scale: f64) -> (f64, f64) {
+    (low * scale, high * scale)
 }
 
 /// The values of the channels of one model at the given points.
@@ -288,17 +303,23 @@ impl<'a> Channel<'a> {
         self.poles.iter().enumerate().filter(|(_, p)| !still(p)).map(part).collect()
     }
 
-    /// Whether a zero or pole is at s = 0 or z = 1, apart from rounding errors.
+    /// Whether a zero or pole is at s = 0 or z = 1, apart from rounding errors. MATLAB R2026b takes
+    /// a pole 1e12 times slower than the fastest one for an integrator, but not one 1e11 times slower.
     fn is_integrator(&self, r: &C) -> bool {
         if self.ts != 0.0 {
             return r.sub(ONE).abs() < 1e-10;
         }
-        r.abs() <= 1e-10 * self.zeros.iter().chain(&self.poles).map(|r| r.abs()).fold(0.0, f64::max)
+        r.abs() <= 3e-12 * self.zeros.iter().chain(&self.poles).map(|r| r.abs()).fold(0.0, f64::max)
     }
 
     /// Whether the channel has poles.
     pub fn is_dynamic(&self) -> bool {
         !self.poles.is_empty()
+    }
+
+    /// The number of poles at z = 0, which delay a discrete-time response or end it.
+    pub fn delays(&self) -> usize {
+        if self.ts == 0.0 { 0 } else { self.poles.iter().filter(|p| is_zero(p)).count() }
     }
 
     /// Whether the response is zero.
