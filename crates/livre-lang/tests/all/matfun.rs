@@ -453,3 +453,20 @@ fn left_eigenvectors_belong_to_their_eigenvalues() {
 fn expm_of_huge_matrices() {
     holds("assert(expm(-1e52) == 0 && isequal(expm(diag([-1e52 0])),[0 0;0 1]) && isequal(expm([0 1e292;0 0]),[1 1e292;0 1]) && expm(-1e52*(1+1i)) == 0)\n");
 }
+
+#[test]
+fn norms_of_matrices_that_are_not_finite() {
+    let (it, errors) = run("a = [norm([NaN 1;1 1],1) norm([1 1;NaN 1],inf) norm([1i NaN;1 1]) norm([1i Inf;1 1])];");
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&it, "a", 1, 4, &[(NAN, 0.0), (NAN, 0.0), (NAN, 0.0), (INF, 0.0)]);
+}
+
+#[test]
+fn complex_results_of_arrayfun_and_copies_of_an_empty_array() {
+    let (it, errors) = run("a = arrayfun(@(s) s*2, 1i*[1 2 3]); b = arrayfun(@(k) k*1i^k, 1:2); c = size(repmat(zeros(0,0),[1 1 3])); d = [size(repmat(ones(2,3),0,2)) size(repmat('ab',0,1))];");
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&it, "a", 1, 3, &[(0.0, 2.0), (0.0, 4.0), (0.0, 6.0)]);
+    check(&it, "b", 1, 2, &[(0.0, 1.0), (-2.0, 0.0)]);
+    check(&it, "c", 1, 3, &[(0.0, 0.0), (0.0, 0.0), (3.0, 0.0)]);
+    check(&it, "d", 1, 4, &[(0.0, 0.0), (6.0, 0.0), (0.0, 0.0), (2.0, 0.0)]);
+}

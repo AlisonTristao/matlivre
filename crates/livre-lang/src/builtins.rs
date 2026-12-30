@@ -1403,24 +1403,24 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 x
             };
             let (sd, rd) = (pad(&src), pad(&reps));
+            // Joining empty arrays drops some of them, so an empty result gets its size directly.
+            let dims: Vec<f64> = sd.iter().zip(&rd).map(|(s, r)| (s * r) as f64).collect();
+            if dims.contains(&0.0) {
+                let none = indexing::index(v, &[IndexArg::List { ix: vec![], dims: vec![0, 0], from_mask: false }])?;
+                return Ok(Some(it.call_function("reshape", vec![none, Value::Num(Matrix::row(dims))], 1)?));
+            }
             // Build by concatenating copies along each dimension.
             let mut cur = v.clone();
             for k in 0..n {
                 if rd[k] != 1 {
                     let copies = vec![cur.clone(); rd[k]];
-                    cur = if rd[k] == 0 {
-                        let mut d = cur.dims();
-                        d.resize(n, 1);
-                        d[k] = 0;
-                        indexing::index(&cur, &[IndexArg::List { ix: vec![], dims: vec![0, 0], from_mask: false }])?
-                    } else if crate::containers::is_categorical(&cur) {
+                    cur = if crate::containers::is_categorical(&cur) {
                         crate::containers::concat(copies, k + 1)?
                     } else {
                         indexing::concat(copies, k)?
                     };
                 }
             }
-            let _ = sd;
             one(cur)
         }
         "reshape" => {
@@ -2652,6 +2652,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 return num(big * m.data.iter().map(|x| (x / big) * (x / big)).sum::<f64>().sqrt());
             }
             let mag: Vec<f64> = (0..m.numel()).map(|i| C::new(m.data[i], m.im_at(i)).abs()).collect();
+            let largest = |v: &mut dyn Iterator<Item = f64>| v.fold(0.0, |a: f64, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) });
             let p = a.get(1);
             if m.is_vector() || m.is_empty() {
                 let pv = match p {
@@ -2660,7 +2661,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                     None => 2.0,
                 };
                 let n = if pv.is_infinite() {
-                    mag.iter().fold(0.0f64, |acc, x| acc.max(*x))
+                    largest(&mut mag.iter().copied())
                 } else if pv == 1.0 {
                     mag.iter().sum()
                 } else {
@@ -2684,13 +2685,18 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
             };
             let (r, c) = (m.rows(), m.cols());
             if pv == 1.0 {
-                return num((0..c).map(|j| mag[j * r..(j + 1) * r].iter().sum::<f64>()).fold(0.0, f64::max));
+                return num(largest(&mut (0..c).map(|j| mag[j * r..(j + 1) * r].iter().sum::<f64>())));
             }
             if pv == f64::INFINITY {
-                return num((0..r).map(|i| (0..c).map(|j| mag[j * r + i]).sum::<f64>()).fold(0.0, f64::max));
+                return num(largest(&mut (0..r).map(|i| (0..c).map(|j| mag[j * r + i]).sum::<f64>())));
             }
             if pv != 2.0 {
                 return rt("The only matrix norms available are 1, 2, inf, and 'fro'.");
+            }
+            // There are no singular values of a matrix that is not finite.
+            let most = largest(&mut mag.iter().copied());
+            if !most.is_finite() {
+                return num(most);
             }
             if m.is_complex() {
                 let s = it.call_function("svd", vec![Value::Num(m.clone().into_owned())], 1)?.remove(0);
@@ -3139,10 +3145,14 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 }
                 if uniform {
                     let mut data = Vec::with_capacity(n);
+                    let mut im: Option<Vec<f64>> = None;
                     let mut kind = None;
                     for (k, v) in res.iter().enumerate() {
                         match v {
-                            Value::Num(m) if m.numel() == 1 && !m.is_complex() => {
+                            Value::Num(m) if m.numel() == 1 => {
+                                if m.is_complex() {
+                                    im.get_or_insert_with(|| vec![0.0; n])[k] = m.im_at(0);
+                                }
                                 kind = Some(match kind {
                                     None => m.kind,
                                     Some(prev) if prev == m.kind => prev,
@@ -3153,7 +3163,11 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                             _ => return rt(format!("Non-scalar in Uniform output, at index {}, output 1. Set 'UniformOutput' to false.", k + 1)),
                         }
                     }
-                    outs.push(Value::Num(Matrix::from_dims(dims.clone(), data).with_kind(kind.unwrap_or(Kind::Double))));
+                    let all = match im {
+                        None => Matrix::from_dims(dims.clone(), data),
+                        Some(im) => Matrix::complex(dims.clone(), data, im),
+                    };
+                    outs.push(Value::Num(all.with_kind(kind.unwrap_or(Kind::Double))));
                 } else {
                     outs.push(Value::Cell(CellArray::from_dims(dims.clone(), res)));
                 }
