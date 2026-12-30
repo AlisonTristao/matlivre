@@ -81,7 +81,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, m: &Model, rest: &[Value
                 if let Model::Ss(m) = m {
                     return Ok(vec![Value::Num(statespace::evaluated(m, x)?)]);
                 }
-                Ok(vec![each_channel(m, |n, d, _| ratio_at(n, d, x), |z, p, k, _| factored_at(z, p, k, x))])
+                Ok(vec![each_channel(m, |n, d, _| ratio_value(n, d, x), |z, p, k, _| factored_value(z, p, k, x))])
             }
             _ => rt_id("Control:analysis:evalfr1", "The second input argument of the \"evalfr\" command must be a scalar.  Use the \"freqresp\" command to compute the response over a frequency grid."),
         },
@@ -179,6 +179,9 @@ pub(crate) fn factored_at(z: &[C], p: &[C], k: C, x: C) -> C {
 
 /// `dc_gain` from the factors.
 pub(crate) fn factored_dc_gain(z: &[C], p: &[C], k: C, ts: f64) -> C {
+    if !all_finite(&[k]) {
+        return C::new(f64::NAN, 0.0);
+    }
     let x = dc_point(ts);
     let at = |roots: &[C]| roots.iter().filter(|r| **r == x).count();
     let shared = at(z).min(at(p));
@@ -227,6 +230,40 @@ pub(crate) fn factored_far(z: &[C], p: &[C], k: C, x: C) -> C {
     (0..z.len().max(p.len())).fold(k, |v, i| p.get(i).map_or(over(v, i), |r| over(v, i).div(x.sub(*r))))
 }
 
+/// Whether all of these numbers are finite.
+pub(crate) fn all_finite(v: &[C]) -> bool {
+    v.iter().all(|c| c.re.is_finite() && c.im.is_finite())
+}
+
+/// The value of n/d at `x`, also where the powers of `x` overflow. MATLAB has no value for
+/// coefficients that are not finite, not even for a gain.
+pub(crate) fn ratio_value(n: &[C], d: &[C], x: C) -> C {
+    if !all_finite(n) || !all_finite(d) {
+        return C::new(f64::NAN, 0.0);
+    }
+    finite_ratio(n, d, x)
+}
+
+/// `ratio_value` of coefficients that are known to be finite.
+pub(crate) fn finite_ratio(n: &[C], d: &[C], x: C) -> C {
+    let v = ratio_at(n, d, x);
+    let overflows = |p: &[C]| !polyval_c(p, x).abs().is_finite();
+    if v.abs().is_nan() && x.abs() > 1.0 && (overflows(n) || overflows(d)) { ratio_far(n, d, x) } else { v }
+}
+
+/// The value at `x` from the factors, also where their products overflow.
+pub(crate) fn factored_value(z: &[C], p: &[C], k: C, x: C) -> C {
+    if !all_finite(&[k]) {
+        return C::new(f64::NAN, 0.0);
+    }
+    let v = factored_at(z, p, k, x);
+    if !v.abs().is_nan() || !(x.abs() > 1.0) {
+        return v;
+    }
+    let far = factored_far(z, p, k, x);
+    if x.im == 0.0 && k.im == 0.0 && real_factors(z).is_some() && real_factors(p).is_some() { C::new(far.re, 0.0) } else { far }
+}
+
 /// n/d, infinite at a pole.
 fn quotient(n: C, d: C) -> C {
     if !is_zero(&d) {
@@ -237,6 +274,10 @@ fn quotient(n: C, d: C) -> C {
 
 /// The value at s = 0 or z = 1, without the factors of that point that both polynomials have.
 pub(crate) fn dc_gain(n: &[C], d: &[C], ts: f64) -> C {
+    // This is what MATLAB R2026b gives, although `evalfr` gives NaN at the same point.
+    if !all_finite(n) || !all_finite(d) {
+        return ZERO;
+    }
     let x = dc_point(ts);
     let (mut n, mut d) = (n.to_vec(), d.to_vec());
     while d.len() > 1 && !n.iter().all(is_zero) && is_zero(&polyval_c(&n, x)) && is_zero(&polyval_c(&d, x)) {

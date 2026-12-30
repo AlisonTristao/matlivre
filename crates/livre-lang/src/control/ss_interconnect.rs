@@ -273,6 +273,20 @@ pub(super) fn inverse_factors(m: &Ss) -> R<Option<Zpk>> {
     inverted(m)?.map(|m| to_zpk(&m)).transpose()
 }
 
+/// The zeros, poles and gains of the feedback loop of two models, or `None` when its signals do not
+/// follow from the inputs at any point.
+pub(super) fn closed_factors(g: &Ss, k: &Ss, sign: f64) -> R<Option<Zpk>> {
+    let closed = match feedback(g, k, sign)? {
+        Some(m) => m,
+        None if g.order() + k.order() == 0 => return Ok(None),
+        None => algebraic_loop(g, k, sign)?,
+    };
+    if closed.e.is_some() && explicit(&closed).is_err() {
+        return Ok(None);
+    }
+    to_zpk(&closed).map(Some)
+}
+
 /// The model with u and y exchanged, where the old input is a state more for each y = C x + D u,
 /// now an algebraic equation.
 pub(super) fn exchanged(m: &Ss) -> Ss {

@@ -5,6 +5,7 @@ mod charts;
 mod classes_more;
 mod containers;
 mod control;
+mod control_properties;
 mod copyobj;
 mod cs_list_assign;
 mod data_files;

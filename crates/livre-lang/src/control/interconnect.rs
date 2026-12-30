@@ -5,12 +5,13 @@
 //! products serve powers of s, z and z^-1. With an ss among the models, `ss_interconnect` does the
 //! work, and otherwise with a zpk, `zpk_interconnect`.
 
+use super::analysis::all_finite;
 use super::class::{from_object, is_ss, is_tf, is_zpk, to_value};
 use super::construct::gain;
 use super::convert::to_tf;
 use super::errors;
 use super::model::{is_zero, Poly, Tf, Variable, Zpk, ONE, ZERO};
-use super::ss_interconnect::{inverse_factors, SINGULAR};
+use super::ss_interconnect::{closed_factors, inverse_factors, SINGULAR};
 use super::statespace::from_tf;
 use crate::builtins_polyfun::conv_c;
 use crate::cplx::C;
@@ -158,7 +159,19 @@ fn added(a: &[C], b: &[C]) -> Poly {
     a.iter().zip(b).map(|(x, y)| x.add(*y)).collect()
 }
 
+fn is_finite_channel((n, d): (&Poly, &Poly)) -> bool {
+    all_finite(n) && all_finite(d)
+}
+
+/// What MATLAB gives for every operation with coefficients that are not finite.
+fn nan_channel() -> Channel {
+    (vec![C::new(f64::NAN, 0.0)], vec![ONE])
+}
+
 fn channel_sum((n1, d1): (&Poly, &Poly), (n2, d2): (&Poly, &Poly)) -> Channel {
+    if !(is_finite_channel((n1, d1)) && is_finite_channel((n2, d2))) {
+        return nan_channel();
+    }
     if is_null(n2) {
         (n1.clone(), d1.clone())
     } else if is_null(n1) {
@@ -171,6 +184,9 @@ fn channel_sum((n1, d1): (&Poly, &Poly), (n2, d2): (&Poly, &Poly)) -> Channel {
 }
 
 fn channel_product((n1, d1): (&Poly, &Poly), (n2, d2): (&Poly, &Poly)) -> Channel {
+    if !(is_finite_channel((n1, d1)) && is_finite_channel((n2, d2))) {
+        return nan_channel();
+    }
     if is_null(n1) || is_null(n2) {
         return (vec![ZERO], vec![ONE]);
     }
@@ -198,6 +214,9 @@ impl Tf {
 // ---- operators -----------------------------------------------------------------------------
 
 fn negated(mut m: Tf) -> Tf {
+    for (n, d) in m.num.iter_mut().zip(&mut m.den).filter(|(n, d)| !is_finite_channel((&**n, &**d))) {
+        (*n, *d) = nan_channel();
+    }
     m.num.iter_mut().flatten().for_each(|c| *c = ZERO.sub(*c));
     m
 }
@@ -231,6 +250,9 @@ fn product(a: &Tf, b: &Tf) -> R<Tf> {
     }
     if a.nu != b.ny {
         return errors::different_sizes();
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return undefined((a.ny, b.nu), on);
     }
     build(a.ny, b.nu, on, |i, j| {
         (0..a.nu).fold((vec![ZERO], vec![ONE]), |(n, d), k| {
@@ -418,10 +440,17 @@ fn feedback(g: &Tf, k: &Tf, rest: &[Value]) -> R<Tf> {
     if (k.ny, k.nu) != (g.nu, g.ny) {
         return errors::wrong_loop_sizes();
     }
-    if !g.is_siso() {
-        return rt("Feedback with several inputs or outputs is not supported yet.");
-    }
     let (variable, ts) = domain(g.setting(), k.setting())?;
+    if !g.is_finite() || !k.is_finite() {
+        return Ok(undefined((g.ny, g.nu), (variable, ts))?);
+    }
+    // With several channels the loop is closed in state space, like the inverse.
+    if !g.is_siso() {
+        return match closed_factors(&from_tf(g)?, &from_tf(k)?, sign)? {
+            Some(f) => to_tf(&Zpk { variable, ts, ..f }),
+            None => rt_id("Control:combination:feedback8", "Feedback interconnection has infinite gain at all frequencies due to singular algebraic loops."),
+        };
+    }
     let (n1, d1, n2, d2) = (&g.num[0], &g.den[0], &k.num[0], &k.den[0]);
     let mut looped = conv_c(n1, n2);
     if sign > 0.0 {

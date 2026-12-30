@@ -4,13 +4,14 @@
 //! the poles. Only a sum has new zeros and only a feedback loop has new poles, and those are the
 //! only roots that are computed.
 
+use super::analysis::all_finite;
 use super::class::{is_model, model_from, zpk_value};
 use super::construct::gain;
 use super::convert::{expand, to_zpk, zpk_of};
 use super::errors;
 use super::interconnect::{connected, domain, product_size, shared_channels, warn_if_infinite};
 use super::model::{is_zero, real_factors, Variable, Zpk, ONE, ZERO};
-use super::ss_interconnect::{inverse_factors, ALGEBRAIC};
+use super::ss_interconnect::{closed_factors, inverse_factors, ALGEBRAIC};
 use super::statespace::from_zpk;
 use crate::cplx::C;
 use crate::error::{rt, LangError};
@@ -66,7 +67,7 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
         "parallel" => parallel(&arg(0)?, &arg(1)?, &a[2..])?,
         "feedback" => {
             let m = feedback(&arg(0)?, &arg(1)?, &a[2..])?;
-            if !m.is_finite() {
+            if m.k.iter().any(|k| k.abs().is_infinite()) {
                 it.emit_warning(ALGEBRAIC.0.into(), ALGEBRAIC.1.into());
             }
             m
@@ -92,6 +93,9 @@ type Channel = (Vec<C>, Vec<C>, C);
 type ChannelRef<'a> = (&'a [C], &'a [C], C);
 
 const NOTHING: ChannelRef = (&[], &[], ZERO);
+
+/// What MATLAB gives for every operation with a gain that is not finite.
+const NAN: ChannelRef = (&[], &[], C::new(f64::NAN, 0.0));
 
 fn owned((z, p, k): ChannelRef) -> Channel {
     (z.to_vec(), p.to_vec(), k)
@@ -147,6 +151,9 @@ fn added(mut terms: Vec<(Vec<C>, C)>, rounding: f64) -> R<(Vec<C>, C)> {
 /// The sum. As in MATLAB it has the poles of all its terms, also those that several terms have,
 /// which are then zeros too.
 fn channel_sum(terms: &[ChannelRef]) -> R<Channel> {
+    if terms.iter().any(|t| !all_finite(&[t.2])) {
+        return Ok(owned(NAN));
+    }
     // In a sum like 0.1 + 0.2 - 0.3 what is left is the rounding error.
     const ROUNDING: f64 = 1e3 * f64::EPSILON;
     let terms: Vec<&ChannelRef> = terms.iter().filter(|t| !is_zero(&t.2)).collect();
@@ -162,6 +169,9 @@ fn channel_sum(terms: &[ChannelRef]) -> R<Channel> {
 }
 
 fn channel_product(a: ChannelRef, b: ChannelRef) -> Channel {
+    if !all_finite(&[a.2, b.2]) {
+        return owned(NAN);
+    }
     if is_zero(&a.2) || is_zero(&b.2) {
         return owned(NOTHING);
     }
@@ -200,7 +210,9 @@ impl Zpk {
 // ---- operators -----------------------------------------------------------------------------
 
 fn negated(mut m: Zpk) -> Zpk {
-    m.k.iter_mut().for_each(|k| *k = ZERO.sub(*k));
+    for ((z, p), k) in m.z.iter_mut().zip(&mut m.p).zip(&mut m.k) {
+        if all_finite(&[*k]) { *k = ZERO.sub(*k) } else { (*z, *p, *k) = owned(NAN) }
+    }
     m
 }
 
@@ -233,6 +245,9 @@ fn product(a: &Zpk, b: &Zpk) -> R<Zpk> {
     }
     if a.nu != b.ny {
         return errors::different_sizes();
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return Ok(constant(f64::NAN, (a.ny, b.nu), on));
     }
     build(a.ny, b.nu, on, |i, j| {
         let factors: Vec<_> = (0..a.nu).map(|k| (a.at(i, k), b.at(k, j))).filter(|(a, b)| !is_zero(&channel_product(*a, *b).2)).collect();
@@ -373,10 +388,15 @@ fn feedback(g: &Zpk, k: &Zpk, rest: &[Value]) -> R<Zpk> {
     if (k.ny, k.nu) != (g.nu, g.ny) {
         return errors::wrong_loop_sizes();
     }
-    if !g.is_siso() {
-        return rt("Feedback with several inputs or outputs is not supported yet.");
-    }
     let (variable, ts) = domain(g.setting(), k.setting())?;
+    if !g.is_finite() || !k.is_finite() {
+        return Ok(constant(f64::NAN, (g.ny, g.nu), (variable, ts)));
+    }
+    // With several channels the loop is closed in state space, like the inverse.
+    if !g.is_siso() {
+        let closed = closed_factors(&from_zpk(g)?, &from_zpk(k)?, sign)?;
+        return Ok(closed.map_or_else(|| constant(f64::INFINITY, (g.ny, g.nu), (variable, ts)), |f| Zpk { variable, ts, ..f }));
+    }
     let ((z1, p1, k1), (z2, p2, k2)) = (g.at(0, 0), k.at(0, 0));
     let open = k1.mul(k2);
     let looped = if sign > 0.0 { ZERO.sub(open) } else { open };

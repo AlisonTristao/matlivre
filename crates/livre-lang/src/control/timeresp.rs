@@ -476,6 +476,9 @@ const MOST_PERIODS: f64 = 900_000.0;
 /// as MATLAB R2026b does: it shows an impulse after 49 periods, but not one after 50.
 const LATEST_START: usize = 50;
 
+/// How many steps `stepinfo` watches for a response that may leave the settling band again.
+const MOST_WATCHED: usize = 50_000;
+
 /// The next multiple of ten.
 fn tens(steps: f64) -> f64 {
     10.0 * (steps / 10.0 - 1e-9).ceil()
@@ -967,10 +970,25 @@ fn stepinfo(it: &mut Interpreter, a: &[Value]) -> R<Value> {
                 }
                 // An oscillation may cross the final value just at the end. It has settled only if it
                 // stays there for half a period more.
+                let mut longer = steps;
+                // Several oscillations may leave the band again much later than that. They cannot once
+                // the sizes of all the modes together are within it.
+                if duration.end == End::Settled {
+                    for ((c, row), last) in Channel::all(&e)?.iter().zip(&table).zip(&levels) {
+                        let parts: Vec<(f64, f64)> = c.parts(true).iter().map(|(p, size)| (-continuous(*p, ts).re, *size)).filter(|p| p.0 > 0.0).collect();
+                        let left = |steps: usize| parts.iter().map(|(rate, size)| (size - rate * steps as f64 * dt).exp()).sum::<f64>();
+                        while !row[2].is_nan() && last.re != 0.0 && longer < MOST_WATCHED && left(longer) > limits.settling * last.re.abs() {
+                            longer *= 2;
+                        }
+                    }
+                }
                 let half = modes.shown.iter().map(|p| half_period(p, ts)).fold(0.0, f64::max);
                 let doubtful = |row: &[f64; 9]| row[1].max(row[2]) + half > steps as f64 * dt;
                 if duration.end == End::Settled && half > 0.0 && table.iter().any(doubtful) {
-                    for (row, longer) in table.iter_mut().zip(measure(2 * steps)?) {
+                    longer = longer.max(2 * steps);
+                }
+                if longer > steps {
+                    for (row, longer) in table.iter_mut().zip(measure(longer)?) {
                         // Those that did not settle keep the NaN that MATLAB gives.
                         row.iter_mut().zip(longer).skip(1).take(2).filter(|(v, _)| !v.is_nan()).for_each(|(v, l)| *v = l);
                     }

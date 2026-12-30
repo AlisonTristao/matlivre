@@ -1402,16 +1402,17 @@ fn inverse_of_several_channels() {
         holds(&format!("H = inv({class}([1 2;3 4]));\nassert(isstatic(H) && norm(dcgain(H)-inv([1 2;3 4])) < 1e-15)\nassert(isequal(dcgain(inv({class}(eye(2)))),eye(2)))\n"));
         // Without an inverse, with the warning recorded from MATLAB.
         for m in ["tf(ones(2))", "zpk([],{-1 -1;-1 -1},ones(2))", "tf(0)"] {
-            holds(&format!("lastwarn('');\nM = {class}({m}); H = inv(M);\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && isequal(size(H),size(M)) && all(all(isnan(dcgain(H)))))\n"));
+            holds(&format!("lastwarn('');\nM = {class}({m}); H = inv(M);\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && isequal(size(H),size(M)) && all(all(isnan(evalfr(H,1)))))\n"));
         }
     }
     for (m, id) in [("1/tf(0)", "SingularRightDivision"), ("tf(1,[1 1])/zpk([],[],0)", "SingularRightDivision"), ("tf(0)\\1", "SingularLeftDivision"), ("[1 2;3 4]/tf(ones(2))", "SingularRightDivision")] {
-        holds(&format!("lastwarn('');\nH = {m};\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:combination:{id}') && all(all(isnan(dcgain(H)))))\n"));
+        holds(&format!("lastwarn('');\nH = {m};\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:combination:{id}') && all(all(isnan(evalfr(H,1)))))\n"));
     }
     for m in ["tf(0)^-1", "tf(ones(2))^-1", "zpk(1,2,0)^-2"] {
-        holds(&format!("lastwarn('');\nH = {m};\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && all(all(isnan(dcgain(H)))))\n"));
+        holds(&format!("lastwarn('');\nH = {m};\n[~,id] = lastwarn;\nassert(strcmp(id,'Control:transformation:inv2') && all(all(isnan(evalfr(H,1)))))\n"));
     }
-    for m in ["1/ss(0)", "feedback(zpk(-1),1)"] {
+    holds("lastwarn('');\nH = feedback(zpk(-1),1);\nassert(~isempty(lastwarn) && H.K == Inf && isreal(H))\n");
+    for m in ["1/ss(0)"] {
         holds(&format!("lastwarn('');\nH = {m};\nassert(~isempty(lastwarn) && isequal(abs(dcgain(H)),Inf(size(H))) && isreal(dcgain(H)))\n"));
     }
     holds("G = inv(tf([1 2],[1 3 4],0.1,'Variable','z^-1')*eye(2));\nassert(strcmp(G.Variable,'z^-1') && G.Ts == 0.1 && abs(evalfr(G(1,1),2)-(4+6+4)/(4+4)) < 1e-12)\n");
@@ -2738,8 +2739,7 @@ fn plots_added_to_axes_in_another_unit_of_time() {
 
 #[test]
 fn sums_of_zpk_models_with_unusual_sizes() {
-    // Exact mathematics: MATLAB's recordings have no such sums.
-    holds("a = zpk(NaN) + 1; b = zpk(Inf) + 1; c = zpk([],-1,NaN) + zpk([],-1,1); d = feedback(zpk(NaN),1);\nassert(isnan(a.K) && b.K == Inf && isnan(c.K) && isreal(c.K) && isnan(d.K))\n");
+    holds("a = zpk(NaN) + 1; b = zpk(Inf) + 1; c = zpk([],-1,NaN) + zpk([],-1,1); d = feedback(zpk(NaN),1);\nassert(isnan(a.K) && isnan(b.K) && isnan(c.K) && isreal(c.K) && isnan(d.K))\n");
     // A slow pole does not hide the zero of the sum.
     holds("C = zpk([],-1e-17,1) + 2; assert(C.K == 2 && abs(C.Z{1} + 0.5) < 1e-14)\n");
     // A term whose gain is too small for a number has no poles in the sum.
@@ -2765,4 +2765,34 @@ fn margins_of_samples_with_many_turns_and_gaps() {
 #[test]
 fn response_at_a_zero_and_pole_of_a_tf_is_not_a_rounding_error() {
     holds("q = [1 0 1.4^2]; G = tf(conv([5.3 6.4 9.8],q),conv([1 1.5 9.7 8.4],q)); [m,p] = bode(G,1.4); assert(isnan(m) && isnan(p))\n");
+}
+
+#[test]
+fn coefficients_that_are_not_finite() {
+    // All of this is what MATLAB R2026b gives, also the 0 of dcgain.
+    holds("for g = {tf(1,[1 Inf]), tf([Inf 1],[1 1]), tf(Inf), tf(NaN)}\n  assert(dcgain(g{1}) == 0 && isnan(evalfr(g{1},1)))\n  for h = {g{1}+1, 2*g{1}, g{1}*g{1}, -g{1}, g{1}-g{1}, 0*g{1}}\n    [a,b] = tfdata(h{1},'v'); assert(isequaln(a,NaN) && b == 1 && isreal(h{1}))\n  end\nend\n");
+    holds("for g = {zpk(Inf), zpk([],-1,-Inf), zpk(NaN)}\n  assert(isnan(dcgain(g{1})) && isnan(evalfr(g{1},1)))\n  for h = {g{1}+1, 2*g{1}, g{1}+g{1}, -g{1}, 0*g{1}}\n    assert(isequaln(h{1}.K,NaN) && isempty(h{1}.P{1}) && isreal(h{1}))\n  end\nend\n");
+    // Only the channels of a sum that have one are NaN, but all of a product.
+    holds("G = [tf(Inf) tf(1,[1 1]); 1 2]; a = tfdata(G+1); b = tfdata(G*G); c = tfdata(-G);\nassert(isequaln(a,{NaN [1 2];2 3}) && isequaln(b,{NaN NaN;NaN NaN}) && isequaln(c,{NaN [0 -1];-1 -2}))\n");
+    holds("[a,b,c,d] = margin(tf(1,[1 Inf])); assert(isequaln([a b c d],[Inf Inf NaN NaN]))\n[a,b] = nyquist(tf([1 Inf],[1 1]),[1 2]); assert(all(isnan([a(:);b(:)])))\nnyquist(tf([1 Inf],[1 1]));\n");
+}
+
+#[test]
+fn frequencies_and_ranges_that_are_very_large() {
+    holds("m = bode(tf(5),{1e-200 1e200}); assert(numel(m) == 6000 && all(m(:) == 5))\nm = bode(tf(5),{1e-150 1e150}); assert(numel(m) == 4500)\nbode(tf(5),{1e-200 1e200}); close all\n");
+    holds("p = -(1:30)/10; k = prod((1:30)/10);\nassert(abs(evalfr(zpk(2*p,p,-1),1e11)+1) < 1e-9 && evalfr(tf(k,poly(p)),1e11) == 0 && evalfr(zpk([],p,k),1e11) == 0)\n");
+}
+
+#[test]
+fn feedback_of_models_with_several_channels() {
+    // The displays recorded from MATLAB R2026b have these numbers.
+    holds("T = tf({1 [1 0];2 1},{[1 1] [1 4];1 [1 2 5]}); [n,d] = tfdata(feedback(T,eye(2)));\nnear = @(a,b) isequal(size(a),size(b)) && norm(a-b) < 1e-11;\nassert(near(n{1,1},[2 5 8 -4 -24]) && near(n{2,1},[-2 -14 -38 -66 -40]) && near(n{1,2},[-1 -3 -7 -5 0]) && near(n{2,2},[2 6 13 4 -8]) && near(d{2,2},[1 -2 -12 -42 -48]))\n");
+    holds("G = feedback(tf({1 0;0 1},{[1 1] 1;1 [1 2]}),eye(2)); [n,d] = tfdata(G);\nassert(isequal(n,{[0 1] 0;0 [0 1]}) && isequal(d,{[1 2] 1;1 [1 3]}))\n");
+    holds("G = zpk({-1 [];-2 3},{-4 -5;[-1 -6] -7},[1 2;3 4]); K = [1 2;0 1]; x = 2+1i; g = evalfr(G,x);\nfor s = [-1 1]\n  assert(norm(evalfr(feedback(G,K,s),x) - (eye(2)-s*g*K)\\g) < 1e-10)\nend\nassert(isequal(size(feedback(G(1,:),[1;1])),[1 2]))\n");
+}
+
+#[test]
+fn settling_of_two_slow_oscillations() {
+    // They get out of step, and the response leaves the band again after more than half a period.
+    holds("G = zpk([-0.4+0.5i -0.4-0.5i],[-0.2+1.7i -0.2-1.7i -0.2+2.5i -0.2-2.5i],1); q = stepinfo(G);\nt = (0:0.005:80)'; y = step(G,t); last = t(find(abs(y-dcgain(G)) > 0.02*dcgain(G),1,'last'));\nassert(abs(q.SettlingTime-last) < 0.02)\n");
 }

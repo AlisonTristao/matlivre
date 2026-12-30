@@ -5,7 +5,7 @@
 //! ss the zeros and poles only choose the frequencies and which turn of 360 degrees the phase is
 //! in.
 
-use super::analysis::{continuous, factored_at, factored_far, ratio_at, ratio_far};
+use super::analysis::{all_finite, continuous, factored_at, factored_value, finite_ratio};
 use super::errors;
 use super::model::{is_zero, leading, period, Model, ONE, ZERO};
 use super::plots;
@@ -196,6 +196,8 @@ pub(crate) struct Channel<'a> {
     gain: f64,
     zeros: Vec<C>,
     poles: Vec<C>,
+    /// Whether the coefficients or the gain are finite. Without that there is no value anywhere.
+    is_finite: bool,
 }
 
 /// What the values of a channel are computed from.
@@ -212,7 +214,13 @@ impl<'a> Channel<'a> {
     /// The channels (`i + j * ny`) of a model.
     pub fn all(e: &'a Entry) -> R<Vec<Channel<'a>>> {
         let ts = e.model.ts();
-        let channel = |source, zeros, poles, k: C| Channel { source, ts, k, gain: k.arg(), zeros, poles };
+        let channel = |source, zeros, poles, k: C| {
+            let is_finite = match &source {
+                Source::Ratio(num, den) => all_finite(num) && all_finite(den),
+                _ => all_finite(&[k]),
+            };
+            Channel { source, ts, k, gain: k.arg(), zeros, poles, is_finite }
+        };
         match &e.model {
             Model::Tf(m) => {
                 let each = m.num.iter().zip(&m.den);
@@ -229,10 +237,13 @@ impl<'a> Channel<'a> {
 
     /// The value at a point of the complex plane, which may be infinite.
     pub fn value(&self, x: C) -> R<C> {
+        if !self.is_finite {
+            return Ok(C::new(f64::NAN, f64::NAN));
+        }
         let at = |x: C| {
             Ok(match &self.source {
-                Source::Ratio(num, den) => ratio_at(num, den, x),
-                Source::Factors => factored_at(&self.zeros, &self.poles, self.k, x),
+                Source::Ratio(num, den) => finite_ratio(num, den, x),
+                Source::Factors => factored_value(&self.zeros, &self.poles, self.k, x),
                 Source::States(s, k) => s.at(x)?[*k],
             })
         };
@@ -240,15 +251,7 @@ impl<'a> Channel<'a> {
         if !v.abs().is_nan() || x.abs() <= 1.0 {
             return Ok(v);
         }
-        // The powers of a very high frequency can overflow. Without that, NaN is 0/0.
-        let overflows = |p: &[C]| !polyval_c(p, x).abs().is_finite();
-        let far = match &self.source {
-            Source::Ratio(num, den) if overflows(num) || overflows(den) => ratio_far(num, den, x),
-            Source::Ratio(..) => v,
-            Source::Factors => factored_far(&self.zeros, &self.poles, self.k, x),
-            Source::States(..) => v,
-        };
-        if far.abs().is_nan() && x.abs() >= FAR { at(C::new(f64::INFINITY, 0.0)) } else { Ok(far) }
+        if x.abs() >= FAR { at(C::new(f64::INFINITY, 0.0)) } else { Ok(v) }
     }
 
     pub fn at(&self, w: f64) -> R<C> {
@@ -521,7 +524,7 @@ fn roots(c: &Channel, ts: f64) -> Vec<Root> {
     let (zeros_gone, poles_gone) = equal_pairs(&c.zeros, &c.poles);
     let zeros = c.zeros.iter().zip(zeros_gone).map(|(z, gone)| root(z, true, gone));
     let mut all: Vec<Root> = zeros.chain(c.poles.iter().zip(poles_gone).map(|(p, gone)| root(p, false, gone))).collect();
-    all.retain(|r| r.frequency() > 1e-10);
+    all.retain(|r| r.frequency() > 1e-10 && r.frequency().is_finite());
     let near = |a: &Root, b: &Root| a.zero != b.zero && !b.cancelled && a.at.sub(b.at).abs() < 0.1 * a.frequency();
     let hidden: Vec<bool> = all.iter().map(|a| all.iter().any(|b| near(a, b))).collect();
     all.iter_mut().zip(hidden).for_each(|(r, h)| r.cancelled |= h);
@@ -594,6 +597,12 @@ fn logarithmic(a: f64, b: f64, n: usize) -> impl Iterator<Item = f64> {
     })
 }
 
+/// The factors of ten from `low` to `high`, whose quotient may be too large for a number.
+fn decades(low: f64, high: f64) -> f64 {
+    let quotient = high / low;
+    if quotient.is_finite() { quotient.log10() } else { high.log10() - low.log10() }
+}
+
 /// Rounds up, except for a rounding error.
 fn count(x: f64) -> usize {
     ((x - 1e-9).ceil() as usize).max(2)
@@ -616,7 +625,7 @@ fn samples(channels: &[Channel], ts: f64, shown: (f64, f64), given: bool, purpos
     if low >= top {
         return Ok(vec![top]);
     }
-    let decades = (top / low).log10();
+    let decades = decades(low, top);
     let (least, most) = if bode { (40.0, 45.0) } else { (60.0, 60.0) };
     let density = (least / decades - 1e-9).ceil().clamp(15.0, most);
     let spacing = 10f64.ln() / density;
@@ -637,7 +646,7 @@ fn samples(channels: &[Channel], ts: f64, shown: (f64, f64), given: bool, purpos
         }
     }
     if middle > from {
-        w.extend(logarithmic(from, middle, count(density * (middle / from).log10())));
+        w.extend(logarithmic(from, middle, count(density * self::decades(from, middle))));
     }
     let linear = (upper - middle) / 19.0;
     if upper > middle {
@@ -805,9 +814,13 @@ fn grid(channels: &[Channel], ts: f64, (low, high): (f64, f64)) -> Vec<f64> {
     if low >= high {
         return vec![high];
     }
-    let decades = (high / low).log10();
+    let decades = decades(low, high);
     let count = (decades * PER_DECADE).ceil().max(PER_DECADE);
-    let mut w: Vec<f64> = (0..=count as usize).map(|k| low * 10f64.powf(decades * k as f64 / count)).collect();
+    let mut w: Vec<f64> = (0..=count as usize).map(|k| {
+        let part = decades * k as f64 / count;
+        // In two steps where the whole factor is too large for a number.
+        if part < 300.0 { low * 10f64.powf(part) } else { low * 10f64.powf(part / 2.0) * 10f64.powf(part / 2.0) }
+    }).collect();
     w[count as usize] = high;
     let spacing = 10f64.powf(1.0 / PER_DECADE) - 1.0;
     for r in channels.iter().flat_map(|c| roots(c, ts)).map(|r| r.at).filter(|r| r.im > 0.0 && is_resonant(r)) {
