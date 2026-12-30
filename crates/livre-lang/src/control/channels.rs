@@ -211,6 +211,9 @@ pub fn assign(base: Option<Value>, idx: &[IndexArg], rhs: &Value) -> R<Value> {
     if indexing::is_delete_rhs(rhs) && matches!(idx, [IndexArg::All]) {
         check_all(&size(&base))?;
     }
+    if matches!(idx, [IndexArg::List { ix, .. }] if ix.is_empty()) && !indexing::is_delete_rhs(rhs) {
+        return rt_id("Control:ltiobject:subsref4", "Use two or more subscripts to index into MIMO models or model arrays, as in the \"sys(2,1)\" command.");
+    }
     let mut to = subscripts(&base, idx)?;
     if indexing::is_delete_rhs(rhs) {
         if idx.len() == 1 {

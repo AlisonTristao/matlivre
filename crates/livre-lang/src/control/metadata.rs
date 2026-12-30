@@ -9,6 +9,7 @@
 use super::access::has_property;
 use super::channels::size;
 use super::class::{is_model, is_ss, is_zpk, model_from, props};
+use super::convert::ss_of;
 use super::errors;
 use super::interconnect::shared_channels;
 use crate::class::Object;
@@ -21,19 +22,20 @@ type R<T> = Result<T, LangError>;
 
 const DEFAULT_UNIT: &str = "seconds";
 const DISPLAY_FORMATS: &[&str] = &["roots", "frequency", "time constant"];
-const TIME_UNITS: &[&str] = &["nanoseconds", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks", "months", "years"];
+pub(super) const TIME_UNITS: &[&str] = &["nanoseconds", "microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks", "months", "years"];
 
 thread_local! {
     /// The warnings of the last operation, which `take_warnings` gives to the interpreter.
-    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WARNINGS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn warn(text: impl Into<String>) {
-    WARNINGS.with(|w| w.borrow_mut().push(text.into()));
+/// Leaves a warning with the identifier `Control:<id>`.
+fn warn(id: &str, text: impl Into<String>) {
+    WARNINGS.with(|w| w.borrow_mut().push((text.into(), format!("Control:{id}"))));
 }
 
-/// The warnings about names and units that were not shown yet.
-pub fn take_warnings() -> Vec<String> {
+/// The warnings about names and units that were not shown yet, with their identifiers.
+pub fn take_warnings() -> Vec<(String, String)> {
     WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
@@ -295,7 +297,7 @@ fn one_each(property: &str, v: &Value, count: usize) -> R<Value> {
         };
     }
     if of_channels && property.ends_with("Name") && repeats(given.iter().map(|t| t.as_str())) {
-        warn("Some input or output names are repeated.");
+        warn("ltiobject:RepeatedChannelNames", "Some input or output names are repeated.");
     }
     Ok(texts(given))
 }
@@ -391,11 +393,11 @@ impl Side {
         };
         let word = ["output", "input"][which];
         let names = list(|s| &s.names).unwrap_or_else(|| {
-            warn(format!("Ignoring all {word} names because of name conflicts."));
+            warn(&format!("combination:{}NameClash", SIDES[which]), format!("Ignoring all {word} names because of name conflicts."));
             None
         });
         let units = list(|s| &s.units).unwrap_or_else(|| {
-            warn(format!("Ignoring all {word} units because of conflicting unit specifications."));
+            warn(&format!("combination:{}UnitClash", SIDES[which]), format!("Ignoring all {word} units because of conflicting unit specifications."));
             None
         });
         let count = all.first().map_or(0, |s| s.count);
@@ -418,7 +420,12 @@ impl Side {
     fn assign(&mut self, which: usize, new: Side, at: &[usize], whole: bool) {
         let ignored = |what: &str| {
             let side = ["output", "input"][which];
-            warn(format!("In the assignment \"SYS(indices) = RHS,\" ignoring the {side} {what}s of RHS because of {what} conflicts with SYS."));
+            let clash = match what {
+                "name" => "NameClash",
+                "unit" => "UnitClash",
+                _ => "GroupClash",
+            };
+            warn(&format!("ltiobject:{}{clash}", SIDES[which]), format!("In the assignment \"SYS(indices) = RHS,\" ignoring the {side} {what}s of RHS because of {what} conflicts with SYS."));
         };
         let is_none = |t: &Value| t.dims() == [0, 0];
         for (own, given, what) in [(&mut self.names, new.names, "name"), (&mut self.units, new.units, "unit")] {
@@ -501,20 +508,38 @@ fn sides(v: &Value) -> [Side; 2] {
 /// The states of an ss made from these models, whose states follow each other. The algebraic states
 /// that an operation adds come last and have no names. `None` when there are fewer states.
 fn states<'a>(models: impl Iterator<Item = &'a Value>, new: &Object) -> Option<Side> {
+    let models: Vec<_> = models.map(|v| (v, 1)).collect();
+    repeated_states(&models, models.len().checked_sub(1)?, new)
+}
+
+/// `states` with the number of times that each model is there, as one channel that multiplies a
+/// model with several is. The algebraic states follow those of each copy of the model `inverted`.
+fn repeated_states(models: &[(&Value, usize)], inverted: usize, new: &Object) -> Option<Side> {
+    let unnamed = |count: usize| Side { count, ..Side::default() };
+    let foreign = |v: &Value| matches!(v, Value::Object(o) if !is_ss(o));
+    // The realization of a model of another class has states without names. Their number is what is
+    // left, unless there are several such models.
+    let several = models.iter().filter(|(v, _)| foreign(v)).count() > 1;
     let of_model = |v: &Value| match v {
         Value::Object(o) if is_ss(o) => Some(Side::of(&of(o).unwrap_or_default(), "State", order(o))),
-        // The realization of a model of another class has states without names.
+        Value::Object(o) if several => Some(unnamed(ss_of(model_from(o).ok()?).ok()?.order())),
         Value::Object(_) => None,
         _ => Some(Side::default()),
     };
-    let mut all: Vec<Option<Side>> = models.map(of_model).collect();
-    let rest = order(new).checked_sub(all.iter().flatten().map(|s| s.count).sum())?;
-    let unnamed = Some(Side { count: rest, ..Side::default() });
-    match all.iter().position(|s| s.is_none()) {
-        Some(at) => all[at] = unnamed,
-        None => all.push(unnamed),
+    let sides: Vec<Option<Side>> = models.iter().map(|(v, _)| of_model(v)).collect();
+    let known = sides.iter().zip(models).map(|(s, (_, copies))| s.as_ref().map_or(0, |s| s.count * copies)).sum();
+    let rest = order(new).checked_sub(known)?;
+    let at = sides.iter().position(|s| s.is_none()).unwrap_or(inverted);
+    let mut all = Vec::new();
+    for (i, (side, (_, copies))) in sides.iter().zip(models).enumerate() {
+        for _ in 0..*copies {
+            all.extend(side.clone());
+            if i == at {
+                all.push(unnamed(rest / copies));
+            }
+        }
     }
-    Some(Side::joined(&all.into_iter().collect::<Option<Vec<_>>>()?))
+    Some(Side::joined(&all)).filter(|s| s.count == order(new))
 }
 
 // ---- results of operations -----------------------------------------------------------------
@@ -543,7 +568,7 @@ pub(crate) fn selected(from: &Object, new: Value, at: &[IndexArg; 2]) -> Value {
         _ => false,
     };
     if of(from).is_some() && (names_twice(0) || names_twice(1)) {
-        warn("Some I/O names have been duplicated.");
+        warn("ltiobject:DuplicatedIONames", "Some I/O names have been duplicated.");
     }
     with_channels(from, new, |k, _| match &at[k] {
         IndexArg::All => None,
@@ -636,7 +661,7 @@ pub(crate) fn combined(which: &str, a: &[Value], new: Value) -> R<Value> {
         }
         let mut info = of(&o).unwrap_or_default();
         if is_ss(&o) {
-            states(models.iter(), &o).unwrap_or_default().store("State", &mut info);
+            factors_states(which, models, &o).unwrap_or_default().store("State", &mut info);
         }
         share(&o, &mut info, &common_unit(models)?, objects(models))?;
         return Ok(attached(&o, info));
@@ -676,6 +701,7 @@ pub(crate) fn combined(which: &str, a: &[Value], new: Value) -> R<Value> {
         _ if !is_ss(o) => None,
         "series" => states(models.iter().rev(), o),
         "mpower" => states(std::iter::repeat_n(&a[0], a[1].scalar()?.abs() as usize), o),
+        "mtimes" | "mrdivide" | "mldivide" if models.len() == 2 => factors_states(which, models, o),
         _ => states(models.iter(), o),
     };
     let new = finished(models, new, ends, states)?;
@@ -691,6 +717,28 @@ pub(crate) fn combined(which: &str, a: &[Value], new: Value) -> R<Value> {
         }
         _ => Ok(new),
     }
+}
+
+/// The states of a product or a division of two models, as `ss_interconnect::product` orders them:
+/// one channel is repeated along the outputs or the inputs of the other factor, whichever are
+/// fewer, and comes on that side of it.
+fn factors_states(which: &str, models: &[Value], new: &Object) -> Option<Side> {
+    let size_of = |v: &Value| if let Value::Object(o) = v { size(o) } else { v.dims().to_vec() };
+    let (a, b) = (size_of(&models[0]), size_of(&models[1]));
+    let (copies, swapped) = if a[..] == [1, 1] && b[0] != 1 {
+        ([b[0].min(b[1]), 1], b[0] > b[1])
+    } else if b[..] == [1, 1] && a[1] != 1 {
+        ([1, a[0].min(a[1])], a[1] > a[0])
+    } else {
+        ([1, 1], false)
+    };
+    let mut factors = [(&models[0], copies[0]), (&models[1], copies[1])];
+    let mut inverted = usize::from(which != "mldivide");
+    if swapped {
+        factors.reverse();
+        inverted = 1 - inverted;
+    }
+    repeated_states(&factors, inverted, new)
 }
 
 /// The factor with several channels of a product or a division by one channel, which only scales it.

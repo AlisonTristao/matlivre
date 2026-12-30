@@ -1291,7 +1291,12 @@ impl Interpreter {
             }
         }
         let v = self.eval(iter)?;
+        // The transpose of a column of graphics objects, which stays a column here, has an object in
+        // each of its columns.
+        let is_column = matches!(&v, Value::Object(o) if matches!(o.props.borrow().first(), Some(Value::Num(m)) if m.cols() == 1));
+        let handles = crate::gfx::ids_of(&v).filter(|ids| ids.len() > 1 && is_column && matches!(iter, Expr::Unary(UnOp::CTranspose | UnOp::Transpose, _)));
         let cols = match &v {
+            _ if handles.is_some() => handles.as_ref().map_or(0, Vec::len),
             Value::Func(_) | Value::Object(_) | Value::Table(_) => 1,
             other => {
                 let (r, c) = other.dims2();
@@ -1300,6 +1305,7 @@ impl Interpreter {
         };
         for c in 0..cols {
             let item = match &v {
+                _ if handles.is_some() => crate::gfx::handles(self, &handles.iter().flatten().copied().skip(c).take(1).collect::<Vec<_>>()),
                 Value::Func(_) | Value::Object(_) | Value::Table(_) => v.clone(),
                 other => indexing::index(other, &[IndexArg::All, IndexArg::scalar(c)])?,
             };
@@ -1511,11 +1517,12 @@ impl Interpreter {
         Ok(out)
     }
 
-    /// The number of elements of the struct array reached by `path`, if it is a struct.
+    /// The number of elements of the struct array, or array of graphics objects, reached by `path`,
+    /// if it is one.
     fn sub_struct_numel(&self, name: &str, path: &[Resolved]) -> Option<usize> {
         match self.sub_ref(name, path)? {
             Value::Struct(s) => Some(s.elems.len()),
-            _ => None,
+            v => crate::gfx::ids_of(v).map(|ids| ids.len()),
         }
     }
 
@@ -1771,6 +1778,19 @@ If you want to design a new filter with different specifications, use the design
                         self.show_model_warnings();
                         assigned
                     }
+                    // h(k).Name = v changes a property of one graphics object.
+                    Some(h) if crate::gfx::is_gfx(&h) => {
+                        let part = crate::gfx::index(self, &h, idx)?;
+                        let n = crate::gfx::ids_of(&part).map_or(0, |ids| ids.len());
+                        if n != 1 {
+                            return rt_id(
+                                "MATLAB:index:expected_one_output_for_assignment",
+                                format!("Assigning to {n} elements using a simple assignment statement is not supported. Consider using comma-separated list assignment."),
+                            );
+                        }
+                        self.apply_assign(Some(part), rest, rhs)?;
+                        Ok(h)
+                    }
                     Some(v @ (Value::Object(_) | Value::Cell(_))) => {
                         if nd::index_plan(&[1, 1], idx).map(|(p, _)| p == vec![0]).unwrap_or(false) {
                             self.apply_assign(Some(v), rest, rhs)
@@ -2016,8 +2036,8 @@ If you want to design a new filter with different specifications, use the design
 
     /// Shows the warnings that an operation with models of the Control System Toolbox left.
     pub(crate) fn show_model_warnings(&mut self) {
-        for text in crate::control::metadata::take_warnings() {
-            self.emit_warning(text, String::new());
+        for (text, id) in crate::control::metadata::take_warnings() {
+            self.emit_warning(text, id);
         }
     }
 
@@ -2249,6 +2269,9 @@ If you want to design a new filter with different specifications, use the design
                         let k = s.field_index(f).ok_or_else(|| LangError::new(format!("Unrecognized field name \"{f}\"."), 0))?;
                         return Ok(s.elems.iter().map(|e| e[k].clone()).collect());
                     }
+                }
+                if crate::gfx::is_gfx(&bv) {
+                    return crate::gfx::members(self, &bv, f);
                 }
                 if let Value::Object(o) = &bv {
                     if o.class.prop_index(f).is_none() {

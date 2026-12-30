@@ -176,31 +176,46 @@ fn of_model(e: &Entry) -> R<Margins> {
     Ok(closest(gains, phases))
 }
 
+/// Where samples go through the levels `level(n)`, in order: between k-1 and k, and which part of
+/// the way. `below(x)` is the n of the highest level that is not above x. A sample exactly on a level
+/// counts as above it, but the first and the last one before a gap are a crossing if the next to
+/// them is not on it.
+fn crossings(x: &[f64], below: impl Fn(f64) -> f64, level: impl Fn(f64) -> f64) -> Vec<(usize, f64)> {
+    let on_level = |v: f64| v == level(below(v));
+    let is_gap = |v: Option<&f64>| v.is_none_or(|v| v.is_nan());
+    let mut found = Vec::new();
+    for k in 1..x.len() {
+        let (from, to) = (x[k - 1], x[k]);
+        let (first, last) = (below(from), below(to));
+        if from == to || !(last - first).is_finite() {
+            continue;
+        }
+        if on_level(from) && from < to && is_gap(k.checked_sub(2).map(|i| &x[i])) {
+            found.push((k, 0.0));
+        }
+        let up = last > first;
+        found.extend((0..(last - first).abs() as usize).map(|i| if up { first + 1.0 + i as f64 } else { first - i as f64 }).map(|n| (k, (from - level(n)) / (from - to))));
+        if on_level(to) && from > to && is_gap(x.get(k + 1)) {
+            found.push((k, 1.0));
+        }
+    }
+    found
+}
+
 /// The margins of sampled data, interpolated in dB and degrees over the logarithm of the
 /// frequency.
 fn of_data(mag: &[f64], phase: &[f64], w: &[f64]) -> Margins {
     let db: Vec<f64> = mag.iter().map(|m| 20.0 * m.log10()).collect();
-    let (mut gains, mut phases) = (Vec::new(), Vec::new());
-    for k in 1..w.len() {
-        let between = |from: f64, to: f64, level: f64| (level - from) / (to - from);
-        let blend = |v: &[f64], f: f64| v[k - 1] + (v[k] - v[k - 1]) * f;
-        let frequency = |f: f64| if w[k - 1] > 0.0 { w[k - 1] * (w[k] / w[k - 1]).powf(f) } else { blend(w, f) };
-        // Each -180 + 360 n that the phase goes through; a sample on it counts once.
-        let turns = |p: f64| (p + 180.0) / 360.0;
-        let (a, b) = (turns(phase[k - 1]), turns(phase[k]));
-        let (low, high) = (a.min(b), a.max(b));
-        let mut n = low.ceil();
-        while n <= high {
-            if n != a || k == 1 {
-                let f = if a == b { 0.0 } else { between(a, b, n) };
-                gains.push((10f64.powf(-blend(&db, f) / 20.0), frequency(f)));
-            }
-            n += 1.0;
-        }
-        if (db[k - 1] > 0.0) != (db[k] > 0.0) {
-            let f = between(db[k - 1], db[k], 0.0);
-            phases.push((phase_margin(blend(phase, f)), frequency(f)));
-        }
-    }
+    // The next sample may not be finite, which does not matter for a crossing at a sample.
+    let blend = |v: &[f64], (k, f): (usize, f64)| match f {
+        0.0 => v[k - 1],
+        1.0 => v[k],
+        _ => v[k - 1] + (v[k] - v[k - 1]) * f,
+    };
+    let frequency = |(k, f): (usize, f64)| if w[k - 1] > 0.0 { w[k - 1] * (w[k] / w[k - 1]).powf(f) } else { blend(w, (k, f)) };
+    // Each -180 + 360 n that the phase goes through.
+    let turns = crossings(phase, |p| ((p + 180.0) / 360.0).floor(), |n| 360.0 * n - 180.0);
+    let gains = turns.into_iter().map(|at| (10f64.powf(-blend(&db, at) / 20.0), frequency(at))).collect();
+    let phases = crossings(&db, |x| if x >= 0.0 { 0.0 } else { -1.0 }, |_| 0.0).into_iter().map(|at| (phase_margin(blend(phase, at)), frequency(at))).collect();
     closest(gains, phases)
 }

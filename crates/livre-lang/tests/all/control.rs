@@ -40,8 +40,12 @@ fn esort_orders_by_real_part() {
 }
 
 #[test]
-fn pole_sorting_keeps_shape_and_pairs() {
-    holds("assert(isequal(esort([1 3 2]),[3 2 1]) && isequal(dsort([1 -3 2]),[-3 2 1]))\nassert(isempty(dsort([])) && isempty(esort([])))\n");
+fn pole_sorting_gives_columns_and_keeps_pairs() {
+    holds("assert(isequal(esort([1 3 2]),[3;2;1]) && isequal(dsort([1 -3 2]),[-3;2;1]))\n[a,i] = dsort([]); [b,j] = esort(zeros(1,0));\nassert(isequal(size(a),[0 1]) && isequal(size(i),[0 1]) && isequal(size(b),[0 1]) && isequal(size(j),[0 1]))\n");
+    // Poles that are not known come last.
+    holds("[p,i] = esort([NaN+1i 1 2 NaN]);\nassert(isequaln(p,[2;1;NaN+1i;NaN]) && isequal(i,[3;2;1;4]))\n[p,i] = dsort([Inf NaN -Inf]);\nassert(isequaln(p,[Inf;-Inf;NaN]) && isequal(i,[1;3;2]))\n");
+    // Of poles above each other, the nearest to the real axis comes first.
+    holds("[p,i] = esort([-1+2i -1-2i -1]);\nassert(isequal(p,[-1;-1+2i;-1-2i]) && isequal(i,[3;1;2]))\n");
     // Two pairs with the same real part: each pole stays next to its conjugate.
     holds("p = [-1+2i; -1-2i; -1+5i; -1-5i; 4];\nassert(isequal(esort(p),[4; p(1:4)]))\n");
 }
@@ -1096,8 +1100,9 @@ fn zpk_arithmetic_keeps_the_factors() {
     holds("P = zpk([1 2],-3,4)*zpk(5,[-6 -7],0.5);\nassert(isequal(P.Z,{[1;2;5]}) && isequal(P.P,{[-3;-6;-7]}) && P.K == 2)\n");
     holds("P = zpk(1,[-0.1 -0.1],3)^2;\nassert(isequal(P.Z,{[1;1]}) && isequal(P.P,{-0.1*ones(4,1)}) && P.K == 9)\n");
     holds("P = inv(zpk(1,[-2 -3],4));\nassert(isequal(P.Z,{[-2;-3]}) && isequal(P.P,{1}) && P.K == 0.25)\n");
-    // 1/((s+1)(s+2)) + 1/((s+1)(s+3)) = 2 (s+2.5) / ((s+1)(s+2)(s+3)): the common pole counts once.
-    holds("S = zpk([],[-1 -2],1) + zpk([],[-1 -3],1);\nassert(isequal(S.P,{[-1;-2;-3]}) && abs(S.Z{1}+2.5) < 1e-14 && S.K == 2)\n");
+    // 1/((s+1)(s+2)) + 1/((s+1)(s+3)) = 2 (s+2.5) / ((s+1)(s+2)(s+3)): as in MATLAB the common pole
+    // stays twice, with a zero on it.
+    holds("S = zpk([],[-1 -2],1) + zpk([],[-1 -3],1);\nassert(isequal(S.P,{[-1;-2;-1;-3]}) && S.Z{1}(1) == -1 && abs(S.Z{1}(2)+2.5) < 1e-14 && S.K == 2)\n");
     holds("G = zpk([],[-1 -2],1);\nS = G - G;\nassert(S.K == 0 && order(S) == 0)\nS = G + 0;\nassert(isequal(S.P,G.P))\n");
     // Against the value worked out, close to the poles.
     holds("G = zpk(-3,[-1 -2+1i -2-1i],2)^3; x = -1.5+0.7i;\nassert(abs(evalfr(G,x)/(2*(x+3)/((x+1)*((x+2)^2+1)))^3-1) < 1e-14)\n");
@@ -2675,4 +2680,89 @@ fn rounding_errors_in_the_matrices_are_not_dynamics() {
 #[test]
 fn inverse_of_a_model_in_modal_coordinates() {
     holds("m=[2 3 4]; k=1e3*[4 2 4]; K=[k(1)+k(2) -k(2) 0;-k(2) k(2)+k(3) -k(3);0 -k(3) k(3)]; M=diag(m); s=diag(1./sqrt(m));\n[P,W]=eig(s*K*s); P=s*P; I=eye(3); O=zeros(3);\nG=ss([O I;-P'*K*P -1e-3*(P'*K*P)],[0;0;0;P(3,:)'],[P(1,:) 0 0 0],0); G.E=[I O;O P'*M*P];\nH=inv(G); p=pole(H); [z,g]=zero(H);\nassert(numel(p) == 2 && all(abs(p+1000) < 1e-2) && numel(z) == 6 && abs(g-3) < 1e-6)\n");
+}
+
+#[test]
+fn sums_of_zpk_models_have_no_zero_from_rounding() {
+    // The leading coefficient of 0.1 + 0.2 - 0.3 is 5.6e-17.
+    holds("S = zpk([],-1,.1)+zpk([],-2,.2)+zpk([],-3,-.3);\nassert(isscalar(S.Z{1}) && abs(S.Z{1}+1.5) < 1e-9 && isequal(S.P{1},[-1;-2;-3]) && abs(S.K-.4) < 1e-12)\n");
+    // A difference of 1e-11 is kept, and one of 1e-13 is not.
+    holds("F = @(d) zpk([],-1,1+d)-zpk([],-2,1);\na = F(1e-11); b = F(1e-13);\nassert(isscalar(a.Z{1}) && isempty(b.Z{1}) && abs(b.K-1) < 1e-9)\n");
+    // Nor is a zero at -1e17 from a much smaller model.
+    holds("S = zpk(-5,[-1 -2],1e-17) + zpk([],[],1);\nassert(numel(S.Z{1}) == 2 && S.K == 1)\n");
+    holds("s = zpk('s'); G = s^2+2*s+10;\nassert(norm(G.Z{1}-[-1+3i;-1-3i]) < 1e-9 && G.K == 1)\n");
+}
+
+#[test]
+fn a_zpk_of_coefficients_that_are_not_finite_is_nan() {
+    holds("for c = {tf(1,[1 NaN]), tf([1 Inf],[1 2]), tf({1 1},{[1 NaN] [1 1]})}\n  G = zpk(c{1});\n  assert(all(isnan(G.K)) && all(cellfun(@isempty,G.Z)) && all(cellfun(@isempty,G.P)))\nend\n");
+}
+
+#[test]
+fn roots_next_to_a_very_far_one_are_not_shown_as_zero() {
+    holds("t = evalc('G = zpk([],[-1 -1e17],2)');\nassert(contains(t,'(s+1) (s+1e17)'))\nt = evalc('G = zpk([],[-1e-17 -1],2)');\nassert(contains(t,'s (s+1)'))\n");
+}
+
+#[test]
+fn responses_at_frequencies_whose_powers_overflow() {
+    holds("G = tf(1,[1 zeros(1,19) 1])*tf([1 zeros(1,19) 1],1);\n[m,p] = bode(G,[1e16 1e17]);\nassert(all(abs(m(:)-1) < 1e-9))\n");
+    holds("[re,im] = nyquist(tf(1,poly(-ones(1,20))));\nassert(~any(isnan(re(:))) && ~any(isnan(im(:))))\n");
+}
+
+#[test]
+fn margins_of_samples_that_are_exactly_on_a_level() {
+    // The phase margin of samples of the gain, at 1, 2, 3... rad/s.
+    holds("warning('off','all'); \nw = {[1 .5],1;[.5 1],2;[2 1 .5],2;[2 1 1 .5],3;[1 2 1],3;[1 2],1};\nfor k = 1:size(w,1)\n  m = w{k,1}; n = numel(m);\n  [~,~,~,c] = margin(m,-80-10*(1:n),1:n);\n  assert(c == w{k,2})\nend\nwarning('on','all')\n");
+    holds("warning('off','all'); w = {[-180 -170],1;[-170 -180],2;[-190 -180 -190],2;[-170 -180 -180 -190],3;[-540 -550],1};\nfor k = 1:size(w,1)\n  p = w{k,1}; n = numel(p);\n  [~,~,c] = margin(.5*ones(1,n)./(1:n),p,1:n);\n  assert(c == w{k,2})\nend\nwarning('on','all')\n");
+}
+
+#[test]
+fn state_names_of_products_with_one_channel() {
+    holds("k = ss(-5,1,1,1,'StateName','k'); H = ss(-3,[1 1],[1;1],eye(2),'StateName','h');\na = k*H; b = H*k; c = H/k; d = k\\H;\nassert(isequal(a.StateName,{'k';'k';'h'}) && isequal(b.StateName,{'h';'k';'k'}))\nassert(isequal(c.StateName,{'h';'k';'';'k';''}) && isequal(d.StateName,{'k';'';'k';'';'h'}))\n");
+    holds("s = ss(-diag([1 2]),[1;1],[1 1],0,'StateName',{'a','b'}); g = tf(1,[1 7]); q = tf(1,[1 8]);\na = [g s q]; b = append(g,s,q); c = [tf(5) s tf(6)];\nassert(isequal(a.StateName,{'';'a';'b';''}) && isequal(b.StateName,a.StateName) && isequal(c.StateName,{'a';'b'}))\n");
+    holds("try, x = ss(1).*ss(2); assert(false), catch e, assert(strcmp(e.identifier,'Control:general:NotSupportedOperation')), end\n");
+    holds("k = ss(-5,1,1,1,'StateName','p'); r = ss(-9,[1 1 1],1,[0 0 0],'StateName','r'); c = r.'; c.StateName = {'c'};\na = r*k; b = k*c; d = [1 2]*k; e = k\\[1;2];\nassert(isequal(diag(a.A),[-5;-9]) && isequal(a.StateName,{'p';'r'}) && isequal(diag(b.A),[-9;-5]) && isequal(b.StateName,{'c';'p'}))\nassert(isequal(d.StateName,{'p'}) && isequal(e.StateName,{'p';''}))\n");
+}
+
+#[test]
+fn warnings_about_names_and_units_have_identifiers() {
+    holds("warning('off','all'); A = tf(1,[1 1],'InputName','u','OutputName','y'); B = A; B.OutputName = 'z'; C = A; C.InputName = 'v';\nx = A+B; [~,i] = lastwarn; assert(strcmp(i,'Control:combination:OutputNameClash'))\nx = A+C; [~,i] = lastwarn; assert(strcmp(i,'Control:combination:InputNameClash'))\nT = [A A]; x = T(1,[1 1]); [~,i] = lastwarn; assert(strcmp(i,'Control:ltiobject:DuplicatedIONames'))\nwarning('on','all')\n");
+}
+
+#[test]
+fn plots_added_to_axes_in_another_unit_of_time() {
+    holds("S = tf(1,[1 1]); M = tf(1,[1 1],'TimeUnit','minutes');\nstep(S,0:.1:9); hold on; step(M,0:.1:9); l = findobj(gca,'Type','line');\nassert(max(arrayfun(@(h) max(h.XData),l)) == 540 && strcmp(get(get(gca,'XLabel'),'String'),'Time (seconds)')); close all\n");
+    holds("S = tf(1,[1 1]); M = tf(1,[1 1],'TimeUnit','minutes'); w = [.1 1 10];\nbode(S,w); hold on; bode(M,w); l = findall(gcf,'Type','line'); x = arrayfun(@(h) max(h.XData),l);\nassert(sum(abs(x-10) < 1e-9) == 2 && sum(abs(x-1/6) < 1e-9) == 2); close all\n");
+    holds("S = tf(1,[1 1]); M = tf(1,[1 1],'TimeUnit','minutes');\nsubplot(1,2,1); step(S,0:.1:9); subplot(1,2,2); step(M,0:.1:9); hold on; step(2*M,0:.1:9); l = findobj(gca,'Type','line');\nassert(all(arrayfun(@(h) h.XData(end),l) == 9) && strcmp(get(get(gca,'XLabel'),'String'),'Time (minutes)')); close all\n");
+}
+
+#[test]
+fn sums_of_zpk_models_with_unusual_sizes() {
+    // Exact mathematics: MATLAB's recordings have no such sums.
+    holds("a = zpk(NaN) + 1; b = zpk(Inf) + 1; c = zpk([],-1,NaN) + zpk([],-1,1); d = feedback(zpk(NaN),1);\nassert(isnan(a.K) && b.K == Inf && isnan(c.K) && isreal(c.K) && isnan(d.K))\n");
+    // A slow pole does not hide the zero of the sum.
+    holds("C = zpk([],-1e-17,1) + 2; assert(C.K == 2 && abs(C.Z{1} + 0.5) < 1e-14)\n");
+    // A term whose gain is too small for a number has no poles in the sum.
+    holds("P = [zpk([],-1,1e-200) zpk([],-2,1)]*[zpk([],-3,1e-200); zpk([],-4,1)]; assert(isequal(P.P{1},[-2;-4]) && dcgain(P) == 0.125)\n");
+}
+
+#[test]
+fn responses_of_sums_that_keep_equal_zeros_and_poles() {
+    holds("G = zpk([],-1,1); H = tf(2,[1 1]); [y,t] = step(H); [yb,tb] = step(G+G); [yc,tc] = step(zpk(-1,[-1 -1],2));\nassert(isequal(size(t),size(tb),size(tc)) && max(abs(t-tb)) < 1e-12 && max(abs(y-yb)) < 1e-12 && max(abs(y-yc)) < 1e-12)\n");
+    holds("G = zpk([],-1,1); a = stepinfo(G+G); b = stepinfo(tf(2,[1 1])); assert(abs(a.SettlingTime-b.SettlingTime) < 1e-9)\n[~,~,w] = bode(G+G); [~,~,v] = bode(tf(2,[1 1])); assert(isequal(size(w),size(v)) && max(abs(w./v-1)) < 1e-12)\n");
+}
+
+#[test]
+fn margins_of_samples_with_many_turns_and_gaps() {
+    // The first of equal margins, as for a model.
+    holds("w = logspace(-1,2,2000); [g,~,wg] = margin(.5*ones(size(w)),-w*180/pi,w); assert(abs(g-2) < 1e-12 && abs(wg-pi) < 1e-4)\n");
+    // 1.6e5 turns in 2000 samples.
+    holds("w = logspace(-1,6,2000); [~,p,~,wp] = margin(1./w,-90-w*180/pi,w); assert(abs(wp-1) < 1e-9 && abs(p-90+180/pi) < 0.1)\n");
+    // A crossing at a sample does not depend on the next one.
+    holds("[g,~,wg] = margin([.5 .6 0],[-170 -180 -190],1:3); assert(abs(g-1/.6) < 1e-12 && wg == 2)\n[g,~,wg] = margin([.5 .6 .7],[-170 -180 NaN],1:3); assert(abs(g-1/.6) < 1e-12 && wg == 2)\n[~,p,~,wp] = margin([2 1 .5],[-90 -100 NaN],1:3); assert(p == 80 && wp == 2)\n");
+}
+
+#[test]
+fn response_at_a_zero_and_pole_of_a_tf_is_not_a_rounding_error() {
+    holds("q = [1 0 1.4^2]; G = tf(conv([5.3 6.4 9.8],q),conv([1 1.5 9.7 8.4],q)); [m,p] = bode(G,1.4); assert(isnan(m) && isnan(p))\n");
 }

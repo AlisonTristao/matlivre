@@ -43,6 +43,9 @@ pub(crate) fn method(it: &mut Interpreter, which: &str, a: &[Value]) -> R<Vec<Va
     if a.len() > most {
         return rt("Too many input arguments.");
     }
+    if which == "times" && a.iter().all(|v| matches!(v, Value::Object(_))) && a.iter().any(|v| matches!(v, Value::Object(o) if is_ss(o))) {
+        return rt_id("Control:general:NotSupportedOperation", "The \".*\" operator is not supported for class \"ss\".");
+    }
     if which == "times" && matches!(a, [x, y] if [x, y].into_iter().any(is_one_channel)) {
         return method(it, "mtimes", a);
     }

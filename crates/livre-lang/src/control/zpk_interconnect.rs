@@ -1,14 +1,15 @@
 //! Arithmetic and connections with zero-pole-gain models, for the methods of `interconnect`.
 //!
-//! The factors are kept: a product only joins the lists of roots. Only a sum has new zeros and
-//! only a feedback loop has new poles, and those are the only roots that are computed.
+//! The factors are kept: a product only joins the lists of roots, and so does a sum with those of
+//! the poles. Only a sum has new zeros and only a feedback loop has new poles, and those are the
+//! only roots that are computed.
 
 use super::class::{is_model, model_from, zpk_value};
 use super::construct::gain;
 use super::convert::{expand, to_zpk, zpk_of};
 use super::errors;
 use super::interconnect::{connected, domain, product_size, shared_channels, warn_if_infinite};
-use super::model::{is_zero, leading, real_factors, Variable, Zpk, ONE, ZERO};
+use super::model::{is_zero, real_factors, Variable, Zpk, ONE, ZERO};
 use super::ss_interconnect::{inverse_factors, ALGEBRAIC};
 use super::statespace::from_zpk;
 use crate::cplx::C;
@@ -110,43 +111,54 @@ fn split(a: &[C], b: &[C]) -> (Vec<C>, Vec<C>, Vec<C>) {
 }
 
 /// The roots and the leading coefficient of the sum of the terms `k (x - r1)(x - r2)...`. The
-/// roots that all of them have stay exact, and the others are computed once for the whole sum.
-fn added(mut terms: Vec<(Vec<C>, C)>) -> R<(Vec<C>, C)> {
+/// roots that all of them have stay exact, and the others are computed once for the whole sum. A
+/// leading coefficient counts as 0 when it is not more than the part `rounding` of its terms, or
+/// when it only adds a root so far from the others that rounding hides it.
+fn added(mut terms: Vec<(Vec<C>, C)>, rounding: f64) -> R<(Vec<C>, C)> {
     terms.retain(|(_, k)| !is_zero(k));
     if terms.len() < 2 {
         return Ok(terms.pop().unwrap_or((Vec::new(), ZERO)));
     }
+    let farthest = terms.iter().flat_map(|(r, _)| r).fold(0.0, |most: f64, r| most.max(r.abs()));
     let mut shared = terms[1..].iter().fold(terms[0].0.clone(), |s, (r, _)| split(&s, r).0);
     for (r, _) in &mut terms {
         *r = split(r, &shared).1;
     }
     let len = terms.iter().map(|(r, _)| r.len()).max().unwrap_or(0) + 1;
-    let mut p = vec![ZERO; len];
+    // Each coefficient, and the size of its terms.
+    let mut p = vec![(ZERO, 0.0); len];
     for (r, k) in &terms {
-        p.iter_mut().zip(expand(r, *k, len)).for_each(|(sum, c)| *sum = sum.add(c));
+        p.iter_mut().zip(expand(r, *k, len)).for_each(|((sum, size), c)| (*sum, *size) = (sum.add(c), *size + c.abs()));
     }
-    let k = leading(&p);
-    if is_zero(&k) {
+    // A gain that is not finite leaves nothing to compute. A loop still reports it from the roots.
+    if let Some((k, _)) = p.iter().find(|(k, _)| !k.abs().is_finite()).filter(|_| rounding > 0.0 || len == 1) {
+        return Ok((Vec::new(), if k.abs().is_nan() { C::new(f64::NAN, 0.0) } else { *k }));
+    }
+    let hidden = |k: usize| rounding > 0.0 && farthest > 0.0 && p.get(k + 1).is_some_and(|(next, _)| p[k].0.abs() * farthest.max(1.0) <= f64::EPSILON * next.abs());
+    let from = (0..len).find(|&k| p[k].0.abs() > rounding * p[k].1 && !hidden(k)).unwrap_or(len);
+    let p: Vec<C> = p[from..].iter().map(|(c, _)| *c).collect();
+    let Some(&k) = p.first() else {
         return Ok((Vec::new(), ZERO));
-    }
+    };
     shared.extend(roots_matlab(&p)?);
     Ok((shared, k))
 }
 
-/// The sum over a common denominator, where the poles that several terms have count once.
+/// The sum. As in MATLAB it has the poles of all its terms, also those that several terms have,
+/// which are then zeros too.
 fn channel_sum(terms: &[ChannelRef]) -> R<Channel> {
+    // In a sum like 0.1 + 0.2 - 0.3 what is left is the rounding error.
+    const ROUNDING: f64 = 1e3 * f64::EPSILON;
     let terms: Vec<&ChannelRef> = terms.iter().filter(|t| !is_zero(&t.2)).collect();
-    let (first, others) = match terms.as_slice() {
+    match terms.as_slice() {
         [] => return Ok(owned(NOTHING)),
         [one] => return Ok(owned(**one)),
-        [first, others @ ..] => (first, others),
-    };
-    let mut poles = first.1.to_vec();
-    for t in others {
-        poles.extend(split(&poles, t.1).2);
+        _ => {}
     }
-    let (z, k) = added(terms.iter().map(|t| ([t.0, &split(&poles, t.1).1].concat(), t.2)).collect())?;
-    Ok(if is_zero(&k) { owned(NOTHING) } else { (z, poles, k) })
+    let poles_but = |skipped: usize| terms.iter().enumerate().filter(|(i, _)| *i != skipped).flat_map(|(_, t)| t.1.iter().copied()).collect::<Vec<C>>();
+    let numerators = terms.iter().enumerate().map(|(i, t)| ([t.0, &poles_but(i)].concat(), t.2)).collect();
+    let (z, k) = added(numerators, ROUNDING)?;
+    Ok(if is_zero(&k) { owned(NOTHING) } else { (z, poles_but(terms.len()), k) })
 }
 
 fn channel_product(a: ChannelRef, b: ChannelRef) -> Channel {
@@ -223,8 +235,14 @@ fn product(a: &Zpk, b: &Zpk) -> R<Zpk> {
         return errors::different_sizes();
     }
     build(a.ny, b.nu, on, |i, j| {
-        let terms: Vec<Channel> = (0..a.nu).map(|k| channel_product(a.at(i, k), b.at(k, j))).collect();
-        channel_sum(&terms.iter().map(|(z, p, k)| (&z[..], &p[..], *k)).collect::<Vec<_>>())
+        let factors: Vec<_> = (0..a.nu).map(|k| (a.at(i, k), b.at(k, j))).filter(|(a, b)| !is_zero(&channel_product(*a, *b).2)).collect();
+        let terms: Vec<Channel> = factors.iter().map(|(a, b)| channel_product(*a, *b)).collect();
+        let (z, p, k) = channel_sum(&terms.iter().map(|(z, p, k)| (&z[..], &p[..], *k)).collect::<Vec<_>>())?;
+        if is_zero(&k) {
+            return Ok((z, p, k));
+        }
+        // All the poles of the first factor come before those of the second one.
+        Ok((z, factors.iter().map(|f| f.0 .1).chain(factors.iter().map(|f| f.1 .1)).flatten().copied().collect(), k))
     })
 }
 
@@ -362,7 +380,7 @@ fn feedback(g: &Zpk, k: &Zpk, rest: &[Value]) -> R<Zpk> {
     let ((z1, p1, k1), (z2, p2, k2)) = (g.at(0, 0), k.at(0, 0));
     let open = k1.mul(k2);
     let looped = if sign > 0.0 { ZERO.sub(open) } else { open };
-    let (poles, lead) = added(vec![([p1, p2].concat(), ONE), ([z1, z2].concat(), looped)])?;
+    let (poles, lead) = added(vec![([p1, p2].concat(), ONE), ([z1, z2].concat(), looped)], 0.0)?;
     if is_zero(&lead) {
         // 1 plus the loop gain is zero at every point.
         return Ok(constant(f64::INFINITY, (1, 1), (variable, ts)));

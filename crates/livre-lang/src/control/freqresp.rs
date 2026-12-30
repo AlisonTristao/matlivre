@@ -5,7 +5,7 @@
 //! ss the zeros and poles only choose the frequencies and which turn of 360 degrees the phase is
 //! in.
 
-use super::analysis::{continuous, factored_at, ratio_at};
+use super::analysis::{continuous, factored_at, factored_far, ratio_at, ratio_far};
 use super::errors;
 use super::model::{is_zero, leading, period, Model, ONE, ZERO};
 use super::plots;
@@ -237,8 +237,18 @@ impl<'a> Channel<'a> {
             })
         };
         let v: C = at(x)?;
-        // The powers of a very high frequency can overflow.
-        if v.abs().is_nan() && x.abs() >= FAR { at(C::new(f64::INFINITY, 0.0)) } else { Ok(v) }
+        if !v.abs().is_nan() || x.abs() <= 1.0 {
+            return Ok(v);
+        }
+        // The powers of a very high frequency can overflow. Without that, NaN is 0/0.
+        let overflows = |p: &[C]| !polyval_c(p, x).abs().is_finite();
+        let far = match &self.source {
+            Source::Ratio(num, den) if overflows(num) || overflows(den) => ratio_far(num, den, x),
+            Source::Ratio(..) => v,
+            Source::Factors => factored_far(&self.zeros, &self.poles, self.k, x),
+            Source::States(..) => v,
+        };
+        if far.abs().is_nan() && x.abs() >= FAR { at(C::new(f64::INFINITY, 0.0)) } else { Ok(far) }
     }
 
     pub fn at(&self, w: f64) -> R<C> {
@@ -280,14 +290,18 @@ impl<'a> Channel<'a> {
 
     /// Each pole with the logarithm of the size of its part of the impulse response or, with `step`,
     /// of the step response, which is a term of the partial fractions. A multiple pole, whose terms
-    /// have no size of their own, counts as poles that are a tenth of their size apart. Integrators
-    /// and poles at z = 0 are left out.
+    /// have no size of their own, counts as poles that are a tenth of their size apart. A zero takes
+    /// one pole that is equal to it away. Integrators and poles at z = 0 are left out.
     pub fn parts(&self, step: bool) -> Vec<(C, f64)> {
         let (ts, unit) = (self.ts, period(self.ts));
         let still = |p: &C| self.is_integrator(p) || (ts != 0.0 && is_zero(p));
+        let (zeros_gone, poles_gone) = equal_pairs(&self.zeros, &self.poles);
         let part = |(i, p): (usize, &C)| {
-            let zeros: f64 = self.zeros.iter().map(|z| p.sub(*z).abs().ln()).sum();
-            let others = self.poles.iter().enumerate().filter(|(j, _)| *j != i);
+            if poles_gone[i] {
+                return (*p, f64::NEG_INFINITY);
+            }
+            let zeros: f64 = self.zeros.iter().zip(&zeros_gone).filter(|(_, gone)| !**gone).map(|(z, _)| p.sub(*z).abs().ln()).sum();
+            let others = self.poles.iter().enumerate().filter(|(j, _)| *j != i && !poles_gone[*j]);
             let poles: f64 = others.map(|(_, q)| p.sub(*q).abs().max(0.1 * p.abs()).ln()).sum();
             // The step adds a pole at s = 0 or z = 1; a discrete impulse has the height 1/ts.
             let input = match (step, ts == 0.0) {
@@ -488,20 +502,29 @@ impl Root {
     }
 }
 
+/// Which zeros and which poles cancel each other because they are equal, one zero for each pole.
+fn equal_pairs(zeros: &[C], poles: &[C]) -> (Vec<bool>, Vec<bool>) {
+    let mut gone = vec![false; zeros.len()];
+    let poles = poles.iter().map(|p| (0..zeros.len()).find(|&i| !gone[i] && zeros[i] == *p).map(|i| gone[i] = true).is_some()).collect();
+    (gone, poles)
+}
+
 /// The zeros and poles of a channel, without those at s = 0 or z = 1.
 fn roots(c: &Channel, ts: f64) -> Vec<Root> {
     let end = nyquist_frequency(ts);
-    let root = |r: &C, zero: bool| {
+    let root = |r: &C, zero: bool, cancelled: bool| {
         let vanishes = ts != 0.0 && is_zero(r);
         // Roots at z = 0 go with the highest frequency.
         let at = if vanishes { C::new(-end, 0.0) } else { continuous(*r, ts) };
-        Root { at, cancelled: false, zero, vanishes }
+        Root { at, cancelled, zero, vanishes }
     };
-    let mut all: Vec<Root> = c.zeros.iter().map(|z| root(z, true)).chain(c.poles.iter().map(|p| root(p, false))).collect();
+    let (zeros_gone, poles_gone) = equal_pairs(&c.zeros, &c.poles);
+    let zeros = c.zeros.iter().zip(zeros_gone).map(|(z, gone)| root(z, true, gone));
+    let mut all: Vec<Root> = zeros.chain(c.poles.iter().zip(poles_gone).map(|(p, gone)| root(p, false, gone))).collect();
     all.retain(|r| r.frequency() > 1e-10);
-    let near = |a: &Root, b: &Root| a.zero != b.zero && a.at.sub(b.at).abs() < 0.1 * a.frequency();
+    let near = |a: &Root, b: &Root| a.zero != b.zero && !b.cancelled && a.at.sub(b.at).abs() < 0.1 * a.frequency();
     let hidden: Vec<bool> = all.iter().map(|a| all.iter().any(|b| near(a, b))).collect();
-    all.iter_mut().zip(hidden).for_each(|(r, h)| r.cancelled = h);
+    all.iter_mut().zip(hidden).for_each(|(r, h)| r.cancelled |= h);
     all
 }
 

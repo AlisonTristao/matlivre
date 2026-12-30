@@ -1542,7 +1542,9 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
                 Some(v) => v.scalar()? as i64,
                 None => 0,
             };
-            if m.is_vector() {
+            if m.dims == [0, 0] && k == 0 {
+                mat(m)
+            } else if m.is_vector() {
                 let n = m.numel() + k.unsigned_abs() as usize;
                 let mut out = Matrix::zeros(n, n).with_kind(m.kind);
                 let mut im = m.im.as_ref().map(|_| vec![0.0; n * n]);
@@ -2723,30 +2725,7 @@ fn call_dense_inner(it: &mut Interpreter, name: &str, args: &[Value], nargout: u
         }
         "transpose" => one(ops::unary(crate::ast::UnOp::Transpose, arg(a, 0, name)?)?),
         "ctranspose" => one(ops::unary(crate::ast::UnOp::CTranspose, arg(a, 0, name)?)?),
-        "eig" => {
-            let m = m_arg(a, 0, name)?;
-            if m.rows() != m.cols() {
-                return rt("Input matrix must be square.");
-            }
-            let n = m.rows();
-            let symmetric = !m.is_complex() && (0..n).all(|i| (0..n).all(|j| (m.get(i, j) - m.get(j, i)).abs() <= 1e-12 * (m.get(i, j).abs() + 1.0)));
-            if symmetric {
-                let (vals, vecs) = crate::builtins_matfun::eig_symmetric(&m, nargout >= 2)?;
-                if let Some(vecs) = vecs {
-                    let mut d = Matrix::zeros(n, n);
-                    for i in 0..n {
-                        d.set(i, i, vals[i]);
-                    }
-                    return Ok(Some(vec![Value::Num(vecs), Value::Num(d)]));
-                }
-                return mat(Matrix::col(vals));
-            }
-            if nargout >= 2 {
-                let (v, d) = crate::builtins_matfun::eig_vd(&m)?;
-                return Ok(Some(vec![v, d]));
-            }
-            Ok(Some(vec![crate::builtins_matfun::eig_values(&m)?]))
-        }
+        "eig" => crate::builtins_matfun::eig(a, nargout),
         "roots" => {
             let p = m_arg(a, 0, name)?;
             let c: Vec<C> = (0..p.numel()).map(|i| C::new(p.data[i], p.im_at(i))).collect();

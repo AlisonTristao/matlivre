@@ -3,7 +3,7 @@
 use super::analysis::is_stable;
 use super::freqresp::{nyquist_frequency, Locus, FAR};
 use super::margins::Margins;
-use super::metadata::frequency_unit;
+use super::metadata::{frequency_unit, seconds_in, TIME_UNITS};
 use super::timeresp::{Entry, Input, Response};
 use crate::builtins_funfun::fmt;
 use crate::cplx::C;
@@ -13,6 +13,47 @@ use crate::signal::poly::{real_col, real_row};
 use crate::value::*;
 
 type R<T> = Result<T, LangError>;
+
+/// What a plot is added to.
+struct Canvas {
+    /// The axes keep their contents (`hold on`), and so do all the others of the same plot.
+    held: bool,
+    /// The unit of time of the axes, which is the one of the first plot in them.
+    unit: String,
+    /// What times in the unit of the first model are multiplied by to be in `unit`.
+    factor: f64,
+}
+
+/// The current axes, for models in the unit `own`. Axes that keep a plot of a model have the label
+/// that `label` gives for its unit. Of the axes of a `grid`, only the lowest ones have it.
+fn canvas(it: &Interpreter, own: &str, label: fn(&str) -> String, grid: bool) -> Canvas {
+    let held = crate::gfx::current_axes_hold(it);
+    let figure = it.current_figure.filter(|_| held).map(|f| &it.figures[f]);
+    let unit_of = |text: &str| TIME_UNITS.iter().copied().find(|u| text == label(u));
+    let unit = figure.and_then(|f| {
+        let others = f.axes.iter().filter(|_| grid);
+        std::iter::once(&f.axes[f.current_axes]).chain(others).find_map(|a| unit_of(&a.xlabel))
+    });
+    let unit = unit.unwrap_or(own);
+    Canvas { held, unit: unit.to_string(), factor: seconds_in(own) / seconds_in(unit) }
+}
+
+fn time_label(unit: &str) -> String {
+    format!("Time ({unit})")
+}
+
+fn frequency_label(unit: &str) -> String {
+    format!("Frequency ({})", frequency_unit(unit))
+}
+
+/// Chooses the axes `at` (from 1) of a grid.
+fn subplot(it: &mut Interpreter, rows: usize, cols: usize, at: usize, held: bool) -> R<()> {
+    it.call_function("subplot", [rows, cols, at].map(|v| Value::num(v as f64)).to_vec(), 0)?;
+    if held {
+        it.call_function("hold", vec![Value::chars("on")], 0)?;
+    }
+    Ok(())
+}
 
 /// `step`, `impulse` and `initial`: one axes for each pair of output and input.
 pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], poles: &[Vec<C>], all: &[Response]) -> R<()> {
@@ -31,22 +72,24 @@ pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], p
             (true, _) => Some(vec![0.0; ny * nu]),
         });
     }
+    let on = canvas(it, &entries[0].unit, time_label, ny * nu > 1);
+    let times: Vec<Vec<f64>> = all.iter().map(|r| r.t.iter().map(|t| t * on.factor).collect()).collect();
     for i in 0..ny {
         for j in 0..nu {
             let k = i + j * ny;
             let mut args = Vec::new();
-            for (e, r) in entries.iter().zip(all) {
-                line(it, &mut args, e, &r.t, &r.y[k])?;
+            for ((e, r), t) in entries.iter().zip(all).zip(&times) {
+                line(it, &mut args, e, t, &r.y[k])?;
             }
             // A dotted line at the value each response settles at.
             let mut settled = 0;
-            for (r, levels) in all.iter().zip(&levels) {
-                let Some(levels) = levels.as_ref().filter(|_| !r.t.is_empty()) else { continue };
+            for (t, levels) in times.iter().zip(&levels) {
+                let Some(levels) = levels.as_ref().filter(|_| !t.is_empty()) else { continue };
                 let v = levels[k];
-                args.extend([real_row(vec![r.t[0], r.t[r.t.len() - 1]]), real_row(vec![v, v]), Value::chars("k:")]);
+                args.extend([real_row(vec![t[0], t[t.len() - 1]]), real_row(vec![v, v]), Value::chars("k:")]);
                 settled += 1;
             }
-            panel(it, (ny, nu), (i, j), args, settled, &entries[0].unit)?;
+            panel(it, (ny, nu), (i, j), args, settled, &on)?;
         }
     }
     heading(it, title, ny * nu > 1)
@@ -55,15 +98,18 @@ pub(crate) fn responses(it: &mut Interpreter, input: Input, entries: &[Entry], p
 /// `lsim`: one axes for each output, with the inputs in gray.
 pub(crate) fn simulation(it: &mut Interpreter, entries: &[Entry], all: &[Response], inputs: &[&[f64]]) -> R<()> {
     let ny = entries[0].model.size().0;
+    let on = canvas(it, &entries[0].unit, time_label, ny > 1);
+    // All the models have the same times.
+    let t: Vec<f64> = all[0].t.iter().map(|t| t * on.factor).collect();
     for i in 0..ny {
         let mut args = Vec::new();
         for (e, r) in entries.iter().zip(all) {
-            line(it, &mut args, e, &r.t, &r.y[i])?;
+            line(it, &mut args, e, &t, &r.y[i])?;
         }
         for u in inputs {
-            args.extend([real_col(all[0].t.clone()), real_col(u.to_vec()), Value::chars("k-")]);
+            args.extend([real_col(t.clone()), real_col(u.to_vec()), Value::chars("k-")]);
         }
-        panel(it, (ny, 1), (i, 0), args, inputs.len(), &entries[0].unit)?;
+        panel(it, (ny, 1), (i, 0), args, inputs.len(), &on)?;
     }
     heading(it, "Linear Simulation Results", ny > 1)
 }
@@ -93,17 +139,17 @@ fn label(it: &mut Interpreter, function: &str, text: &str) -> R<()> {
 }
 
 /// The axes (i, j) of a grid of time responses.
-fn panel(it: &mut Interpreter, (rows, cols): (usize, usize), (i, j): (usize, usize), args: Vec<Value>, aids: usize, unit: &str) -> R<()> {
+fn panel(it: &mut Interpreter, (rows, cols): (usize, usize), (i, j): (usize, usize), args: Vec<Value>, aids: usize, on: &Canvas) -> R<()> {
     let several = rows * cols > 1;
     if several {
-        it.call_function("subplot", vec![Value::num(rows as f64), Value::num(cols as f64), Value::num((i * cols + j + 1) as f64)], 0)?;
+        subplot(it, rows, cols, i * cols + j + 1, on.held)?;
     }
     draw(it, "plot", args, aids)?;
     if several && cols > 1 && i == 0 {
         label(it, "title", &format!("From: In({})", j + 1))?;
     }
     if !several || i + 1 == rows {
-        label(it, "xlabel", &format!("Time ({unit})"))?;
+        label(it, "xlabel", &time_label(&on.unit))?;
     }
     if !several {
         label(it, "ylabel", "Amplitude")?;
@@ -124,9 +170,10 @@ fn heading(it: &mut Interpreter, title: &str, several: bool) -> R<()> {
 pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], margins: Option<&Margins>) -> R<()> {
     let (ny, nu) = entries[0].model.size();
     let db = |h: f64| 20.0 * h.log10();
-    // The frequencies in the unit of the first model.
-    let unit = frequency_unit(&entries[0].unit);
-    let shown: Vec<Vec<f64>> = loci.iter().zip(entries).map(|(l, e)| l.w.iter().map(|w| w / e.scale).collect()).collect();
+    // The frequencies in the unit of the axes.
+    let on = canvas(it, &entries[0].unit, frequency_label, true);
+    let unit = frequency_unit(&on.unit);
+    let shown: Vec<Vec<f64>> = loci.iter().zip(entries).map(|(l, e)| l.w.iter().map(|w| w / e.scale / on.factor).collect()).collect();
     let highest = shown.iter().flat_map(|w| w.last()).copied().fold(0.0, f64::max);
     let lowest = shown.iter().flatten().copied().filter(|w| *w > 0.0).fold(f64::INFINITY, f64::min);
     for i in 0..ny {
@@ -150,7 +197,7 @@ pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], marg
                     aids += 1;
                 };
                 for e in entries.iter().filter(|e| e.model.ts() != 0.0) {
-                    let end = nyquist_frequency(e.model.ts()) / e.scale;
+                    let end = nyquist_frequency(e.model.ts()) / e.scale / on.factor;
                     aid([end, end], [bottom, top], "k-");
                 }
                 if let Some(m) = margins {
@@ -159,19 +206,26 @@ pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], marg
                     let level = if phase { phase_at(&loci[0], m.wcp) - m.pm } else { 0.0 };
                     (bottom, top) = (bottom.min(level), top.max(level));
                     aid([lowest, highest], [level, level], "k:");
-                    for w in [m.wcg, m.wcp].into_iter().filter(|w| *w > 0.0 && w.is_finite()) {
+                    let (wcg, wcp) = (m.wcg / on.factor, m.wcp / on.factor);
+                    for w in [wcg, wcp].into_iter().filter(|w| *w > 0.0 && w.is_finite()) {
                         aid([w, w], [bottom, top], "k--");
                     }
-                    if !phase && m.wcg > 0.0 && m.wcg.is_finite() {
-                        aid([m.wcg, m.wcg], [at_gain, 0.0], "k-");
-                    } else if phase && m.wcp > 0.0 {
-                        aid([m.wcp, m.wcp], [level, level + m.pm], "k-");
+                    if !phase && wcg > 0.0 && wcg.is_finite() {
+                        aid([wcg, wcg], [at_gain, 0.0], "k-");
+                    } else if phase && wcp > 0.0 {
+                        aid([wcp, wcp], [level, level + m.pm], "k-");
                     }
                 }
                 let row = 2 * i + usize::from(phase);
-                it.call_function("subplot", vec![Value::num(2.0 * ny as f64), Value::num(nu as f64), Value::num((row * nu + j + 1) as f64)], 0)?;
+                subplot(it, 2 * ny, nu, row * nu + j + 1, on.held)?;
                 draw(it, "semilogx", args, aids)?;
                 if phase {
+                    if on.held {
+                        // The ticks also cover the plots that were there.
+                        if let Some(Value::Num(l)) = it.call_function("ylim", Vec::new(), 1)?.first() {
+                            (bottom, top) = (bottom.min(l.data[0]), top.max(l.data[1]));
+                        }
+                    }
                     phase_ticks(it, bottom, top)?;
                 }
                 if row == 0 && nu > 1 {
@@ -182,12 +236,12 @@ pub(crate) fn bode(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], marg
                     label(it, "ylabel", &(of + if phase { "Phase (deg)" } else { "Magnitude (dB)" }))?;
                 }
                 if row + 1 == 2 * ny {
-                    label(it, "xlabel", &format!("Frequency ({unit})"))?;
+                    label(it, "xlabel", &frequency_label(&on.unit))?;
                 }
                 if row == 0 && ny * nu == 1 {
                     label(it, "title", "Bode Diagram")?;
                     if let Some(m) = margins {
-                        label(it, "subtitle", &fmt(&format!("Gm = %.3g dB (at %.3g {unit}) ,  Pm = %.3g deg (at %.3g {unit})"), &[db(m.gm), m.wcg, m.pm, m.wcp]))?;
+                        label(it, "subtitle", &fmt(&format!("Gm = %.3g dB (at %.3g {unit}) ,  Pm = %.3g deg (at %.3g {unit})"), &[db(m.gm), m.wcg / on.factor, m.pm, m.wcp / on.factor]))?;
                     }
                 }
             }
@@ -224,6 +278,7 @@ fn phase_ticks(it: &mut Interpreter, bottom: f64, top: f64) -> R<()> {
 /// adds both ends, zero and infinite frequency.
 pub(crate) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], whole: bool) -> R<()> {
     let (ny, nu) = entries[0].model.size();
+    let held = crate::gfx::current_axes_hold(it);
     for i in 0..ny {
         for j in 0..nu {
             let k = i + j * ny;
@@ -253,7 +308,7 @@ pub(crate) fn nyquist(it: &mut Interpreter, entries: &[Entry], loci: &[Locus], w
             }
             args.extend([Value::num(-1.0), Value::num(0.0), Value::chars("r+")]);
             if ny * nu > 1 {
-                it.call_function("subplot", vec![Value::num(ny as f64), Value::num(nu as f64), Value::num((i * nu + j + 1) as f64)], 0)?;
+                subplot(it, ny, nu, i * nu + j + 1, held)?;
             }
             let lines = it.call_function("plot", args, 1)?.into_iter().next().unwrap_or_else(Value::empty);
             let ids = crate::gfx::ids_of(&lines).unwrap_or_default();

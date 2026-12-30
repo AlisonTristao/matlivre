@@ -32,28 +32,28 @@ pub fn call(_it: &mut Interpreter, name: &str, a: &[Value], nargout: usize) -> R
     if !matches!(a[0], Value::Num(_)) {
         return errors::not_numeric();
     }
-    let mut p = m_arg(a, 0, name)?;
-    if !p.is_empty() && !p.is_vector() {
-        // Every entry of a matrix is a pole.
-        p.dims = vec![p.numel(), 1];
-    }
+    // Every entry of a matrix is a pole.
+    let p = m_arg(a, 0, name)?;
     match name {
         // Discrete time: the farther from the origin, the less stable.
-        "dsort" => Ok(Some(sorted(&p, |re, im| re.hypot(im)))),
-        // Continuous time: the farther to the right, the less stable.
-        "esort" => Ok(Some(sorted(&p, |re, _| re))),
+        "dsort" => Ok(Some(sorted(&p, |re, im| (re.hypot(im), 0.0)))),
+        // Continuous time: the farther to the right, the less stable. Of poles above each other,
+        // the nearest to the real axis comes first.
+        "esort" => Ok(Some(sorted(&p, |re, im| (re, -im.abs())))),
         _ => Ok(None),
     }
 }
 
-/// The poles from the largest key to the smallest, and their positions in `p`. Equal keys keep
-/// their order, so complex pairs stay together.
-fn sorted(p: &Matrix, key: impl Fn(f64, f64) -> f64) -> Vec<Value> {
-    let keys: Vec<f64> = (0..p.numel()).map(|i| key(p.data[i], p.im_at(i))).collect();
-    let mut order: Vec<usize> = (0..p.numel()).collect();
-    order.sort_by(|&i, &j| keys[j].partial_cmp(&keys[i]).unwrap_or(std::cmp::Ordering::Equal));
-    let ndx = Matrix::from_dims(p.dims.clone(), order.iter().map(|&i| (i + 1) as f64).collect());
-    vec![Value::Num(p.gather(&order, p.dims.clone())), Value::Num(ndx)]
+/// The poles from the largest key to the smallest, with NaN at the end, and their positions in `p`,
+/// both as columns. Equal keys keep their order, so complex pairs stay together.
+fn sorted(p: &Matrix, key: impl Fn(f64, f64) -> (f64, f64)) -> Vec<Value> {
+    let n = p.numel();
+    let (mut order, unknown): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| !p.data[i].is_nan() && !p.im_at(i).is_nan());
+    let keys: Vec<(f64, f64)> = (0..n).map(|i| key(p.data[i], p.im_at(i))).collect();
+    order.sort_by(|&i, &j| keys[j].partial_cmp(&keys[i]).unwrap_or(Ordering::Equal));
+    order.extend(unknown);
+    let ndx = Matrix::from_dims(vec![n, 1], order.iter().map(|&i| (i + 1) as f64).collect());
+    vec![Value::Num(p.gather(&order, vec![n, 1])), Value::Num(ndx)]
 }
 
 // ---- methods of a model --------------------------------------------------------------------
@@ -211,6 +211,20 @@ pub(crate) fn ratio_at(n: &[C], d: &[C], x: C) -> C {
         return C::new(f64::NAN, 0.0);
     }
     quotient(polyval_c(n, x), polyval_c(d, x))
+}
+
+/// `ratio_at` a point outside the unit circle whose powers overflow, from those of 1/x.
+pub(crate) fn ratio_far(n: &[C], d: &[C], x: C) -> C {
+    let u = ONE.div(x);
+    // Both polynomials have the same length, and so were divided by the same power of x.
+    let at = |p: &[C]| p.iter().rev().fold(ZERO, |sum, &c| sum.mul(u).add(c));
+    quotient(at(n), at(d))
+}
+
+/// `factored_at` a point where the products overflow, which takes a zero and a pole at a time.
+pub(crate) fn factored_far(z: &[C], p: &[C], k: C, x: C) -> C {
+    let over = |v: C, i: usize| z.get(i).map_or(v, |r| v.mul(x.sub(*r)));
+    (0..z.len().max(p.len())).fold(k, |v, i| p.get(i).map_or(over(v, i), |r| over(v, i).div(x.sub(*r))))
 }
 
 /// n/d, infinite at a pole.

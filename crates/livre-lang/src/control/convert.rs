@@ -75,8 +75,13 @@ pub(crate) fn expand(roots: &[C], gain: C, len: usize) -> Poly {
     out
 }
 
-/// The zeros, poles and gains of a transfer function.
+/// The zeros, poles and gains of a transfer function. Without the roots of one of its polynomials,
+/// because a coefficient is not finite, all of its gains are NaN.
 pub(crate) fn to_zpk(m: &Tf) -> R<Zpk> {
+    if m.num.iter().chain(&m.den).any(|p| p.len() > 1 && p.iter().any(|c| !(c.re.is_finite() && c.im.is_finite()))) {
+        let none = vec![Vec::new(); m.num.len()];
+        return Ok(Zpk { ny: m.ny, nu: m.nu, z: none.clone(), p: none, k: vec![C::new(f64::NAN, 0.0); m.num.len()], variable: m.variable, ts: m.ts });
+    }
     let p = distinct_roots(&m.den)?;
     let z = distinct_roots(&m.num)?;
     let k = m.num.iter().zip(&m.den).map(|(n, d)| leading(n).div(leading(d))).collect();

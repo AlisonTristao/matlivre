@@ -321,8 +321,10 @@ fn complex_text(c: C, number: impl Fn(f64) -> String) -> String {
 
 /// The factors of the numerator and of the denominator of channel `k`, in a `DisplayFormat`.
 fn factored(m: &Zpk, k: usize, format: &str) -> (Vec<String>, Vec<String>) {
-    // Roots that are 0 but for the rounding of the largest one count as 0.
-    let small = m.z[k].iter().chain(&m.p[k]).fold(0.0, |most: f64, r| most.max(r.abs())) * f64::EPSILON;
+    // Roots that are 0 but for the rounding of the largest one count as 0, but not a root like -1
+    // next to -1e17: MATLAB shows 1e-10 next to 1e10 as 0, and 1e-5 as it is.
+    let largest = m.z[k].iter().chain(&m.p[k]).fold(0.0, |most: f64, r| most.max(r.abs()));
+    let small = (largest * f64::EPSILON).min(f64::EPSILON.sqrt());
     let (z, p, mut gain, variable) = (&m.z[k], &m.p[k], m.k[k], m.variable);
     if is_zero(&gain) {
         return (vec!["0".into()], vec!["1".into()]);
